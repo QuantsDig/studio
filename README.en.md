@@ -1,4 +1,4 @@
-<!-- i18n: source=README.md sha256=c3199596bc69 -->
+<!-- i18n: source=README.md sha256=07116b6d1f33 -->
 # Quants Dig Studio
 
 [日本語](README.md) · [User guide (Japanese)](https://quantsdig.com/docs/) · [Windows version](https://quantsdig.com/) · [Build a provider](docs/provider-guide/README.en.md)
@@ -25,11 +25,12 @@ Check that these four are installed.
 
 ```
 git --version
-cargo --version     # the cargo of rustup (if missing: https://rustup.rs )
-node --version      # v22.12 or later (Node.js 24 is recommended; if missing: https://nodejs.org )
+cargo --version
+node --version
 npm --version
 ```
 
+- `cargo` should be the one from rustup (if missing: https://rustup.rs ). `node` should be v22.12 or later (Node.js 24 is recommended; if missing: https://nodejs.org ).
 - The Rust version is pinned by `rust-toolchain.toml` in the clone, and the first `cargo` installs it automatically (here you only check that cargo exists). Homebrew's `rust` does not read that file. Make sure `which cargo` (on Windows `Get-Command cargo`) points to the `~/.cargo/bin/cargo` of rustup.
 - On Windows, building Rust also needs the C++ build tools (rustup tells you).
 - Building a distribution takes about 3 GB of disk (measured on Linux). Running the checks (`scripts/check.sh`) also needs cargo-nextest, cargo-deny and Python 3.9 or later, and about 35 GB (measured on Windows). The tools for the checks are described in [CONTRIBUTING.md](CONTRIBUTING.md) (Japanese).
@@ -37,14 +38,32 @@ npm --version
 ### 1. Clone, build, install, start and check
 
 ```
-git clone https://github.com/QuantsDig/studio.git studio     # for a fork, your fork's URL
+git clone https://github.com/QuantsDig/studio.git studio
 cd studio
 ```
+
+For a fork, replace the URL of `git clone` with your fork's.
+
+To try it side by side with an environment that already runs `quantsdig` (the default home and port 8000), set a different home and an unused port with environment variables before `install`. Type the following commands in the same terminal. The `8000` in this README is an example of the default port; if you set `QUANTSDIG_PORT`, read it as that value. If you set nothing, the default home and port 8000 are used. After setting them, check that the `<home>` in the line `installed build … in <home>` printed by `install` is the place you chose (to check before `install`, run `status` after the build is done: if it answers `not installed in <the value of QUANTSDIG_HOME>`, that home is the one in use).
 
 macOS and Linux:
 
 ```
-D="$PWD/../dist-$(git rev-parse --short HEAD)"      # the output directory (outside the working tree, and not existing yet)
+export QUANTSDIG_HOME="$HOME/quantsdig-try" QUANTSDIG_PORT=18000
+```
+
+Windows (PowerShell):
+
+```
+$env:QUANTSDIG_HOME = "$HOME\quantsdig-try"; $env:QUANTSDIG_PORT = "18000"
+```
+
+Now choose the output directory, then build, install, start and check. `D` is the output directory: outside the working tree, in a place that does not exist yet.
+
+macOS and Linux:
+
+```
+D="$PWD/../dist-$(git rev-parse --short HEAD)"
 scripts/make-dist.sh "$D" &&
   "$D/quantsdig" install "$D" &&
   "$D/quantsdig" start &&
@@ -85,8 +104,10 @@ You can also check with the following.
 macOS and Linux:
 
 ```
-curl -s http://127.0.0.1:8000/api/alive          # returns {"build_id":"<the 40-digit commit ID>"}
+curl -s http://127.0.0.1:8000/api/alive
 ```
+
+It returns `{"build_id":"<the 40-digit commit ID>"}`.
 
 Windows (PowerShell; do not use `curl`, which is an alias of another command):
 
@@ -102,7 +123,7 @@ Open the URL printed by `start` (the default is <http://127.0.0.1:8000>) in a br
 > Search the Quants Dig Studio handbook for “銘柄別” and explain the difference between the evaluation by stock and a backtest of the whole account.
 
 - To stop it, run `"$D/quantsdig" stop` on macOS and Linux, or `& $Q stop` on Windows, in the same terminal.
-- Data and settings (the home) default to `~/.qrp-rs` (on Windows `%USERPROFILE%\.qrp-rs`). To change it, set the environment variable `QUANTSDIG_HOME` before `install`. To run a second copy side by side, set `QUANTSDIG_HOME` to a new place and `QUANTSDIG_PORT` (default 8000) to an unused port, and use the same values from then on. Before `install`, run `status` (`"$D/quantsdig" status` on macOS and Linux, `& $Q status` on Windows); if it answers `not installed in <the value of QUANTSDIG_HOME>`, that home is the one in use. It listens only on `127.0.0.1`.
+- Data and settings (the home) default to `~/.qrp-rs` (on Windows `%USERPROFILE%\.qrp-rs`). To change it, set the environment variable `QUANTSDIG_HOME` before `install`. To run a second copy side by side, set `QUANTSDIG_HOME` to a new place and `QUANTSDIG_PORT` (default 8000) to an unused port, and use the same values from then on. It listens only on `127.0.0.1`.
 - The name used during development (QRP) remains in a few places, for where things are stored and for compatibility: `.qrp-rs`, the former command `qrp` (it works the same as `quantsdig`), the former variables `QRP_HOME` and `QRP_PORT` (read only when `QUANTSDIG_HOME` and `QUANTSDIG_PORT` are not set or empty; if both are set to different values it stops), and `crates/qrp-*`. Changing a name would move the place where already fetched data and keys are kept, so they are left as they are.
 
 **When it does not work**
@@ -155,12 +176,12 @@ Most project documentation is in Japanese. [Architecture](docs/architecture/READ
 In a new terminal, work inside the cloned folder (`studio`) and first put the output directory back: on macOS and Linux the `D=…` line with the same expression as in step 1 (after an update it points to the new output directory), on Windows the first two lines of step 1 (`$D` and `$Q`). Read `quantsdig` below as `"$D/quantsdig"` on macOS and Linux and `& $Q` on Windows. The default home is `~/.qrp-rs` (on Windows `%USERPROFILE%\.qrp-rs`); it is written `<home>` below.
 
 - To restart, run `quantsdig stop` and then `quantsdig start`. Check the current build with `quantsdig status` (`current:` is the build now, `previous:` the one you can go back to).
-- To update, run the following in the cloned folder. A running Service restarts on the same port with the new build. A data fetch in progress is interrupted then, so let it finish first.
+- To update, run the following in the cloned folder. Before `git pull`, make sure the working tree has no changes (`git status` is clean). A running Service restarts on the same port with the new build. A data fetch in progress is interrupted then, so let it finish first.
 
 macOS and Linux:
 
 ```
-git pull                                           # keep the working tree clean
+git pull
 D="$PWD/../dist-$(git rev-parse --short HEAD)"
 scripts/make-dist.sh "$D" &&
   "$D/quantsdig" update "$D" &&
