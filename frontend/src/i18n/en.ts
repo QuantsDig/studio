@@ -535,7 +535,7 @@ export const en: Partial<Record<MessageKey, string>> = {
   "mcp.body": "Paste the following setting as it is into an AI app, and the AI can use {name} read-only (it does not read the data directly: searches go through QQL, and checking definitions and trial runs go through the Strategy tool). The data location of this screen is {home}. The searches and trial runs the AI uses depend on a running Service, so keep the app (or {start}) running.",
   "mcp.json": "Claude Desktop and others (JSON)",
   "mcp.toml": "Codex and the ChatGPT desktop app (TOML)",
-  "mcp.unstable": "This setting points directly at {qrp} of the current version. When the app is updated and the version changes, copy it again from here.",
+  "mcp.unstable": "This setting points directly at {command} of the current version. When the app is updated and the version changes, copy it again from here.",
   "ntf.mail": "Email",
   "ntf.state.configured": "Set up",
   "ntf.state.notPrivate": "Fix the permissions of the credentials file",

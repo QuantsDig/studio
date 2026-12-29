@@ -500,8 +500,8 @@ it("shows the MCP registration of this home to copy, as JSON and TOML", async ()
   vi.stubGlobal("navigator", { clipboard: { writeText: async (text: string) => { written.push(text); } } });
   serve(snapshot(), {
     "GET /api/mcp": () => [200, {
-      command: "/bin/sh", args: ["-c", "exec \"$QRP_HOME/releases/$(cat \"$QRP_HOME/current\")/qrp\" mcp --read-only"],
-      env: { QRP_HOME: "/Users/u/.qrp-rs" }, stable: true,
+      command: "/bin/sh", args: ["-c", "exec \"$QUANTSDIG_HOME/releases/$(cat \"$QUANTSDIG_HOME/current\")/quantsdig\" mcp --read-only"],
+      env: { QUANTSDIG_HOME: "/Users/u/.qrp-rs" }, stable: true,
     }],
   });
   render(<Setup />);
@@ -510,11 +510,11 @@ it("shows the MCP registration of this home to copy, as JSON and TOML", async ()
   fireEvent.click(screen.getByRole("button", { name: "コピー（Codex・ChatGPTのデスクトップアプリ（TOML））" }));
   await waitFor(() => expect(written).toHaveLength(1));
   expect(written[0]).toBe(
-    '[mcp_servers.qrp]\ncommand = "/bin/sh"\nargs = ["-c", "exec \\"$QRP_HOME/releases/$(cat \\"$QRP_HOME/current\\")/qrp\\" mcp --read-only"]\nenv = { QRP_HOME = "/Users/u/.qrp-rs" }\n',
+    '[mcp_servers.quantsdig]\ncommand = "/bin/sh"\nargs = ["-c", "exec \\"$QUANTSDIG_HOME/releases/$(cat \\"$QUANTSDIG_HOME/current\\")/quantsdig\\" mcp --read-only"]\nenv = { QUANTSDIG_HOME = "/Users/u/.qrp-rs" }\n',
   );
   fireEvent.click(screen.getByRole("button", { name: "コピー（Claude Desktop など（JSON））" }));
   await waitFor(() => expect(written).toHaveLength(2));
-  expect(JSON.parse(written[1]).mcpServers.qrp.env).toEqual({ QRP_HOME: "/Users/u/.qrp-rs" });
+  expect(JSON.parse(written[1]).mcpServers.quantsdig.env).toEqual({ QUANTSDIG_HOME: "/Users/u/.qrp-rs" });
   // Copying again after an update is not asked of a command that follows `current`.
   expect(screen.queryByText(/コピーし直してください/)).toBeNull();
 });

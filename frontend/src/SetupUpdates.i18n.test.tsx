@@ -73,7 +73,7 @@ it("reads the line of the terms in the data settings in English, the titles of t
 
 it("reads the MCP settings in English", async () => {
   setLang("en");
-  vi.stubGlobal("fetch", vi.fn(async () => json({ command: "/usr/bin/quantsdig", args: ["mcp"], env: { QRP_HOME: "/home/x" }, stable: false })));
+  vi.stubGlobal("fetch", vi.fn(async () => json({ command: "/usr/bin/quantsdig", args: ["mcp"], env: { QUANTSDIG_HOME: "/home/x" }, stable: false })));
   const { container } = render(<McpPanel />);
   await screen.findByText("Claude Desktop and others (JSON)");
   const text = texts(container);
