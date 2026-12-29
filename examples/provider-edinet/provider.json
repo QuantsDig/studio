@@ -1,0 +1,14 @@
+{
+  "name": "edinet",
+  "version": "0.2.0",
+  "protocol": {"min": "0.1", "max": "0.2"},
+  "command": {
+    "windows": ["C:\\<python.exe の絶対パス>\\python.exe", "C:\\Users\\<あなた>\\.qrp-rs\\data\\providers\\edinet\\provider.py"],
+    "unix": ["/<python3 の絶対パス>/python3", "/Users/<あなた>/.qrp-rs/data/providers/edinet/provider.py"]
+  },
+  "params": [
+    {"name": "subscription_key", "kind": "secret", "label": "EDINET API の Subscription-Key"}
+  ],
+  "needs": ["Python 3.9 以上", "EDINET API の利用者登録と Subscription-Key(本人が EDINET で発行して、画面の「データ設定」→「プロバイダー」→ edinet に貼る)", "読み取りだけ。注文は出さない。取得した書類は、このファイルの隣の raw/ に控える(消さない・書き換えない)"],
+  "hosts": ["api.edinet-fsa.go.jp"]
+}

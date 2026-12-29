@@ -1,0 +1,25 @@
+{
+  "about": "The deliberate mistakes of examples/provider-mock/mistakes_provider.py (MISTAKE=<name>), what the Service (QuantsDig) does with each, and what the kit's checks say. Read by crates/qrp-cli/src/provider_data/mistakes_test.rs (runs each through the Service's resolve and fetch) and by examples/provider-mock/service_verdicts_test.py (runs conformance.py --readonly and pit_check.py). 'service': used = taken in (declared as it is, and its rows stored); a not-used code = resolve refuses (409); DATASET_NOT_FOUND = the entry is not a dataset (404); TERMS_NOT_STORABLE = the fetch is refused (409); ROUND_REFUSED = the answer is refused whole (502 PROVIDER_BAD_ANSWER, nothing stored); STORED_BUT_REFUSED_WHEN_ASKED_BY_PERIOD = taken in by an ordinary fetch, refused when a period is asked by hand. 'conformance': what check 12 of conformance.py --readonly says (rows are read only with --mock, so a mistake in the rows is not seen there). 'pit_check': what C0 of pit_check.py says.",
+  "mistakes": [
+    {"mistake": "noaccess", "kind": "decl", "what": "access is not declared", "service": "ACCESS_NOT_GRANTED", "conformance": "fail", "pit_check": "pass"},
+    {"mistake": "upper", "kind": "decl", "what": "a field name has an upper-case letter", "service": "NAME_NOT_USED", "conformance": "fail", "pit_check": "C0 FAIL"},
+    {"mistake": "float", "kind": "decl", "what": "a field type is float", "service": "FIELD_TYPE_NOT_USED", "conformance": "fail", "pit_check": "C0 FAIL"},
+    {"mistake": "entitykind", "kind": "decl", "what": "entity.kind is equity", "service": "ENTITY_NOT_USED", "conformance": "fail", "pit_check": "C0 FAIL"},
+    {"mistake": "avail", "kind": "decl", "what": "publication.availability is daily", "service": "AVAILABILITY_NOT_USED", "conformance": "fail", "pit_check": "C0 FAIL"},
+    {"mistake": "unit", "kind": "decl", "what": "a unit is free text with symbols", "service": "used", "conformance": "pass", "pit_check": "pass"},
+    {"mistake": "noid", "kind": "decl", "what": "the dataset has no id", "service": "DATASET_NOT_FOUND", "conformance": "fail", "pit_check": "not started"},
+    {"mistake": "idupper", "kind": "decl", "what": "the dataset id has upper-case letters", "service": "NAME_NOT_USED", "conformance": "fail", "pit_check": "C0 FAIL"},
+    {"mistake": "norate", "kind": "decl", "what": "rate_limit is not declared", "service": "used", "conformance": "pass", "pit_check": "pass"},
+    {"mistake": "freq", "kind": "decl", "what": "period.frequency is free text", "service": "used", "conformance": "pass", "pit_check": "pass"},
+    {"mistake": "dupfield", "kind": "decl", "what": "two fields have the same name", "service": "NAME_NOT_USED", "conformance": "fail", "pit_check": "C0 FAIL"},
+    {"mistake": "fieldcol", "kind": "decl", "what": "a field is named period, a column QuantsDig adds", "service": "NAME_NOT_USED", "conformance": "fail", "pit_check": "C0 FAIL"},
+    {"mistake": "nodescr", "kind": "decl", "what": "a field has no description", "service": "used", "conformance": "pass", "pit_check": "pass"},
+    {"mistake": "terms", "kind": "decl", "what": "terms.storable is UNKNOWN", "service": "TERMS_NOT_STORABLE", "conformance": "pass", "pit_check": "C0 NOTE"},
+    {"mistake": "numvalue", "kind": "rows", "what": "a decimal is a JSON number", "service": "ROUND_REFUSED", "conformance": "pass", "pit_check": "C0 FAIL"},
+    {"mistake": "badperiod", "kind": "rows", "what": "a period is 2026/03/02", "service": "ROUND_REFUSED", "conformance": "pass", "pit_check": "C0 FAIL"},
+    {"mistake": "badpub", "kind": "rows", "what": "published_at is 2026-03-02 17:00", "service": "ROUND_REFUSED", "conformance": "pass", "pit_check": "C0 FAIL"},
+    {"mistake": "undeclared", "kind": "rows", "what": "a row states a field that is not declared", "service": "ROUND_REFUSED", "conformance": "pass", "pit_check": "C0 FAIL"},
+    {"mistake": "nullfield", "kind": "rows", "what": "a value is null", "service": "used", "conformance": "pass", "pit_check": "pass"},
+    {"mistake": "ignoreperiod", "kind": "rows", "what": "period_from and period_to are ignored", "service": "STORED_BUT_REFUSED_WHEN_ASKED_BY_PERIOD", "conformance": "pass", "pit_check": "C0 NOTE"}
+  ]
+}

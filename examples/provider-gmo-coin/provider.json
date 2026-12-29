@@ -1,0 +1,8 @@
+{
+  "name": "gmo-coin",
+  "version": "0.4.0",
+  "protocol": {"min": "0.2", "max": "0.2"},
+  "command": {"windows": ["qrp-provider-gmo-coin.exe"], "unix": ["qrp-provider-gmo-coin"]},
+  "hosts": ["api.coin.z.com"],
+  "needs": ["API キーは要らない(GMOコインの公開 API だけを使う。口座の読み取り・注文・資産の照会は持たない)", "インターネットに出られること(api.coin.z.com)", "取った値は GMOコインでの取引のための研究にだけ使い、本人以外に見せない", "GMOコインの約款の主な条件(公式の約款の文を読んだもので、紙面の目視は未): 取得した情報を本サービス利用以外の目的で使うことや第三者へ開示すること、API の商業利用・第三者への提供・解析・再配信などが制限されています。口座のない人にこの条件がどう当てはまるかは約款の文から言い切れないので、読んで判断するのは利用者です。この宣言は GMOコインの判断を示すものではありません。条項: 取引所サービス約款(https://coin.z.com/corp_imgs/policy/torihikijo-yakkan.pdf?ver=20261114)第25条・第26条第3項、サービス基本約款(https://coin.z.com/corp_imgs/policy/kihon-yakkan.pdf)第14条第1項第15号"]
+}

@@ -1,0 +1,6 @@
+{
+  "name": "candle_shooting_star",
+  "description": "流れ星: 上ヒゲが実体の2倍以上、下ヒゲが実体の0.5倍以下（陽線・陰線とも。実体0の日は除く）",
+  "purpose": "ローソク足の形の定義。ほかの条件と組み合わせて使う部品",
+  "source": "input primary c: equity_bar\n(c.high - max(c.open,c.close)) >= 2 * abs(c.close - c.open) & (min(c.open,c.close) - c.low) <= abs(c.close - c.open) * 0.5 & c.high > c.low & c.close != c.open"
+}

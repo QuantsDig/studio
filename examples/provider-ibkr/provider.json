@@ -1,0 +1,12 @@
+{
+  "name": "ibkr",
+  "version": "0.6.7",
+  "protocol": {"min": "0.1", "max": "0.1"},
+  "command": ["qrp-provider-ibkr", "--host", "{host}", "--port", "{port}", "--client-id", "{client_id}"],
+  "params": [
+    {"name": "host", "kind": "host", "label": "IB Gateway のホスト", "default": "127.0.0.1"},
+    {"name": "port", "kind": "port", "label": "IB Gateway のポート(ペーパーは 4002)"},
+    {"name": "client_id", "kind": "int", "label": "API の client id(同じ Gateway につなぐ他のクライアントと重ならない値)"}
+  ],
+  "needs": ["IB Gateway(ペーパー 4002)がペーパー口座(DU…)でログイン済み。発注するときは設定の「読み取り専用API」をオフ(読み取りだけならオンのままでよい)"]
+}

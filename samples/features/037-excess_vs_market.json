@@ -1,0 +1,6 @@
+{
+  "name": "excess_vs_market",
+  "description": "銘柄の超過リターン（銘柄−市場等加重）",
+  "purpose": "成績や銘柄の動きを比べる基準（市場・業種の平均）と、それに対する銘柄の動き",
+  "source": "$Window:1\ninput primary s: equity_bar\n\npct_change(s.adj_close,$Window) - mean(pct_change(s.adj_close,$Window))"
+}

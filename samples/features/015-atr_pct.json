@@ -1,0 +1,6 @@
+{
+  "name": "atr_pct",
+  "description": "ATR率",
+  "purpose": "値動きの大きさ（1日の値幅の平均を株価に対する割合で）",
+  "source": "$Window:14\ninput primary s: equity_bar\n\nrolling_mean((s.adj_high-s.adj_low+abs(s.adj_high-lag(s.adj_close,1))+abs(s.adj_low-lag(s.adj_close,1)))/2,$Window)/s.adj_close"
+}

@@ -1,0 +1,6 @@
+{
+  "name": "ema_deviation",
+  "description": "EMA乖離率",
+  "purpose": "終値が指数移動平均からどれだけ離れているか。データの先頭から計算する",
+  "source": "$Window:25\ninput primary s: equity_bar\n\ns.adj_close/ema(s.adj_close,$Window,start=first)-1"
+}

@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Quants Dig Studio</title>
+<style>
+  /* The window while the Service starts (docs/spec/ui-design.md §7). The same tokens as the screen, so the switch to it does not flash. */
+  :root { --page: #f5f6f8; --surface: #fff; --text: #111827; --muted: #5b6475; --border: #e3e6eb; --primary: #111a2e; --bar: #2456c3;
+    --error-text: #9b2c2c; --error-bg: #fef4f4; --error-border: #e5a8a8; }
+  /* The dark page of the app's 自動 (the splash cannot read the choice kept in the app, so it follows the OS). */
+  @media (prefers-color-scheme: dark) {
+    :root { color-scheme: dark; --page: #0e131c; --surface: #161d29; --text: #e8ecf2; --muted: #9aa4b5; --border: #273142; --primary: #e8ecf2; --bar: #8fb3ff;
+      --error-text: #f2a3a3; --error-bg: #2a1618; --error-border: #6b2c2c; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: var(--page); color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", "Segoe UI", "Hiragino Sans", "Yu Gothic UI", Meiryo, "Noto Sans JP", sans-serif;
+    -webkit-font-smoothing: antialiased; }
+  main { width: min(26rem, calc(100vw - 2rem)); display: grid; justify-items: center; gap: 1.1rem; text-align: center; }
+  .mark { width: 72px; height: 72px; }
+  /* The mark is navy; on the dark page it sits on a light plate (the same as the app's header). */
+  @media (prefers-color-scheme: dark) { .mark { background: #f5f6f8; border-radius: 20%; } }
+  h1 { margin: 0; font-size: 1.5rem; font-weight: 700; letter-spacing: .04em; }
+  .bar { width: 12rem; height: 3px; border-radius: 3px; background: var(--border); overflow: hidden; }
+  .bar::before { content: ""; display: block; width: 40%; height: 100%; border-radius: inherit; background: var(--bar); animation: slide 1.3s ease-in-out infinite; }
+  @keyframes slide { from { transform: translateX(-100%); } to { transform: translateX(250%); } }
+  @media (prefers-reduced-motion: reduce) { .bar::before { animation: none; width: 100%; opacity: .5; } }
+  #status { margin: 0; color: var(--muted); font-size: .875rem; }
+  #status:empty { display: none; }
+  #error { width: 100%; margin: 0; white-space: pre-wrap; text-align: left; font-size: .875rem; line-height: 1.6; color: var(--error-text); background: var(--error-bg);
+    border: 1px solid var(--error-border); border-radius: 10px; padding: .85rem 1rem; }
+  #error:empty { display: none; }
+  /* The bar shows only while starting: the error replaces it. */
+  main:has(#error:not(:empty)) .bar { display: none; }
+</style>
+</head>
+<body>
+<main>
+  <svg class="mark" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" aria-hidden="true">
+    <path fill="#122B40" d="M15 8A7 7 0 1 0 8 15V12A4 4 0 1 1 12 8Z"/>
+    <path fill="#009985" d="M9 9H12L15 12V15H12L9 12Z"/>
+  </svg>
+  <h1>Quants Dig Studio</h1>
+  <div class="bar" role="presentation"></div>
+  <p id="status">起動しています…</p>
+  <p id="error" role="alert"></p>
+</main>
+</body>
+</html>

@@ -1,0 +1,71 @@
+{
+ "_note": "架空のレート(実在の為替の値ではない)。公表の順に並べた、取得元の側の物語。published_jst は JST、null は取得元が公表の時刻を言わない。rate が null の日は、取得元が値を言わない(休みの日。0 や前の値で埋めない。行の fields を空にして渡す)。",
+ "dataset": "fx.usdjpy.d1",
+ "year": 2026,
+ "rows": [
+  {
+   "ref": "q1",
+   "pair": "USD_JPY",
+   "date": "2026-02-27",
+   "rate": "150.10",
+   "published_jst": null,
+   "note": "過去分。取得元が公表の時刻を言わない"
+  },
+  {
+   "ref": "q2",
+   "pair": "USD_JPY",
+   "date": "2026-03-02",
+   "rate": "150.25",
+   "published_jst": "2026-03-04 10:00",
+   "note": "2営業日あとに公表"
+  },
+  {
+   "ref": "q3",
+   "pair": "USD_JPY",
+   "date": "2026-03-03",
+   "rate": "150.40",
+   "published_jst": "2026-03-05 10:00",
+   "note": ""
+  },
+  {
+   "ref": "q4",
+   "pair": "USD_JPY",
+   "date": "2026-03-04",
+   "rate": null,
+   "published_jst": "2026-03-06 10:00",
+   "note": "休みの日(値を言わない)"
+  },
+  {
+   "ref": "q5",
+   "pair": "USD_JPY",
+   "date": "2026-03-05",
+   "rate": "150.60",
+   "published_jst": "2026-03-09 10:00",
+   "note": "週末をまたいで公表"
+  },
+  {
+   "ref": "q6",
+   "pair": "USD_JPY",
+   "date": "2026-03-03",
+   "rate": "150.45",
+   "published_jst": "2026-03-09 11:00",
+   "note": "q3 の訂正"
+  },
+  {
+   "ref": "q7",
+   "pair": "USD_JPY",
+   "date": "2026-03-02",
+   "rate": "150.25",
+   "published_jst": "2026-03-10 09:00",
+   "note": "q2 と同じ値の言い直し"
+  },
+  {
+   "ref": "q8",
+   "pair": "USD_JPY",
+   "date": "2026-03-06",
+   "rate": "150.70",
+   "published_jst": "2026-03-10 10:00",
+   "note": ""
+  }
+ ]
+}

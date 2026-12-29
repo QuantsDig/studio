@@ -1,0 +1,6 @@
+{
+  "name": "overnight_sum",
+  "description": "夜間リターン累計",
+  "purpose": "夜間（前日の終値から当日の始値まで）の動きの積み重ね",
+  "source": "$Window:20\ninput primary s: equity_bar\n\nrolling_sum(s.adj_open/lag(s.adj_close,1)-1,$Window)"
+}

@@ -1,0 +1,37 @@
+{
+  "format": "runspec/v1",
+  "note": "if(条件, then, else)。点数(Entry)と売り(Exit)の両方に使う",
+  "strategy": {
+    "id": "x3",
+    "version": 1
+  },
+  "build_id": "example",
+  "settings": {
+    "from": "2024-06-03",
+    "to": "2024-06-24",
+    "markets": [
+      111
+    ],
+    "parameters": {
+      "w": 3
+    },
+    "max_positions": null
+  },
+  "before": {
+    "script": "$w: 3\nimport primary jquants.equity.daily as s\nuniverse(market_in(111))\navg = rolling_mean(s.close, $w)\nentry(s.close < avg, score = if(s.close < avg * 0.95, 0.9, 0.6), threshold = 0.5)\nexit(s.close > if(avg > s.close, avg * 1.02, avg * 1.01))\n",
+    "features": []
+  },
+  "definition": {
+    "declarations": "$w: 3\nimport primary jquants.equity.daily as s markets 111",
+    "filter": "s.close < (rolling_mean(s.close, $w))",
+    "entry": "if(s.close < (rolling_mean(s.close, $w)) * 0.95, 0.9, 0.6)",
+    "selection": null,
+    "exit": "s.close > if((rolling_mean(s.close, $w)) > s.close, (rolling_mean(s.close, $w)) * 1.02, (rolling_mean(s.close, $w)) * 1.01)",
+    "exit1": null,
+    "exit_signal": null,
+    "exit_threshold": null,
+    "entry_threshold": 0.5,
+    "exit1_ratio": null,
+    "minimum_purchasable_lots": null
+  }
+}

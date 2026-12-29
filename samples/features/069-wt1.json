@@ -1,0 +1,6 @@
+{
+  "name": "wt1",
+  "description": "WaveTrend 波(WT1)。LazyBear定義: ap=(高値+安値+終値)/3、esa=ema(ap,N1)、d=ema(|ap-esa|,N1)、ci=(ap-esa)/(0.015×d)、WT1=ema(ci,N2)。調整後の値。emaは最初のspan個の単純平均をseedとする（TradingViewは最初の値）。",
+  "purpose": "買われすぎ・売られすぎ",
+  "source": "$N1:10\n$N2:21\ninput primary c: equity_bar\nema(((c.adj_high + c.adj_low + c.adj_close) / 3 - ema((c.adj_high + c.adj_low + c.adj_close) / 3, $N1, start=first)) / (0.015 * ema(abs((c.adj_high + c.adj_low + c.adj_close) / 3 - ema((c.adj_high + c.adj_low + c.adj_close) / 3, $N1, start=first)), $N1, start=first)), $N2, start=first)"
+}

@@ -1,0 +1,109 @@
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, expect, test, vi } from "vitest";
+import { AutoCell, autoText } from "./FxAutoMark";
+import { setLang } from "./i18n";
+import { rawKeysIn } from "./i18n/rawKeys";
+import { accountApi, fxViewApi, qqlApi, setupApi, type FxWatchRow } from "./api";
+
+afterEach(() => { vi.restoreAllMocks(); cleanup(); setLang("ja"); });
+
+const row = (auto: FxWatchRow["auto"]): FxWatchRow => ({
+  strategy: { id: "s50", version: 2 }, signal: true, since: 1, changed: 1, checked: null, last_bar: null, error: null,
+  calls: [], total_calls: 0, auto,
+});
+const mark = { account: "a1", size: "100", cross_pips: "0.3", marked_at: 1 };
+
+// A mark is taken off and put on from any device that reaches the Service (the user 2026-12-19).
+test("a mark is taken off, and offered to be put on, on any device", async () => {
+  const sent = vi.spyOn(fxViewApi, "mark").mockResolvedValue({ pairs: {} });
+  const done = vi.fn();
+  const { unmount } = render(<AutoCell pair="USD_JPY" binding={row(mark)} name="EMAの交差" busy={false} done={done} failed={() => {}} />);
+  fireEvent.click(screen.getByRole("button", { name: "EMAの交差 の自動の印を外す" }));
+  await waitFor(() => expect(done).toHaveBeenCalled());
+  expect(sent).toHaveBeenCalledWith("USD_JPY", "s50", null);
+  unmount();
+
+  // Once the mark is off, what that did and did not do is said beside the binding.
+  const cell = (auto: FxWatchRow["auto"]) => <AutoCell pair="USD_JPY" binding={row(auto)} name="EMAの交差" busy={false} done={done} failed={() => {}} />;
+  const shown = render(cell(mark));
+  expect(screen.queryByRole("status")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "EMAの交差 の自動の印を外す" }));
+  await waitFor(() => expect(sent).toHaveBeenCalledTimes(2));
+  shown.rerender(cell(null));
+  expect((await screen.findByRole("status")).textContent).toContain("印を外しました。印を外すと新しい建ては止まりますが、持っている建玉と待っている指値はすぐには消えず");
+  shown.unmount();
+
+  render(<AutoCell pair="USD_JPY" binding={row(null)} name="EMAの交差" busy={false} done={done} failed={() => {}} />);
+  expect(screen.getByText("合図だけ")).toBeTruthy();
+  expect(screen.getByRole("button", { name: "EMAの交差 を自動にする" })).toBeTruthy();
+});
+
+// What the Service answers a device that is not the owner's is shown where the other failures are.
+test("a refusal to take the mark off is told", async () => {
+  vi.spyOn(fxViewApi, "mark").mockRejectedValue(new Error("自宅LANの端末からはできません"));
+  const failed = vi.fn();
+  render(<AutoCell pair="USD_JPY" binding={row(mark)} name="EMAの交差" busy={false} done={() => {}} failed={failed} />);
+  fireEvent.click(screen.getByRole("button", { name: "EMAの交差 の自動の印を外す" }));
+  await waitFor(() => expect(failed).toHaveBeenCalledWith("自宅LANの端末からはできません"));
+});
+
+// The made-up pair marks for its made-up account alone (runtime.md 1.6.2 にせの約定), said 合成; the real accounts are not offered.
+test("the made-up pair's mark offers its made-up account alone and says its fills are made up", async () => {
+  const listed = vi.spyOn(accountApi, "list");
+  vi.spyOn(setupApi, "snapshot").mockResolvedValue({ fx_synthetic: { on: true, pair: "XTS_JPY", shown_as: "DIG/JPY", account: { account_id: "x1", name: "DIG の模擬の口座", provider: "synth-fx", env: "PAPER", stage: 2 } } } as unknown as Awaited<ReturnType<typeof setupApi.snapshot>>);
+  const sent = vi.spyOn(fxViewApi, "mark").mockResolvedValue({ pairs: {} });
+  render(<AutoCell pair="XTS_JPY" binding={row(null)} name="EMAの交差" busy={false} done={() => {}} failed={() => {}} />);
+  fireEvent.click(screen.getByRole("button", { name: "EMAの交差 を自動にする" }));
+  expect(await screen.findByRole("option", { name: "DIG の模擬の口座（x1）" })).toBeTruthy();
+  expect(screen.getByText(/合成（作りものの約定）: 架空のペアの模擬の口座に送ります/)).toBeTruthy();
+  expect(listed).not.toHaveBeenCalled();
+  fireEvent.change(screen.getByPlaceholderText("例 1000"), { target: { value: "1000" } });
+  fireEvent.click(screen.getByRole("button", { name: /^自動にする|印を付ける/ }));
+  await waitFor(() => expect(sent).toHaveBeenCalled());
+  expect(sent.mock.calls[0][0]).toBe("XTS_JPY");
+  expect(sent.mock.calls[0][2]).toMatchObject({ account: "x1", size: "1000" });
+});
+
+// The mark's cell and its dialog of terms, read in English (旧番号 2141): no Japanese is left and no key shows through.
+test("the mark's cell, its status after taking it off and the dialog of terms read in English", async () => {
+  const written = /[\u3040-\u30ff\u3400-\u9fff]/;
+  expect(autoText({ ...mark, guard_stop_pips: "20" } as never, "口座A")).toBe("自動（口座A・1回 100通貨・保険の損切り 20pips）");
+  setLang("en");
+  expect(autoText({ ...mark, size: "1000", guard_stop_pips: "20" } as never, "Account A")).toBe("Auto (Account A · 1,000 units per entry · safety stop-loss 20 pips)");
+  vi.spyOn(fxViewApi, "mark").mockResolvedValue({ pairs: {} });
+  const done = vi.fn();
+  const cell = (auto: FxWatchRow["auto"]) => <AutoCell pair="USD_JPY" binding={row(auto)} name="EMA cross" busy={false} done={done} failed={() => {}} />;
+  const shown = render(cell(mark));
+  expect(screen.getByRole("button", { name: "Take the automatic mark off EMA cross" })).toHaveTextContent("Take the mark off");
+  fireEvent.click(screen.getByRole("button", { name: "Take the automatic mark off EMA cross" }));
+  await waitFor(() => expect(done).toHaveBeenCalled());
+  shown.rerender(cell(null));
+  const status = (await screen.findByRole("status")).textContent ?? "";
+  expect(status).toContain("The mark was taken off. Taking the mark off stops new entries");
+  expect(status).toContain("“Close all”");
+  expect(written.test(status)).toBe(false);
+  expect(screen.getByText("Signal only")).toBeTruthy();
+});
+
+test("the dialog of a new mark reads in English: the terms, the fields, the stop-loss warning and the note on the safety stop", async () => {
+  setLang("en");
+  vi.spyOn(accountApi, "list").mockResolvedValue({ accounts: [] } as never);
+  vi.spyOn(qqlApi, "runQuery").mockResolvedValue({ columns: ["worst_pips"], rows: [[-12], [-25], [-8], [-40]], total_rows: 4, truncated: false } as never);
+  render(<AutoCell pair="USD_JPY" binding={{ ...row(null), has_stop_loss: false }} name="EMA cross" busy={false} done={() => {}} failed={() => {}} />);
+  fireEvent.click(screen.getByRole("button", { name: "Make EMA cross automatic" }));
+  const dialog = await screen.findByRole("dialog", { name: "Make EMA cross automatic" });
+  const text = () => dialog.textContent ?? "";
+  expect(text()).toContain("From the signals of EMA cross (s50 version 2), orders are sent to the account you choose.");
+  expect(text()).toContain("This rule has no stop-loss.");
+  expect(await within(dialog).findByRole("option", { name: "There is no GMO Coin account at order stage 2 or higher" })).toBeTruthy();
+  expect(within(dialog).getByPlaceholderText("e.g. 1000")).toBeTruthy();
+  expect(within(dialog).getByText(/^Safety stop-loss \(pips, optional\)/)).toBeTruthy();
+  expect(within(dialog).getByPlaceholderText("Left empty, none is attached")).toBeTruthy();
+  expect(within(dialog).getByRole("button", { name: "Cancel" })).toBeTruthy();
+  expect(within(dialog).getByRole("button", { name: "Make automatic" })).toBeDisabled();
+  expect(text()).toContain("How the safety stop-loss differs from the trial");
+  await waitFor(() => expect(text()).toContain("how far 4 trades moved against the entry before they were settled: the largest 40.0 pips; 1 in 10 went 35.5 pips or more; half went 18.5 pips or more."));
+  expect(text()).toContain("In the trial of the last year (");
+  expect(text().match(/[\u3040-\u30ff\u3400-\u9fff]+/g)).toBeNull();
+  expect(rawKeysIn(text())).toEqual([]);
+});

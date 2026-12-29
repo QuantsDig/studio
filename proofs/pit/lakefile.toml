@@ -1,0 +1,5 @@
+name = "qrp-pit"
+defaultTargets = ["QrpPit"]
+
+[[lean_lib]]
+name = "QrpPit"

@@ -1,0 +1,6 @@
+{
+  "name": "relative_volume",
+  "description": "出来高比",
+  "purpose": "出来高がふだんの何倍か",
+  "source": "$Window:20\ninput primary s: equity_bar\n\ns.adj_volume/rolling_mean(s.adj_volume,$Window)"
+}

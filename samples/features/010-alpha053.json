@@ -1,0 +1,6 @@
+{
+  "name": "alpha053",
+  "description": "Alpha#53",
+  "purpose": "定番の式（Alpha#53）。高値・安値の間での終値の位置の変化。出典: Z. Kakushadze 「101 Formulaic Alphas」 Wilmott 2016年84号（式は DSL で書いた記述で、分母に 0.001 を足した形）",
+  "source": "$Window:9\ninput primary s: equity_bar\n\n-difference(((s.close-s.low)-(s.high-s.close))/((s.close-s.low)+0.001),$Window)"
+}

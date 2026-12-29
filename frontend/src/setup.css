@@ -1,0 +1,175 @@
+/* Setup-specific table and dialog layout. Shared visuals live in styles.css. */
+.setup-basics,
+.setup-basics > div {
+  display: flex;
+  align-items: center;
+  gap: 1.5rem;
+  flex-wrap: wrap;
+}
+.setup-basics {
+  justify-content: space-between;
+}
+.setup-basics span {
+  font-size: 0.9rem;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.setup-basics strong {
+  color: var(--text);
+  margin-left: 0.3rem;
+}
+.asset-scroll {
+  overflow-x: auto;
+  margin-top: 1rem;
+}
+.asset-table thead th {
+  background: var(--page);
+  color: var(--muted);
+  font-size: 0.76rem;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.asset-table small {
+  display: block;
+  font-size: 0.72rem;
+  margin-top: 0.35rem;
+}
+.asset-table > tbody > tr > td {
+  min-width: 8rem;
+}
+.asset-progress {
+  margin-top: 0.7rem;
+}
+.asset-progress progress {
+  width: 100%;
+  accent-color: var(--accent);
+}
+.asset-progress .task-wait {
+  display: block;
+  margin-top: 0.3rem;
+  padding: 0.3rem 0.5rem;
+  border-radius: 6px;
+  background: var(--soft);
+}
+.setup-dialog {
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 1.5rem;
+  width: min(760px, calc(100% - 2rem));
+  max-height: calc(100vh - 3rem);
+  overflow-y: auto;
+  box-shadow: 0 20px 70px #18233833;
+}
+/* The browser centres a modal dialog with `margin: auto`; a page's own `.page > * { margin: 0 }` (features, strategies) took it away and left the dialog at the top left. */
+dialog.setup-dialog { margin: auto; }
+.setup-dialog::backdrop {
+  background: #18233866;
+}
+.setup-dialog .section-heading {
+  margin-bottom: 1.5rem;
+}
+.setup-dialog input[type="checkbox"] {
+  width: auto;
+  margin-right: 0.5rem;
+  accent-color: var(--accent);
+}
+.setup-dialog button {
+  margin: 0.25rem 0.4rem 0.25rem 0;
+}
+.setup-dialog section {
+  margin-top: 1.25rem;
+}
+@media (max-width: 700px) {
+  .setup-basics > div {
+    gap: 0.8rem 1.2rem;
+  }
+  /* A line such as 「LINE 未設定・メール 未設定」 wraps instead of pushing the page 10px wide at 375px. */
+  .setup-basics span {
+    white-space: normal;
+  }
+  .setup-dialog {
+    padding: 1rem;
+  }
+  .asset-scroll {
+    padding-bottom: 0.5rem;
+  }
+}
+
+.setup-page,
+.setup-page > * {
+  min-width: 0;
+}
+.asset-scroll {
+  max-width: 100%;
+}
+.task-list {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+.task-list li {
+  border-top: 1px solid var(--border);
+  padding: 0.6rem 0;
+}
+.task-list small {
+  display: block;
+}
+
+/* Narrow screens: each row becomes a card so the action column is not scrolled out of view. */
+@media (max-width: 640px) {
+  .asset-table, .asset-table tbody, .asset-table tr, .asset-table th, .asset-table td { display: block; }
+  .asset-table thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .asset-table > tbody > tr { border-bottom: 1px solid var(--border); padding: 0.8rem 0; }
+  .asset-table > tbody > tr > td { min-width: 0; }
+  .asset-table > tbody > tr > th, .asset-table > tbody > tr > td { padding: 0.25rem 0; border: 0; }
+  .asset-table > tbody > tr > td::before { content: attr(data-label); display: block; color: var(--muted); font-size: 0.72rem; }
+}
+.setup-basics small { flex-basis: 100%; font-size: 0.82rem; }
+
+.mcp-config {
+  overflow-x: auto;
+  white-space: pre;
+  padding: 0.75rem;
+  border: 1px solid var(--border, #ccc);
+  border-radius: 6px;
+  font-size: 0.85rem;
+}
+
+.setup-steps { margin: 0 0 1rem; padding-left: 1.3rem; display: grid; gap: .15rem; font-size: .9rem; }
+.setup-steps li[aria-current="step"] { font-weight: 700; }
+.setup-steps small { margin-left: .3rem; font-weight: 400; }
+
+.setup-basics > .setup-actions { gap: 0.6rem; }
+.setup-toc { display: flex; flex-wrap: wrap; gap: 0 1.2rem; font-size: .9rem; }
+.setup-toc a { display: inline-flex; align-items: center; min-height: 32px; }
+@media (max-width: 700px) { .setup-toc a { min-height: 44px; } }
+section[id^="setup-"] { scroll-margin-top: .75rem; }
+.latest-report-text { white-space: pre-wrap; word-break: break-word; max-height: 60vh; overflow: auto; padding: 0.8rem; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); font-size: 0.88rem; line-height: 1.6; }
+
+/* The next step of each provider, one line each (with the button that opens it). */
+.provider-next { margin: .25rem 0 0; padding-left: 1.1rem; }
+.provider-next li { margin: .1rem 0; }
+/* The span of a line in the .setup-basics frame is not held on one line: a long English sentence went past the screen (旧番号 1449). */
+.provider-next span { white-space: normal; }
+
+/* 為替の取り込み: the pairs and their last run, and the form and its one more confirmation. */
+.fx-keep > div { align-items: flex-start; flex-direction: column; gap: .4rem; }
+.fx-keep-rows { list-style: none; margin: 0; padding: 0; display: grid; gap: .6rem; }
+.fx-keep-rows li { display: flex; flex-direction: column; gap: .15rem; }
+.fx-keep .fx-keep-rows strong { margin-left: 0; }
+.fx-follow-pairs { margin: .2rem 0; padding-left: 1.1rem; }
+.fx-follow-edit { display: grid; gap: .4rem; margin: .4rem 0; }
+.fx-follow-edit fieldset { display: flex; flex-wrap: wrap; gap: .25rem .9rem; border: 1px solid var(--border); border-radius: 6px; padding: .3rem .6rem; }
+.fx-follow-confirm { margin: .4rem 0; }
+.fx-follow-note { display: block; margin-top: .3rem; }
+.builtin-sources { margin: .35rem 0 0; }
+.builtin-sources summary { cursor: pointer; }
+.builtin-sources ul { margin: .25rem 0 0; padding-left: 1.1rem; }
+.builtin-sources li { margin: .1rem 0; display: flex; flex-wrap: wrap; gap: .1rem .5rem; align-items: baseline; }
+
+/* The language choice: two short options in a row (the card style of .setup-option is for long ones). */
+.language-choice { display: flex; flex-wrap: wrap; align-items: center; gap: .25rem 1.2rem; }
+.language-choice legend { float: left; margin-right: 1.2rem; padding: 0; font-weight: 600; }
+.language-choice label:not(.setup-option) { display: inline-flex; align-items: center; gap: .4rem; margin: 0; }

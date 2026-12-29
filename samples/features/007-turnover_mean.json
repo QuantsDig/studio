@@ -1,0 +1,6 @@
+{
+  "name": "turnover_mean",
+  "description": "平均売買代金",
+  "purpose": "売買の厚み（流動性）。売買代金の平均",
+  "source": "$Window:20\ninput primary s: equity_bar\n\nrolling_mean(s.turnover,$Window)"
+}

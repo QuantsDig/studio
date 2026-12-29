@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  IBKR プロバイダ(attach)を、ログイン中のユーザーの LaunchAgent として常駐させる雛形。
+  launchd は ~ や $HOME を展開しないので、<YOUR_BINARY_PATH>(1 か所)と <YOUR_HOME>(3 か所)を、
+  自分の絶対パスに書き換えてから使う(下の ★1〜★3 の印)。詳しくは一つ上の階層の README.md の「常駐(launchd)」。
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.qrp.provider-ibkr</string>
+
+  <!-- ★1 <YOUR_BINARY_PATH>: qrp-provider-ibkr の絶対パス(例: /Users/あなた/bin/qrp-provider-ibkr)。
+       launchd は PATH を探さないので、フルパスで書く。socket オプションを書かないので、ソケットは既定の
+       ~/.qrp-rs/providers/ibkr.sock(HOME は下の環境変数)になる。 -->
+  <key>ProgramArguments</key>
+  <array>
+    <string>&lt;YOUR_BINARY_PATH&gt;</string>
+    <string>--attach</string>
+  </array>
+
+  <!-- ★2 <YOUR_HOME>: 自分のホームディレクトリの絶対パス(例: /Users/あなた)。既定のソケットの場所を決める。
+       渡すのはこれだけ(QRP の鍵や IBKR の資格情報は渡さない。Gateway のログインは Gateway が持つ)。 -->
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key>
+    <string>&lt;YOUR_HOME&gt;</string>
+  </dict>
+
+  <!-- ログイン時に起動する。 -->
+  <key>RunAtLoad</key>
+  <true/>
+
+  <!-- 異常終了(クラッシュ・シグナル・終了コードが 0 以外)したら起動し直す。正常終了(0)では起こさない。
+       終了コード 2 は「別のプロバイダが同じ名前で動いている(ロックが取れない)」「引数の誤り」で、直るまで繰り返しても
+       意味がないので、ThrottleInterval で試す間隔を空ける。 -->
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+
+  <!-- 起動し直しの最短間隔(秒)。既定の 10 秒だと、終了コード 2 が続くとき 1 日に約 8,600 回起動し直してログに積む。
+       30 秒なら、手で動かしている別のプロバイダが終わったあとに引き継ぐ早さとしても足りる。 -->
+  <key>ThrottleInterval</key>
+  <integer>30</integer>
+
+  <!-- ★3 <YOUR_HOME>(2 か所): ログ。launchd は置き場(ディレクトリ)を作らないので、先に
+       <YOUR_HOME>/.qrp-rs/logs を作っておく。ログに口座番号・金額は書かない設計だが、
+       大きくなりうる(ローテーションはしない)。 -->
+  <key>StandardOutPath</key>
+  <string>&lt;YOUR_HOME&gt;/.qrp-rs/logs/ibkr.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>&lt;YOUR_HOME&gt;/.qrp-rs/logs/ibkr.err.log</string>
+</dict>
+</plist>

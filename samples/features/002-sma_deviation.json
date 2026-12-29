@@ -1,0 +1,6 @@
+{
+  "name": "sma_deviation",
+  "description": "移動平均乖離率",
+  "purpose": "終値が移動平均からどれだけ離れているか（買われすぎ・売られすぎ）",
+  "source": "$Window:25\ninput primary s: equity_bar\n\ns.adj_close/rolling_mean(s.adj_close,$Window)-1"
+}

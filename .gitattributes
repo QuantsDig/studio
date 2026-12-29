@@ -1,0 +1,3 @@
+# Check out text files with LF on every OS (Windows too), so that fixtures and expected
+# outputs read by the tests are the same bytes everywhere.
+* text=auto eol=lf

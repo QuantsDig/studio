@@ -1,0 +1,6 @@
+{
+  "name": "close_return",
+  "description": "終値リターン（期間）",
+  "purpose": "値動きの勢い。Window 日前の終値からどれだけ上がったか・下がったか",
+  "source": "$Window:20\ninput primary s: equity_bar\n\npct_change(s.adj_close,$Window)"
+}

@@ -1,0 +1,6 @@
+{
+  "name": "bm_topix100_cap_monthly",
+  "description": "TOPIX100相当（Core30+Large70）の時価総額加重リターン（月次リバランス。Light取得後に値が出る）",
+  "purpose": "成績や銘柄の動きを比べる基準（市場・業種の平均）と、それに対する銘柄の動き",
+  "source": "input primary s: equity_bar\n\nsum(pct_change(s.adj_close,1) * lag(month_start(s.market_cap) * s.adj_close / month_start(s.adj_close), 1) * lag(s.topix100,1)) / sum(lag(month_start(s.market_cap) * s.adj_close / month_start(s.adj_close), 1) * lag(s.topix100,1) * is_known(pct_change(s.adj_close,1)))"
+}

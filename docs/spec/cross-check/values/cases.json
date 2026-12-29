@@ -1,0 +1,542 @@
+[
+ {
+  "name": "abs_difference",
+  "source": "input primary c: equity_bar\nabs(difference(c.close, 1))"
+ },
+ {
+  "name": "log_ratio",
+  "source": "input primary c: equity_bar\nlog(c.close / lag(c.close, 1))"
+ },
+ {
+  "name": "sqrt_ratio",
+  "source": "input primary c: equity_bar\nsqrt(c.high / c.low)"
+ },
+ {
+  "name": "sign_difference",
+  "source": "input primary c: equity_bar\nsign(difference(c.close, 1))"
+ },
+ {
+  "name": "clip_change",
+  "source": "input primary c: equity_bar\nclip(pct_change(c.close, 1), -0.01, 0.01)"
+ },
+ {
+  "name": "if_up",
+  "source": "input primary c: equity_bar\nif(c.close > c.open, c.high - c.close, c.close - c.low)"
+ },
+ {
+  "name": "max_two",
+  "source": "input primary c: equity_bar\nmax(c.open, c.close) - min(c.open, c.close)"
+ },
+ {
+  "name": "between_change",
+  "source": "input primary c: equity_bar\nif(between(pct_change(c.close, 1), -0.005, 0.005), 1, 0)"
+ },
+ {
+  "name": "digital_score",
+  "source": "input primary c: equity_bar\ndigital_score(pct_change(c.close, 1), 0, 0.02)"
+ },
+ {
+  "name": "linear_score",
+  "source": "input primary c: equity_bar\nlinear_score(pct_change(c.close, 3), -0.03, 0.03)"
+ },
+ {
+  "name": "normal_score",
+  "source": "input primary c: equity_bar\nnormal_score(pct_change(c.close, 1), 0, 0.01)"
+ },
+ {
+  "name": "is_known_or",
+  "source": "input primary c: equity_bar\nif(is_known(lag(c.close, 5)) | c.volume > 0, 1, 0)"
+ },
+ {
+  "name": "kleene_and",
+  "source": "input primary c: equity_bar\nif(pct_change(c.close, 1) > 0 & c.volume / lag(c.volume, 1) > 1, 1, 0)"
+ },
+ {
+  "name": "divide_by_volume",
+  "source": "input primary c: equity_bar\nc.close / c.volume"
+ },
+ {
+  "name": "lag_3",
+  "source": "input primary c: equity_bar\nlag(c.close, 3)"
+ },
+ {
+  "name": "difference_5",
+  "source": "input primary c: equity_bar\ndifference(c.close, 5)"
+ },
+ {
+  "name": "pct_change_1",
+  "source": "input primary c: equity_bar\npct_change(c.close, 1)"
+ },
+ {
+  "name": "pct_change_10",
+  "source": "input primary c: equity_bar\npct_change(c.close, 10)"
+ },
+ {
+  "name": "rolling_mean_3",
+  "source": "input primary c: equity_bar\nrolling_mean(c.close, 3)"
+ },
+ {
+  "name": "rolling_sum_3",
+  "source": "input primary c: equity_bar\nrolling_sum(c.close, 3)"
+ },
+ {
+  "name": "rolling_min_3",
+  "source": "input primary c: equity_bar\nrolling_min(c.close, 3)"
+ },
+ {
+  "name": "rolling_max_3",
+  "source": "input primary c: equity_bar\nrolling_max(c.close, 3)"
+ },
+ {
+  "name": "wma_3",
+  "source": "input primary c: equity_bar\nwma(c.close, 3)"
+ },
+ {
+  "name": "rolling_std_3",
+  "source": "input primary c: equity_bar\nrolling_std(c.close, 3)"
+ },
+ {
+  "name": "rolling_mean_abs_dev_3",
+  "source": "input primary c: equity_bar\nrolling_mean_abs_dev(c.close, 3)"
+ },
+ {
+  "name": "rolling_zscore_3",
+  "source": "input primary c: equity_bar\nrolling_zscore(c.close, 3)"
+ },
+ {
+  "name": "rolling_rank_3",
+  "source": "input primary c: equity_bar\nrolling_rank(c.close, 3)"
+ },
+ {
+  "name": "rolling_mean_20",
+  "source": "input primary c: equity_bar\nrolling_mean(c.close, 20)"
+ },
+ {
+  "name": "rolling_sum_20",
+  "source": "input primary c: equity_bar\nrolling_sum(c.close, 20)"
+ },
+ {
+  "name": "rolling_min_20",
+  "source": "input primary c: equity_bar\nrolling_min(c.close, 20)"
+ },
+ {
+  "name": "rolling_max_20",
+  "source": "input primary c: equity_bar\nrolling_max(c.close, 20)"
+ },
+ {
+  "name": "wma_20",
+  "source": "input primary c: equity_bar\nwma(c.close, 20)"
+ },
+ {
+  "name": "rolling_std_20",
+  "source": "input primary c: equity_bar\nrolling_std(c.close, 20)"
+ },
+ {
+  "name": "rolling_mean_abs_dev_20",
+  "source": "input primary c: equity_bar\nrolling_mean_abs_dev(c.close, 20)"
+ },
+ {
+  "name": "rolling_zscore_20",
+  "source": "input primary c: equity_bar\nrolling_zscore(c.close, 20)"
+ },
+ {
+  "name": "rolling_rank_20",
+  "source": "input primary c: equity_bar\nrolling_rank(c.close, 20)"
+ },
+ {
+  "name": "rolling_std_change_10",
+  "source": "input primary c: equity_bar\nrolling_std(pct_change(c.close, 1), 10)"
+ },
+ {
+  "name": "rolling_zscore_volume_5",
+  "source": "input primary c: equity_bar\nrolling_zscore(c.volume, 5)"
+ },
+ {
+  "name": "rci_9",
+  "source": "input primary c: equity_bar\nrci(c.close, 9)"
+ },
+ {
+  "name": "bollinger_upper_20",
+  "source": "input primary c: equity_bar\nrolling_mean(c.close, 20) + 2 * rolling_std(c.close, 20)"
+ },
+ {
+  "name": "band_position_20",
+  "source": "input primary c: equity_bar\n(c.close - rolling_min(c.low, 20)) / (rolling_max(c.high, 20) - rolling_min(c.low, 20))"
+ },
+ {
+  "name": "rolling_corr_5",
+  "source": "input primary c: equity_bar\nrolling_corr(c.close, c.volume, 5)"
+ },
+ {
+  "name": "rolling_corr_20",
+  "source": "input primary c: equity_bar\nrolling_corr(pct_change(c.close, 1), pct_change(c.volume, 1), 20)"
+ },
+ {
+  "name": "rolling_beta_5",
+  "source": "input primary c: equity_bar\nrolling_beta(c.close, c.volume, 5)"
+ },
+ {
+  "name": "rolling_beta_swapped_5",
+  "source": "input primary c: equity_bar\nrolling_beta(c.volume, c.close, 5)"
+ },
+ {
+  "name": "rolling_corr_when_10",
+  "source": "input primary c: equity_bar\nrolling_corr_when(c.close > c.open, c.close, c.volume, 10)"
+ },
+ {
+  "name": "rolling_beta_when_10",
+  "source": "input primary c: equity_bar\nrolling_beta_when(c.close > c.open, c.volume, c.close, 10)"
+ },
+ {
+  "name": "ema_5",
+  "source": "input primary c: equity_bar\nema(c.close, 5, start=\"2024-01-12\")"
+ },
+ {
+  "name": "ema_12_minus_26",
+  "source": "input primary c: equity_bar\nema(c.close, 12, start=\"2024-01-12\") - ema(c.close, 26, start=\"2024-01-12\")"
+ },
+ {
+  "name": "wilder_mean_14",
+  "source": "input primary c: equity_bar\nwilder_mean(abs(difference(c.close, 1)), 14, start=\"2024-01-12\")"
+ },
+ {
+  "name": "rsi_like_14",
+  "source": "input primary c: equity_bar\nwilder_mean(max(difference(c.close, 1), 0), 14, start=\"2024-01-12\") / (wilder_mean(max(difference(c.close, 1), 0), 14, start=\"2024-01-12\") + wilder_mean(max(-difference(c.close, 1), 0), 14, start=\"2024-01-12\"))"
+ },
+ {
+  "name": "cumulative_max",
+  "source": "input primary c: equity_bar\ncumulative_max(c.high, start=\"2024-01-12\")"
+ },
+ {
+  "name": "cumulative_sum",
+  "source": "input primary c: equity_bar\ncumulative_sum(c.volume, start=\"2024-01-12\")"
+ },
+ {
+  "name": "bars_since_up",
+  "source": "input primary c: equity_bar\nbars_since(pct_change(c.close, 1) > 0.01, start=\"2024-01-12\")"
+ },
+ {
+  "name": "value_when_up",
+  "source": "input primary c: equity_bar\nvalue_when(pct_change(c.close, 1) > 0.01, c.close, start=\"2024-01-12\")"
+ },
+ {
+  "name": "min_since_up",
+  "source": "input primary c: equity_bar\nmin_since(pct_change(c.close, 1) > 0.01, c.low, start=\"2024-01-12\")"
+ },
+ {
+  "name": "max_since_up",
+  "source": "input primary c: equity_bar\nmax_since(pct_change(c.close, 1) > 0.01, c.high, start=\"2024-01-12\")"
+ },
+ {
+  "name": "mean_since_up",
+  "source": "input primary c: equity_bar\nmean_since(pct_change(c.close, 1) > 0.01, c.close, start=\"2024-01-12\")"
+ },
+ {
+  "name": "feature_close_return",
+  "source": "$Window:20\ninput primary s: equity_bar\n\npct_change(s.adj_close,$Window)"
+ },
+ {
+  "name": "feature_sma_deviation",
+  "source": "$Window:25\ninput primary s: equity_bar\n\ns.adj_close/rolling_mean(s.adj_close,$Window)-1"
+ },
+ {
+  "name": "feature_sma_ratio",
+  "source": "$Short:5\n$Long:20\ninput primary s: equity_bar\n\nrolling_mean(s.adj_close,$Short)/rolling_mean(s.adj_close,$Long)-1"
+ },
+ {
+  "name": "feature_volatility",
+  "source": "$Window:20\ninput primary s: equity_bar\n\nrolling_std(pct_change(s.adj_close,1),$Window)"
+ },
+ {
+  "name": "feature_rci_close",
+  "source": "$Window:9\ninput primary s: equity_bar\n\nrci(s.adj_close,$Window)"
+ },
+ {
+  "name": "feature_dist_high",
+  "source": "$Window:20\ninput primary s: equity_bar\n\ns.adj_close/rolling_max(s.adj_high,$Window)-1"
+ },
+ {
+  "name": "feature_turnover_mean",
+  "source": "$Window:20\ninput primary s: equity_bar\n\nrolling_mean(s.turnover,$Window)"
+ },
+ {
+  "name": "feature_turnover_surge",
+  "source": "$Window:20\ninput primary s: equity_bar\n\ns.turnover/rolling_mean(lag(s.turnover,1),$Window)"
+ },
+ {
+  "name": "feature_stoch_k",
+  "source": "$Window:14\ninput primary s: equity_bar\n\n(s.adj_close-rolling_min(s.adj_low,$Window))/(rolling_max(s.adj_high,$Window)-rolling_min(s.adj_low,$Window))"
+ },
+ {
+  "name": "feature_alpha053",
+  "source": "$Window:9\ninput primary s: equity_bar\n\n-difference(((s.close-s.low)-(s.high-s.close))/((s.close-s.low)+0.001),$Window)"
+ },
+ {
+  "name": "feature_alpha101",
+  "source": "input primary s: equity_bar\n\n(s.close-s.open)/((s.high-s.low)+0.001)"
+ },
+ {
+  "name": "feature_amihud",
+  "source": "$Window:20\ninput primary s: equity_bar\n\nrolling_mean(abs(pct_change(s.adj_close,1))/s.turnover,$Window)"
+ },
+ {
+  "name": "feature_dist_low",
+  "source": "$Window:20\ninput primary s: equity_bar\n\ns.adj_close/rolling_min(s.adj_low,$Window)-1"
+ },
+ {
+  "name": "feature_relative_volume",
+  "source": "$Window:20\ninput primary s: equity_bar\n\ns.adj_volume/rolling_mean(s.adj_volume,$Window)"
+ },
+ {
+  "name": "feature_atr_pct",
+  "source": "$Window:14\ninput primary s: equity_bar\n\nrolling_mean((s.adj_high-s.adj_low+abs(s.adj_high-lag(s.adj_close,1))+abs(s.adj_low-lag(s.adj_close,1)))/2,$Window)/s.adj_close"
+ },
+ {
+  "name": "feature_bb_width",
+  "source": "$Window:20\ninput primary s: equity_bar\n\n4*rolling_std(s.adj_close,$Window)/rolling_mean(s.adj_close,$Window)"
+ },
+ {
+  "name": "feature_bb_z",
+  "source": "$Window:20\ninput primary s: equity_bar\n\nrolling_zscore(s.adj_close,$Window)"
+ },
+ {
+  "name": "feature_gap",
+  "source": "input primary s: equity_bar\n\ns.adj_open/lag(s.adj_close,1)-1"
+ },
+ {
+  "name": "feature_intraday",
+  "source": "input primary s: equity_bar\n\ns.adj_close/s.adj_open-1"
+ },
+ {
+  "name": "feature_intraday_sum",
+  "source": "$Window:20\ninput primary s: equity_bar\n\nrolling_sum(s.adj_close/s.adj_open-1,$Window)"
+ },
+ {
+  "name": "feature_overnight_sum",
+  "source": "$Window:20\ninput primary s: equity_bar\n\nrolling_sum(s.adj_open/lag(s.adj_close,1)-1,$Window)"
+ },
+ {
+  "name": "feature_max_return",
+  "source": "$Window:20\ninput primary s: equity_bar\n\nrolling_max(pct_change(s.adj_close,1),$Window)"
+ },
+ {
+  "name": "feature_min_return",
+  "source": "$Window:20\ninput primary s: equity_bar\n\nrolling_min(pct_change(s.adj_close,1),$Window)"
+ },
+ {
+  "name": "feature_parkinson",
+  "source": "$Window:20\ninput primary s: equity_bar\n\nsqrt(rolling_mean(log(s.adj_high/s.adj_low)*log(s.adj_high/s.adj_low),$Window)/2.772588722239781)"
+ },
+ {
+  "name": "feature_range_pct",
+  "source": "input primary s: equity_bar\n\n(s.adj_high-s.adj_low)/s.adj_close"
+ },
+ {
+  "name": "feature_return_z",
+  "source": "$Window:20\ninput primary s: equity_bar\n\nrolling_zscore(pct_change(s.adj_close,1),$Window)"
+ },
+ {
+  "name": "feature_up_ratio",
+  "source": "$Window:20\ninput primary s: equity_bar\n\nrolling_mean(digital_score(pct_change(s.adj_close,1),0.000001,1000000),$Window)"
+ },
+ {
+  "name": "feature_vwap_deviation",
+  "source": "$Window:20\ninput primary s: equity_bar\n\ns.adj_close/(rolling_sum(s.adj_close*s.adj_volume,$Window)/rolling_sum(s.adj_volume,$Window))-1"
+ },
+ {
+  "name": "feature_excess_vs_market",
+  "source": "$Window:1\ninput primary s: equity_bar\n\npct_change(s.adj_close,$Window) - mean(pct_change(s.adj_close,$Window))"
+ },
+ {
+  "name": "feature_excess_vs_sector",
+  "source": "$Window:1\ninput primary s: equity_bar\ninput g: sector33\n\npct_change(s.adj_close,$Window) - group_mean(pct_change(s.adj_close,$Window), g)"
+ },
+ {
+  "name": "feature_market_cap_rank",
+  "source": "input primary c: equity_bar\nrank(c.market_cap)"
+ },
+ {
+  "name": "feature_engulf_up",
+  "source": "input primary c: equity_bar\nlag(c.adj_close,1) < lag(c.adj_open,1) & c.adj_close > c.adj_open & c.adj_open <= lag(c.adj_close,1) & c.adj_close >= lag(c.adj_open,1)"
+ },
+ {
+  "name": "feature_engulf_down",
+  "source": "input primary c: equity_bar\nlag(c.adj_close,1) > lag(c.adj_open,1) & c.adj_close < c.adj_open & c.adj_open >= lag(c.adj_close,1) & c.adj_close <= lag(c.adj_open,1)"
+ },
+ {
+  "name": "feature_harami_up",
+  "source": "input primary c: equity_bar\nlag(c.adj_close,1) < lag(c.adj_open,1) & c.adj_close > c.adj_open & c.adj_open >= lag(c.adj_close,1) & c.adj_close <= lag(c.adj_open,1)"
+ },
+ {
+  "name": "feature_harami_down",
+  "source": "input primary c: equity_bar\nlag(c.adj_close,1) > lag(c.adj_open,1) & c.adj_close < c.adj_open & c.adj_open <= lag(c.adj_close,1) & c.adj_close >= lag(c.adj_open,1)"
+ },
+ {
+  "name": "feature_candle_hammer",
+  "source": "input primary c: equity_bar\n(min(c.open,c.close) - c.low) >= 2 * abs(c.close - c.open) & (c.high - max(c.open,c.close)) <= abs(c.close - c.open) * 0.5 & c.high > c.low & c.close != c.open"
+ },
+ {
+  "name": "feature_candle_shooting_star",
+  "source": "input primary c: equity_bar\n(c.high - max(c.open,c.close)) >= 2 * abs(c.close - c.open) & (min(c.open,c.close) - c.low) <= abs(c.close - c.open) * 0.5 & c.high > c.low & c.close != c.open"
+ },
+ {
+  "name": "feature_candle_doji",
+  "source": "input primary c: equity_bar\nabs(c.close - c.open) <= 0.1 * (c.high - c.low) & c.high > c.low"
+ },
+ {
+  "name": "feature_ema_deviation",
+  "source": "$Window:25\ninput primary s: equity_bar\n\ns.adj_close/ema(s.adj_close,$Window,start=first)-1"
+ },
+ {
+  "name": "feature_macd_ratio",
+  "source": "$Short:12\n$Long:26\ninput primary s: equity_bar\n\nema(s.adj_close,$Short,start=first)/ema(s.adj_close,$Long,start=first)-1"
+ },
+ {
+  "name": "feature_rsi_wilder",
+  "source": "$Period:14\ninput primary s: equity_bar\n\n100*wilder_mean((difference(s.adj_close,1)+abs(difference(s.adj_close,1)))/2,$Period,start=first)/(wilder_mean((difference(s.adj_close,1)+abs(difference(s.adj_close,1)))/2,$Period,start=first)+wilder_mean((abs(difference(s.adj_close,1))-difference(s.adj_close,1))/2,$Period,start=first))"
+ },
+ {
+  "name": "feature_n_day_low",
+  "source": "$Window:10\n$Lag:1\ninput primary s: equity_bar\n\nlag(rolling_min(s.adj_close,$Window),$Lag)*s.close/s.adj_close"
+ },
+ {
+  "name": "feature_bb_upper",
+  "source": "$Window:20\n$K:2\ninput primary s: equity_bar\n\n(rolling_mean(s.adj_close,$Window)+$K*rolling_std(s.adj_close,$Window))*s.close/s.adj_close"
+ },
+ {
+  "name": "feature_bb_middle",
+  "source": "$Window:20\ninput primary s: equity_bar\n\nrolling_mean(s.adj_close,$Window)*s.close/s.adj_close"
+ },
+ {
+  "name": "feature_bb_lower",
+  "source": "$Window:20\n$K:2\ninput primary s: equity_bar\n\n(rolling_mean(s.adj_close,$Window)-$K*rolling_std(s.adj_close,$Window))*s.close/s.adj_close"
+ },
+ {
+  "name": "feature_ema_n",
+  "source": "$Span:12\ninput primary s: equity_bar\n\nema(s.adj_close,$Span,start=first)*s.close/s.adj_close"
+ },
+ {
+  "name": "feature_macd_line",
+  "source": "$Short:12\n$Long:26\ninput primary s: equity_bar\n\n(ema(s.adj_close,$Short,start=first)-ema(s.adj_close,$Long,start=first))*s.close/s.adj_close"
+ },
+ {
+  "name": "feature_macd_signal",
+  "source": "$Short:12\n$Long:26\n$Signal:9\ninput primary s: equity_bar\n\nema(ema(s.adj_close,$Short,start=first)-ema(s.adj_close,$Long,start=first),$Signal,start=first)*s.close/s.adj_close"
+ },
+ {
+  "name": "feature_macd_hist",
+  "source": "$Short:12\n$Long:26\n$Signal:9\ninput primary s: equity_bar\n\n((ema(s.adj_close,$Short,start=first)-ema(s.adj_close,$Long,start=first))-ema(ema(s.adj_close,$Short,start=first)-ema(s.adj_close,$Long,start=first),$Signal,start=first))*s.close/s.adj_close"
+ },
+ {
+  "name": "feature_rsi",
+  "source": "$Period:14\ninput primary c: equity_bar\n100 * wilder_mean(max(difference(c.adj_close, 1), 0), $Period, start=first) / (wilder_mean(max(difference(c.adj_close, 1), 0), $Period, start=first) + wilder_mean(max(-difference(c.adj_close, 1), 0), $Period, start=first))"
+ },
+ {
+  "name": "feature_rci_100",
+  "source": "$Period:9\ninput primary c: equity_bar\n100 * rci(c.adj_close, $Period)"
+ },
+ {
+  "name": "feature_cci",
+  "source": "$Period:20\ninput primary c: equity_bar\n(((c.adj_high + c.adj_low + c.adj_close) / 3) - rolling_mean((c.adj_high + c.adj_low + c.adj_close) / 3, $Period)) / (0.015 * rolling_mean_abs_dev((c.adj_high + c.adj_low + c.adj_close) / 3, $Period))"
+ },
+ {
+  "name": "feature_plus_di",
+  "source": "$Period:14\ninput primary c: equity_bar\n100 * wilder_mean(if(difference(c.adj_high, 1) > -difference(c.adj_low, 1) & difference(c.adj_high, 1) > 0, difference(c.adj_high, 1), 0), $Period, start=first) / wilder_mean(max(c.adj_high - c.adj_low, max(abs(c.adj_high - lag(c.adj_close, 1)), abs(c.adj_low - lag(c.adj_close, 1)))), $Period, start=first)"
+ },
+ {
+  "name": "feature_minus_di",
+  "source": "$Period:14\ninput primary c: equity_bar\n100 * wilder_mean(if(-difference(c.adj_low, 1) > difference(c.adj_high, 1) & -difference(c.adj_low, 1) > 0, -difference(c.adj_low, 1), 0), $Period, start=first) / wilder_mean(max(c.adj_high - c.adj_low, max(abs(c.adj_high - lag(c.adj_close, 1)), abs(c.adj_low - lag(c.adj_close, 1)))), $Period, start=first)"
+ },
+ {
+  "name": "feature_adx",
+  "source": "$Period:14\ninput primary c: equity_bar\nwilder_mean(100 * abs((100 * wilder_mean(if(difference(c.adj_high, 1) > -difference(c.adj_low, 1) & difference(c.adj_high, 1) > 0, difference(c.adj_high, 1), 0), $Period, start=first) / wilder_mean(max(c.adj_high - c.adj_low, max(abs(c.adj_high - lag(c.adj_close, 1)), abs(c.adj_low - lag(c.adj_close, 1)))), $Period, start=first)) - (100 * wilder_mean(if(-difference(c.adj_low, 1) > difference(c.adj_high, 1) & -difference(c.adj_low, 1) > 0, -difference(c.adj_low, 1), 0), $Period, start=first) / wilder_mean(max(c.adj_high - c.adj_low, max(abs(c.adj_high - lag(c.adj_close, 1)), abs(c.adj_low - lag(c.adj_close, 1)))), $Period, start=first))) / ((100 * wilder_mean(if(difference(c.adj_high, 1) > -difference(c.adj_low, 1) & difference(c.adj_high, 1) > 0, difference(c.adj_high, 1), 0), $Period, start=first) / wilder_mean(max(c.adj_high - c.adj_low, max(abs(c.adj_high - lag(c.adj_close, 1)), abs(c.adj_low - lag(c.adj_close, 1)))), $Period, start=first)) + (100 * wilder_mean(if(-difference(c.adj_low, 1) > difference(c.adj_high, 1) & -difference(c.adj_low, 1) > 0, -difference(c.adj_low, 1), 0), $Period, start=first) / wilder_mean(max(c.adj_high - c.adj_low, max(abs(c.adj_high - lag(c.adj_close, 1)), abs(c.adj_low - lag(c.adj_close, 1)))), $Period, start=first))), $Period, start=first)"
+ },
+ {
+  "name": "feature_wt1",
+  "source": "$N1:10\n$N2:21\ninput primary c: equity_bar\nema(((c.adj_high + c.adj_low + c.adj_close) / 3 - ema((c.adj_high + c.adj_low + c.adj_close) / 3, $N1, start=first)) / (0.015 * ema(abs((c.adj_high + c.adj_low + c.adj_close) / 3 - ema((c.adj_high + c.adj_low + c.adj_close) / 3, $N1, start=first)), $N1, start=first)), $N2, start=first)",
+  "tolerance": 1e-07,
+  "reason": "割る式 (tp-ema)/ema(|tp-ema|) は、分母が小さい足で入力の丸めを約1e3倍に増やす。JP_1308 の水準(約98,765円・刻み0.1円)で f64 の丸め(約1.5e-11)が相対 3.7e-8 まで出る(2026-12-20〜21 に測った最大。本体は素朴な f64 の計算とビットまで一致し、分数で厳密に計算した値との相対誤差は本体が最大 3.1e-8、照合器が 5.2e-10)。この case だけ許容を相対 1e-7 にする(オーナーの決定、照合の規約 §9.3 の判断。fixture は変えない)"
+ },
+ {
+  "name": "feature_wt2",
+  "source": "$N1:10\n$N2:21\n$N3:4\ninput primary c: equity_bar\nrolling_mean(ema(((c.adj_high + c.adj_low + c.adj_close) / 3 - ema((c.adj_high + c.adj_low + c.adj_close) / 3, $N1, start=first)) / (0.015 * ema(abs((c.adj_high + c.adj_low + c.adj_close) / 3 - ema((c.adj_high + c.adj_low + c.adj_close) / 3, $N1, start=first)), $N1, start=first)), $N2, start=first), $N3)",
+  "tolerance": 1e-07,
+  "reason": "割る式 (tp-ema)/ema(|tp-ema|) は、分母が小さい足で入力の丸めを約1e3倍に増やす。JP_1308 の水準(約98,765円・刻み0.1円)で f64 の丸め(約1.5e-11)が相対 3.7e-8 まで出る(2026-12-20〜21 に測った最大。本体は素朴な f64 の計算とビットまで一致し、分数で厳密に計算した値との相対誤差は本体が最大 3.1e-8、照合器が 5.2e-10)。この case だけ許容を相対 1e-7 にする(オーナーの決定、照合の規約 §9.3 の判断。fixture は変えない)"
+ },
+ {
+  "name": "feature_wma_deviation",
+  "source": "$Window:25\ninput primary s: equity_bar\n\ns.adj_close/wma(s.adj_close,$Window)-1\n"
+ },
+ {
+  "name": "feature_wma_ratio",
+  "source": "$Short:5\n$Long:20\ninput primary s: equity_bar\n\nwma(s.adj_close,$Short)/wma(s.adj_close,$Long)-1\n"
+ },
+ {
+  "name": "a3_prefix_over_zero_volume",
+  "source": "input primary c: equity_bar\nema(c.close, 5, start=\"2024-03-14\") / c.volume"
+ },
+ {
+  "name": "a3_cumulative_over_zero_volume",
+  "source": "input primary c: equity_bar\ncumulative_max(c.close, start=\"2024-03-14\") / c.volume"
+ },
+ {
+  "name": "a3_zero_over_zero_change",
+  "source": "input primary c: equity_bar\npct_change(c.volume, 7)"
+ },
+ {
+  "name": "a3_fatal_input_vs_incomplete",
+  "source": "input primary c: equity_bar\nlog(c.volume / lag(c.volume, 1)) * ema(c.close, 5, start=\"2024-03-14\")"
+ },
+ {
+  "name": "a4_corr_when_fatal_condition",
+  "source": "input primary c: equity_bar\nrolling_corr_when(c.close / c.volume > 0, c.volume, lag(c.volume, 1), 10)"
+ },
+ {
+  "name": "a4_beta_when_fatal_condition",
+  "source": "input primary c: equity_bar\nrolling_beta_when(log(c.volume / rolling_mean(c.volume, 5)) > -1, c.volume, lag(c.volume, 1), 10)"
+ },
+ {
+  "name": "a4_corr_when_fatal_x_false_day",
+  "source": "input primary c: equity_bar\nrolling_corr_when(c.volume > 450, log(c.volume / rolling_mean(c.volume, 5)), c.volume / rolling_mean(c.volume, 5), 10)"
+ },
+ {
+  "name": "a4_corr_when_incomplete_condition",
+  "source": "input primary c: equity_bar\nrolling_corr_when(ema(c.close, 5, start=\"2024-03-14\") > c.open, c.close, c.open, 10)"
+ },
+ {
+  "name": "a7_bars_since_late_start",
+  "source": "input primary c: equity_bar\nbars_since(c.close > c.open, start=\"2024-03-14\")"
+ },
+ {
+  "name": "a7_value_when_late_start",
+  "source": "input primary c: equity_bar\nvalue_when(c.close > c.open, c.close, start=\"2024-03-14\")"
+ },
+ {
+  "name": "a7_min_since_late_start",
+  "source": "input primary c: equity_bar\nmin_since(c.close > c.open, c.low, start=\"2024-03-14\")"
+ },
+ {
+  "name": "a7_mean_since_late_start",
+  "source": "input primary c: equity_bar\nmean_since(c.close > c.open, c.close, start=\"2024-03-14\")"
+ },
+ {
+  "name": "a7_bars_since_start_on_holiday",
+  "source": "input primary c: equity_bar\nbars_since(c.close > c.open, start=\"2024-03-16\")"
+ },
+ {
+  "name": "a8_min_since_missing_rows",
+  "source": "input primary c: equity_bar\nmin_since(c.close > c.open, c.low, start=\"2024-01-12\")"
+ },
+ {
+  "name": "a8_mean_since_weekly",
+  "source": "input primary c: equity_bar\nmean_since(week_index() != lag(week_index(), 1), c.close, start=\"2024-01-12\")"
+ },
+ {
+  "name": "a8_max_since_fatal_x",
+  "source": "input primary c: equity_bar\nmax_since(c.volume > 650, log(c.volume / rolling_mean(c.volume, 5)), start=\"2024-01-12\")"
+ },
+ {
+  "name": "a8_value_when_missing_rows",
+  "source": "input primary c: equity_bar\nvalue_when(c.close > c.open, c.close, start=\"2024-01-12\")"
+ }
+]

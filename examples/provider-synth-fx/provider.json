@@ -1,0 +1,9 @@
+{
+  "name": "synth-fx",
+  "version": "0.2.0",
+  "protocol": {"min": "0.2", "max": "0.2"},
+  "command": {"windows": ["qrp-provider-synth-fx.exe"], "unix": ["qrp-provider-synth-fx"]},
+  "hosts": [],
+  "synthetic": true,
+  "needs": ["撮影用の合成データの data root(SHOWCASE の印)。ほかの data root ではつながらない", "流れる値はすべて作りもので、実在の相場ではない"]
+}

@@ -1,0 +1,6 @@
+{
+  "name": "bm_turnover_top_equal",
+  "description": "前日売買代金上位N銘柄の等加重リターン（日次）",
+  "purpose": "成績や銘柄の動きを比べる基準（市場・業種の平均）と、それに対する銘柄の動き",
+  "source": "$N:100\ninput primary s: equity_bar\n\nsum(pct_change(s.adj_close,1) * top_n(lag(s.turnover,1),$N)) / sum(1 * top_n(lag(s.turnover,1),$N) * is_known(pct_change(s.adj_close,1)))"
+}

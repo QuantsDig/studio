@@ -1,0 +1,6 @@
+{
+  "name": "market_cap_return20",
+  "description": "相場の20日リターン（母集団の時価総額加重。20観測前の時価総額で重み付け。市場の値）",
+  "purpose": "銘柄を絞る条件の部品（順位・相場の向き）",
+  "source": "input primary c: equity_bar\nsum(lag(c.market_cap, 20) * pct_change(c.adj_close, 20)) / sum(lag(c.market_cap, 20))"
+}

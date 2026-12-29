@@ -1,0 +1,546 @@
+/* Shared visual baseline. Page CSS owns layout only. */
+:root {
+  /* The chart's cross cursor, drawn with a white edge: Windows' own crosshair is black only and is lost on dark candles and in the
+     dark theme (2026-11-27, the user: Windowsだとチャート上でカーソルが出なかった). The system one stays as the fallback. */
+  --cursor-cross: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24'%3E%3Cpath d='M12 1v22M1 12h22' stroke='%23fff' stroke-width='3'/%3E%3Cpath d='M12 1v22M1 12h22' stroke='%23111827' stroke-width='1'/%3E%3C/svg%3E") 12 12, crosshair;
+  /* Tokens: docs/spec/ui-design.md §2–§4. Page CSS owns layout only and takes its colours from here. */
+  font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", "Segoe UI", "Hiragino Sans", "Hiragino Kaku Gothic ProN", "Yu Gothic UI", Meiryo, "Noto Sans JP", "Noto Sans CJK JP", sans-serif;
+  /* Surfaces and text (neutral; the UI itself carries no data colour). */
+  --page: #f5f6f8;
+  --surface: #fff;
+  --surface-2: #f0f2f5;
+  --text: #111827;
+  --muted: #5b6475;
+  --border: #e3e6eb;
+  --control-border: #cdd3dc;
+  /* The one filled action and a pressed choice: ink. */
+  --primary: #111a2e;
+  --primary-hover: #263452;
+  --on-primary: #fff;
+  /* Links and focus. */
+  --accent: #2456c3;
+  --accent-hover: #1a439c;
+  --soft: #eef2fb;
+  --focus: #3b74e0;
+  /* Data colours (charts and numbers only): win blue, loss orange; candles are blue both ways. */
+  --win: #1f6fb5;
+  --loss: #d9731a;
+  /* States. */
+  --error-text: #9b2c2c;
+  --error-bg: #fef4f4;
+  --error-border: #e5a8a8;
+  --warn-text: #7a4f00;
+  --warn-bg: #fff6df;
+  --shadow-edge: #18233829;
+  --shadow-none: #18233800;
+  --surface-clear: #fff0;
+  --shadow-sm: 0 1px 2px #1018280d;
+  --shadow-md: 0 4px 16px #10182814;
+  --radius-sm: 6px;
+  --radius: 10px;
+  --space: 1.25rem;
+  --header-h: 3.5rem;
+  color: var(--text);
+  background: var(--page);
+  line-height: 1.6;
+  -webkit-font-smoothing: antialiased;
+  font-feature-settings: "palt" 0;
+}
+
+/* The colours written in the page CSS, as tokens named by their light value (docs/spec/ui-design.md §2a). On the dark page each is
+   theme.ts darkTone of it (theme.test.ts keeps the two the same); add a colour here and in the dark list together. */
+:root {
+  --c-0f766e: #0f766e;
+  --c-111827: #111827;
+  --c-15803d: #15803d;
+  --c-177457: #177457;
+  --c-1d2939: #1d2939;
+  --c-1d2b44: #1d2b44;
+  --c-1d4f9c: #1d4f9c;
+  --c-1f2937: #1f2937;
+  --c-1f6fb5: #1f6fb5;
+  --c-1f7a8c: #1f7a8c;
+  --c-2f7d32: #2f7d32;
+  --c-2f7d4a: #2f7d4a;
+  --c-315c9b: #315c9b;
+  --c-344054: #344054;
+  --c-3b4453: #3b4453;
+  --c-4b5563: #4b5563;
+  --c-5a3d86: #5a3d86;
+  --c-5a5f73: #5a5f73;
+  --c-667085: #667085;
+  --c-6b4c9a: #6b4c9a;
+  --c-6b7280: #6b7280;
+  --c-6b7a1a: #6b7a1a;
+  --c-6b7a1f: #6b7a1f;
+  --c-755a9a: #755a9a;
+  --c-7a4bb0: #7a4bb0;
+  --c-7a8494: #7a8494;
+  --c-7b3fa0: #7b3fa0;
+  --c-7c3aed: #7c3aed;
+  --c-8a5a00: #8a5a00;
+  --c-8a93a3: #8a93a3;
+  --c-8a94a6: #8a94a6;
+  --c-925e19: #925e19;
+  --c-98a2b3: #98a2b3;
+  --c-9aa4b2: #9aa4b2;
+  --c-a16207: #a16207;
+  --c-a3216b: #a3216b;
+  --c-ad4c37: #ad4c37;
+  --c-b0337e: #b0337e;
+  --c-b3bcc9: #b3bcc9;
+  --c-b4462f: #b4462f;
+  --c-b4580f: #b4580f;
+  --c-b91c1c: #b91c1c;
+  --c-b9d0ef: #b9d0ef;
+  --c-be185d: #be185d;
+  --c-c4581f: #c4581f;
+  --c-c5d3e8: #c5d3e8;
+  --c-c89514: #c89514;
+  --c-cf5a38: #cf5a38;
+  --c-d6e0f5: #d6e0f5;
+  --c-d9731a: #d9731a;
+  --c-d97706: #d97706;
+  --c-dbe5f3: #dbe5f3;
+  --c-e3f4ea: #e3f4ea;
+  --c-e5c372: #e5c372;
+  --c-e5e7eb: #e5e7eb;
+  --c-edf0f4: #edf0f4;
+  --c-f0d9a0: #f0d9a0;
+  --c-f2f8f4: #f2f8f4;
+  --c-fafbfc: #fafbfc;
+  --c-fbe7e7: #fbe7e7;
+  --c-fff4d6: #fff4d6;
+  --c-fff6e0: #fff6e0;
+}
+/* The dark page: chosen (data-theme="dark"), or the system's when nothing is chosen. */
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --page: #0e131c;
+    --surface: #161d29;
+    --surface-2: #1f2836;
+    --text: #e8ecf2;
+    --muted: #9aa4b5;
+    --border: #273142;
+    --control-border: #3a4558;
+    --primary: #e8ecf2;
+    --primary-hover: #c9d1de;
+    --on-primary: #111a2e;
+    --accent: #8fb3ff;
+    --accent-hover: #b3cbff;
+    --soft: #1b2740;
+    --focus: #6f9bff;
+    --win: #67a4d9;
+    --loss: #d89a63;
+    --error-text: #f2a3a3;
+    --error-bg: #2a1618;
+    --error-border: #6b2c2c;
+    --warn-text: #f0c96a;
+    --warn-bg: #2a2210;
+    --shadow-edge: #00000099;
+    --shadow-none: #00000000;
+    --surface-clear: #161d2900;
+    --shadow-sm: 0 1px 2px #0000004d;
+    --shadow-md: 0 4px 16px #00000066;
+    --c-0f766e: #71dbd3;
+    --c-111827: #e8ecf2;
+    --c-15803d: #6fdb97;
+    --c-177457: #70dbba;
+    --c-1d2939: #e8ecf2;
+    --c-1d2b44: #e8ecf2;
+    --c-1d4f9c: #6a96da;
+    --c-1f2937: #e8ecf2;
+    --c-1f6fb5: #67a4d9;
+    --c-1f7a8c: #6cc8da;
+    --c-2f7d32: #79cd7d;
+    --c-2f7d4a: #79cd96;
+    --c-315c9b: #7097d2;
+    --c-344054: #91a1bb;
+    --c-3b4453: #96a2b4;
+    --c-4b5563: #96a1b0;
+    --c-5a3d86: #9a7ec4;
+    --c-5a5f73: #959aac;
+    --c-667085: #929aab;
+    --c-6b4c9a: #987ebf;
+    --c-6b7280: #969ba7;
+    --c-6b7a1a: #cadb6f;
+    --c-6b7a1f: #c9da6f;
+    --c-755a9a: #9a84b7;
+    --c-7a4bb0: #9a76c5;
+    --c-7a8494: #9199a6;
+    --c-7b3fa0: #a976c9;
+    --c-7c3aed: #8a5dd7;
+    --c-8a5a00: #dbb670;
+    --c-8a93a3: #8d96a6;
+    --c-8a94a6: #8b95a7;
+    --c-925e19: #daab6c;
+    --c-98a2b3: #98a2b3;
+    --c-9aa4b2: #9aa4b2;
+    --c-a16207: #daad6c;
+    --c-a3216b: #da69a9;
+    --c-ad4c37: #d17f6d;
+    --c-b0337e: #d46aaa;
+    --c-b3bcc9: #b3bcc9;
+    --c-b4462f: #d77a67;
+    --c-b4580f: #da9b69;
+    --c-b91c1c: #d96767;
+    --c-b9d0ef: #263c59;
+    --c-be185d: #d96796;
+    --c-c4581f: #d98d65;
+    --c-c5d3e8: #253855;
+    --c-c89514: #d9b866;
+    --c-cf5a38: #d77c61;
+    --c-d6e0f5: #1c2740;
+    --c-d9731a: #d89a63;
+    --c-d97706: #d9a366;
+    --c-dbe5f3: #1b293e;
+    --c-e3f4ea: #183825;
+    --c-e5c372: #dec079;
+    --c-e5e7eb: #262a31;
+    --c-edf0f4: #161d29;
+    --c-f0d9a0: #e7d19d;
+    --c-f2f8f4: #161d29;
+    --c-fafbfc: #161d29;
+    --c-fbe7e7: #161d29;
+    --c-fff4d6: #393019;
+    --c-fff6e0: #322a16;
+  }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --page: #0e131c;
+  --surface: #161d29;
+  --surface-2: #1f2836;
+  --text: #e8ecf2;
+  --muted: #9aa4b5;
+  --border: #273142;
+  --control-border: #3a4558;
+  --primary: #e8ecf2;
+  --primary-hover: #c9d1de;
+  --on-primary: #111a2e;
+  --accent: #8fb3ff;
+  --accent-hover: #b3cbff;
+  --soft: #1b2740;
+  --focus: #6f9bff;
+  --win: #67a4d9;
+  --loss: #d89a63;
+  --error-text: #f2a3a3;
+  --error-bg: #2a1618;
+  --error-border: #6b2c2c;
+  --warn-text: #f0c96a;
+  --warn-bg: #2a2210;
+  --shadow-edge: #00000099;
+  --shadow-none: #00000000;
+  --surface-clear: #161d2900;
+  --shadow-sm: 0 1px 2px #0000004d;
+  --shadow-md: 0 4px 16px #00000066;
+  --c-0f766e: #71dbd3;
+  --c-111827: #e8ecf2;
+  --c-15803d: #6fdb97;
+  --c-177457: #70dbba;
+  --c-1d2939: #e8ecf2;
+  --c-1d2b44: #e8ecf2;
+  --c-1d4f9c: #6a96da;
+  --c-1f2937: #e8ecf2;
+  --c-1f6fb5: #67a4d9;
+  --c-1f7a8c: #6cc8da;
+  --c-2f7d32: #79cd7d;
+  --c-2f7d4a: #79cd96;
+  --c-315c9b: #7097d2;
+  --c-344054: #91a1bb;
+  --c-3b4453: #96a2b4;
+  --c-4b5563: #96a1b0;
+  --c-5a3d86: #9a7ec4;
+  --c-5a5f73: #959aac;
+  --c-667085: #929aab;
+  --c-6b4c9a: #987ebf;
+  --c-6b7280: #969ba7;
+  --c-6b7a1a: #cadb6f;
+  --c-6b7a1f: #c9da6f;
+  --c-755a9a: #9a84b7;
+  --c-7a4bb0: #9a76c5;
+  --c-7a8494: #9199a6;
+  --c-7b3fa0: #a976c9;
+  --c-7c3aed: #8a5dd7;
+  --c-8a5a00: #dbb670;
+  --c-8a93a3: #8d96a6;
+  --c-8a94a6: #8b95a7;
+  --c-925e19: #daab6c;
+  --c-98a2b3: #98a2b3;
+  --c-9aa4b2: #9aa4b2;
+  --c-a16207: #daad6c;
+  --c-a3216b: #da69a9;
+  --c-ad4c37: #d17f6d;
+  --c-b0337e: #d46aaa;
+  --c-b3bcc9: #b3bcc9;
+  --c-b4462f: #d77a67;
+  --c-b4580f: #da9b69;
+  --c-b91c1c: #d96767;
+  --c-b9d0ef: #263c59;
+  --c-be185d: #d96796;
+  --c-c4581f: #d98d65;
+  --c-c5d3e8: #253855;
+  --c-c89514: #d9b866;
+  --c-cf5a38: #d77c61;
+  --c-d6e0f5: #1c2740;
+  --c-d9731a: #d89a63;
+  --c-d97706: #d9a366;
+  --c-dbe5f3: #1b293e;
+  --c-e3f4ea: #183825;
+  --c-e5c372: #dec079;
+  --c-e5e7eb: #262a31;
+  --c-edf0f4: #161d29;
+  --c-f0d9a0: #e7d19d;
+  --c-f2f8f4: #161d29;
+  --c-fafbfc: #161d29;
+  --c-fbe7e7: #161d29;
+  --c-fff4d6: #393019;
+  --c-fff6e0: #322a16;
+}
+
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--page); }
+header { min-height: var(--header-h); background: var(--surface); border-bottom: 1px solid var(--border); color: var(--text); display: flex; align-items: center; justify-content: space-between; padding: .5rem max(1rem, calc((100% - 1180px)/2)); gap: 1.25rem; }
+header a { color: var(--muted); text-decoration: none; font-weight: 500; }
+header a:hover { color: var(--text); text-decoration: none; }
+.brand { display: inline-flex; align-items: center; gap: .55rem; color: var(--text); font-weight: 700; font-size: 1.05rem; letter-spacing: .02em; flex: none; }
+.brand img { width: 1.75rem; height: 1.75rem; display: block; }
+/* The mark is navy (#122B40) and the dark page is #161d29, so it would sink (contrast 1.2). On the dark page it sits on a light plate; the mark's shape and colors stay as they are. */
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) .brand img { background: #f5f6f8; border-radius: 20%; } }
+:root[data-theme="dark"] .brand img { background: #f5f6f8; border-radius: 20%; }
+nav { display: flex; flex-wrap: wrap; align-items: center; gap: .25rem .75rem; font-size: .875rem; }
+/* The links in the order of the work (データ→つくる→回す→つなぐ→読む); a group stays on one line, a line breaks between groups. */
+.nav-group { display: inline-flex; flex-wrap: nowrap; align-items: center; gap: .1rem; white-space: nowrap; }
+.nav-group a { padding: .3rem .4rem; border-radius: var(--radius-sm); }
+.nav-group a:hover { background: var(--surface-2); }
+.nav-group a[aria-current="page"] { color: var(--text); background: var(--surface-2); font-weight: 600; }
+/* The theme: one small round button at the right end of the header. */
+header .theme-pick { flex: none; width: 2.25rem; height: 2.25rem; min-height: 0; padding: 0; border-radius: 50%; font-size: 1rem; line-height: 1; box-shadow: none; display: inline-flex; align-items: center; justify-content: center; }
+.nav-label { font-size: .6875rem; color: var(--c-8a93a3); font-weight: 500; letter-spacing: .04em; margin-right: .2rem; }
+/* break-word (not anywhere): a word breaks only when it cannot fit on a line of its own, and tables keep their column widths. */
+main { max-width: 1180px; margin: 0 auto; padding: 2rem 1rem 4rem; overflow-wrap: break-word; word-break: auto-phrase; line-break: strict; }
+h1,h2,h3,h4,legend,summary { text-wrap: balance; }
+p,li,dd,td,small { text-wrap: pretty; }
+h1,h2,h3,p { margin-top: 0; }
+h1 { font-size: clamp(1.5rem, 3vw, 1.875rem); font-weight: 700; letter-spacing: -.01em; line-height: 1.3; margin-bottom: .75rem; }
+h2 { font-size: 1.125rem; font-weight: 650; line-height: 1.4; margin-bottom: .75rem; }
+h3 { font-size: 1rem; font-weight: 650; }
+:where(main > section, .home-page > section, .setup-page > section, .setup-dialog section) {
+  background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: var(--space); margin: 0 0 1.5rem; box-shadow: var(--shadow-sm);
+}
+.setup-page, .home-page { display: grid; gap: 1.5rem; }
+.setup-page > section, .home-page > section { margin: 0; }
+.demo-notice { margin: 0 0 1.25rem; padding: .6rem .9rem; border: 1px solid var(--c-f0d9a0); border-radius: var(--radius); background: var(--warn-bg); color: var(--warn-text); font-size: .9rem; }
+.home-setup { background: var(--soft); border-color: var(--c-d6e0f5); }
+.home-setup h2 { font-size: 1.05rem; margin: 0 0 .5rem; }
+.home-setup ul { margin: 0 0 .6rem; padding-left: 1.2rem; }
+.home-setup p { margin: 0; }
+.home-guide { }
+.home-guide h2 { font-size: 1.05rem; margin: 0 0 .5rem; }
+.home-guide ol { margin: 0; padding-left: 1.3rem; display: grid; gap: .8rem; }
+.home-guide li p { margin: .2rem 0 0; }
+.home-guide li p a { margin-left: .3rem; }
+.home-guide > p { margin: 0 0 .5rem; }
+.home-guide details > summary { cursor: pointer; }
+.home-guide details ol { margin-top: .6rem; }
+/* The entrances: a tile each, the whole tile a target (a link of 18px was too small). */
+.home-links { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(15rem, 1fr)); gap: .75rem; }
+.home-links li { position: relative; display: grid; gap: .2rem; align-content: start; min-height: 44px; padding: .9rem 1rem; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--shadow-sm); transition: border-color .15s, box-shadow .15s; }
+.home-links li:hover { border-color: var(--control-border); box-shadow: var(--shadow-md); }
+.home-links a { color: var(--text); font-weight: 650; text-decoration: none; }
+.home-links a::after { content: ""; position: absolute; inset: 0; border-radius: inherit; }
+.home-links span { font-size: .85rem; line-height: 1.5; }
+.home-guide li p:last-child a:first-child { margin-left: 0; }
+.eyebrow { font-size: .72rem; letter-spacing: .08em; font-weight: 700; color: var(--muted); margin-bottom: .45rem; }
+.muted,small { color: var(--muted); }
+/* `small` is 83% of its parent: inside a small-print cell it fell to 10.7px (62 places in 分析指標). 12px is the floor. */
+small { font-size: max(.75rem, .833em); }
+.section-heading { display: flex; align-items: center; justify-content: space-between; gap: 1rem; flex-wrap: wrap; }
+a { color: var(--accent); text-decoration-color: color-mix(in srgb, currentColor 35%, transparent); text-underline-offset: .2em; }
+a:hover { color: var(--accent-hover); text-decoration-color: currentColor; }
+/* The 「?」 next to a word that opens the glossary (Term.tsx): a small ring, with a larger area to touch. */
+.term-link { display: inline-grid; place-items: center; width: 1.15em; height: 1.15em; margin: 0 .2em; border: 1px solid currentColor; border-radius: 50%; font-size: .78em; font-weight: 700; line-height: 1; text-decoration: none; vertical-align: .12em; position: relative; }
+.term-link::after { content: ""; position: absolute; inset: -.5em; }
+.term-link:hover { text-decoration: none; background: var(--soft); }
+/* The entry shown in place (Term.tsx): under the 「?」, in the text's own size and colour; on a phone, a sheet at the bottom of the screen. */
+.term { position: relative; }
+.term-pop { position: absolute; left: 0; top: calc(100% + .35rem); z-index: 45; display: grid; gap: .35rem; width: max-content; max-width: min(24rem, 86vw);
+  padding: .65rem .8rem; background: var(--surface); color: var(--text); border: 1px solid var(--border); border-radius: var(--radius-sm); box-shadow: var(--shadow-md);
+  font-size: .875rem; font-weight: 400; line-height: 1.6; text-align: left; white-space: normal; letter-spacing: normal; text-transform: none; cursor: auto; }
+.term-pop-name { font-weight: 700; }
+.term-pop-p { display: block; }
+.term-pop-actions { display: flex; gap: 1rem; align-items: center; font-size: .82rem; }
+button { appearance: none; display: inline-flex; align-items: center; justify-content: center; gap: .4rem; min-height: 2.25rem; border: 1px solid var(--primary); border-radius: 8px; background: var(--primary); color: var(--on-primary); font: inherit; font-size: .875rem; font-weight: 600; line-height: 1.3; padding: .45rem .9rem; cursor: pointer; transition: background-color .12s, border-color .12s, box-shadow .12s; }
+/* The hover of a plain button weighs no more than "button" itself (:where): a button a part colours on its own (a segment, a pill, a
+   pressed or chosen one) keeps its own background and text under the pointer. A hover that set only the background made the text unreadable
+   there, one rule after another ). */
+button:where(:hover:not(:disabled)) { background: var(--primary-hover); border-color: var(--primary-hover); }
+button.secondary { background: var(--surface); color: var(--text); border-color: var(--control-border); box-shadow: var(--shadow-sm); }
+button.secondary:where(:hover:not(:disabled)) { background: var(--surface-2); border-color: var(--control-border); }
+button:disabled { cursor: not-allowed; opacity: .5; }
+/* A button that reads as a link inside text keeps the line's height. */
+button.link { display: inline; min-height: 0; box-shadow: none; }
+input:not([type="checkbox"]):not([type="radio"]),select { height: 2.6rem; }
+input,select,textarea { font: inherit; color: var(--text); background: var(--surface); border: 1px solid var(--control-border); border-radius: var(--radius-sm); padding: .5rem .65rem; margin: .35rem 0; width: 100%; max-width: 100%; transition: border-color .12s, box-shadow .12s; }
+input:hover,select:hover,textarea:hover { border-color: var(--c-b3bcc9); }
+input:focus,select:focus,textarea:focus { outline: none; border-color: var(--focus); box-shadow: 0 0 0 3px color-mix(in srgb, var(--focus) 22%, transparent); }
+input[type="checkbox"],input[type="radio"] { width: auto; accent-color: var(--accent); }
+/* iOS Safari draws its own date control and ignores the height above unless this is off. */
+input[type="date"] { -webkit-appearance: none; appearance: none; box-sizing: border-box; min-width: 0; }
+input[type="date"]::-webkit-date-and-time-value { text-align: left; margin: 0; min-height: 1.4em; }
+label:not(.setup-option) { display: block; margin: .7rem 0; color: var(--text); }
+:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+fieldset { border: 0; padding: 0; margin: 0; min-width: 0; }
+.setup-option { display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: .7rem; border: 1px solid var(--border); border-radius: var(--radius); padding: .85rem; margin: .55rem 0; background: var(--surface); }
+.setup-option:has(input:checked) { border-color: var(--accent); background: var(--soft); }
+.setup-option input { margin: 0; }
+progress { accent-color: var(--accent); max-width: 100%; }
+.error,[role="alert"] { color: var(--error-text); background: var(--error-bg); border: 1px solid var(--error-border); border-radius: var(--radius-sm); padding: .75rem 1rem; }
+.state { min-height: 12rem; display: grid; place-content: center; }
+/* A table wider than its box shows a soft edge on the side that scrolls (backgrounds move with the content: local, the shadows stay: scroll). */
+.asset-scroll {
+  background:
+    linear-gradient(to right, var(--surface) 30%, var(--surface-clear)) left / 2rem 100% no-repeat local,
+    linear-gradient(to left, var(--surface) 30%, var(--surface-clear)) right / 2rem 100% no-repeat local,
+    radial-gradient(farthest-side at 0 50%, var(--shadow-edge), var(--shadow-none)) left / .9rem 100% no-repeat scroll,
+    radial-gradient(farthest-side at 100% 50%, var(--shadow-edge), var(--shadow-none)) right / .9rem 100% no-repeat scroll;
+}
+table { width: 100%; border-collapse: collapse; font-size: .88rem; font-variant-numeric: tabular-nums; }
+th,td { text-align: left; padding: .8rem .7rem; border-bottom: 1px solid var(--border); vertical-align: top; }
+thead th { background: var(--surface-2); color: var(--muted); font-size: .75rem; font-weight: 600; letter-spacing: .02em; }
+tbody tr:hover > td { background: var(--c-fafbfc); }
+th.num, td.num { text-align: right; }
+.nowrap { white-space: nowrap; }
+/* Hidden (clipped, not moved off-screen) until focused, so no capture or scroll position can show it. */
+.skip-link:not(:focus) { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; padding: 0; }
+.skip-link:focus { position: fixed; top: .5rem; left: .5rem; z-index: 10; padding: .7rem 1rem; background: var(--surface); }
+.skip-link.inline:focus { position: static; display: inline-block; margin: .5rem 0; }
+main:focus, section[tabindex="-1"]:focus { outline: none; }
+.nav-toggle { display: none; }
+@media(max-width:700px) {
+  /* The bottom keeps room for the round AI button (ask-anywhere.css), so the last lines scroll out from under it. */
+  main { padding: 1rem .75rem 4.5rem; }
+  /* The brand and the links share the first line: the header takes two lines instead of three. */
+  header { padding: .25rem .75rem; align-items: center; flex-wrap: wrap; gap: .2rem .75rem; }
+  /* The links fold behind the メニュー button (the sideways strip showed 3 of 13 links, and 為替・口座・取説 were out
+     of sight). Folded, the header is one line; opened, the groups are rows under it, each with its label. */
+  header .brand { margin-right: auto; }
+  header nav { display: none; }
+  header.nav-open nav { display: flex; flex-direction: column; align-items: stretch; flex: 1 0 100%; order: 10; gap: 0; padding: .25rem 0 .5rem; border-top: 1px solid var(--border); }
+  header.nav-open .nav-group { flex-wrap: wrap; gap: 0 .9rem; padding: .1rem 0; border-bottom: 1px solid var(--border); }
+  header.nav-open .nav-label { flex: 0 0 3.5rem; font-size: .75rem; }
+  .nav-toggle { display: inline-flex; align-items: center; gap: .35rem; }
+  /* A link is a target a finger can hit (44px). */
+  header nav a { display: inline-flex; align-items: center; min-height: 44px; }
+  button:not(.link) { min-height: 44px; }
+  /* The 「?」 is a target a finger can hit (44px around a 14px ring), and its entry a sheet at the bottom. */
+  .term-link::after { inset: calc((44px - 1.15em) / -2); }
+  .term-pop { position: fixed; left: .75rem; right: .75rem; top: auto; bottom: .75rem; width: auto; max-width: none; max-height: 50vh; overflow-y: auto; }
+  /* The round colour button keeps its circle at the touch size (it was 36 wide and 44 high: an oval). */
+  header .theme-pick { width: 44px; height: 44px; }
+  .nav-group { align-items: center; }
+  .home-links { grid-template-columns: minmax(0, 1fr); gap: .5rem; }
+  .home-links li { padding: .75rem .9rem; }
+  .demo-notice { padding: .45rem .7rem; font-size: .88rem; line-height: 1.5; margin-bottom: .75rem; }
+  .setup-option { grid-template-columns: auto 1fr; }
+  .setup-option small { grid-column: 2; }
+  th,td { padding: .65rem .4rem; }
+  /* The links and small buttons in a table are targets a finger can hit (44px; they were 17px and 22px). */
+  .asset-scroll a, .asset-scroll button.link, .asset-scroll button.secondary { display: inline-flex; align-items: center; min-height: 44px; min-width: 44px; }
+  .scroll-hint { font-size: .78rem; margin: .3rem 0 0; }
+}
+
+/* The word on a menu entry that needs a look (a word, not a colour alone). */
+.nav-badge { font-size: .6875rem; font-weight: 700; color: var(--warn-text); background: var(--warn-bg); border-radius: 999px; padding: .05rem .4rem; margin-left: .25rem; }
+/* The check for a new version (Updates.tsx): a small badge left of the theme, only when a newer version is out. */
+header .update-badge { flex: none; font-size: .75rem; padding: .25rem .65rem; border-radius: 999px; background: var(--soft); border: 1px solid var(--border); color: var(--text); white-space: nowrap; }
+header .update-badge-short { display: none; }
+@media (max-width: 700px) { header .update-badge-long { display: none; } header .update-badge-short { display: inline; } }
+.update-notice { background: var(--soft); border: 1px solid var(--border); border-radius: 10px; padding: .5rem .75rem; display: flex; flex-wrap: wrap; align-items: baseline; gap: .25rem .5rem; }
+.update-notice > span { flex: 1 1 20rem; }
+.update-notice-close { margin-left: auto; text-decoration: none; min-width: 44px; min-height: 44px; }
+.update-text { white-space: pre-wrap; margin: .25rem 0; }
+.update-list { list-style: none; padding: 0; margin: 0; display: grid; gap: .75rem; }
+.update-switch { display: inline-flex; align-items: center; gap: .4rem; }
+#setup-update .setup-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem 1rem; margin: .75rem 0; }
+#setup-update h3 { margin: 1.25rem 0 .5rem; }
+#setup-update details { margin: .5rem 0; }
+.update-list .update-text { margin: .15rem 0; }
+/* Each screen's way to its part of the handbook: small, at the right, above the page. */
+.screen-help { margin: 0 0 -.4rem; text-align: right; font-size: .78rem; }
+@media (max-width: 640px) { .screen-help a { display: inline-block; min-height: 44px; line-height: 44px; } }
+/* The links in the home's boxes are targets a finger can hit (18px on an iPhone). */
+@media (max-width: 700px) { .home-setup a, .home-guide a { display: inline-flex; align-items: center; min-height: 44px; } }
+/* A link-like button inside a line of text keeps a 44px place to tap on a touch screen. */
+@media (max-width: 700px), (pointer: coarse) { button.link.tap-link { display: inline-flex; align-items: center; min-height: 44px; } }
+/* The 「?」 of a term keeps its small mark in the text, and a 44px place to tap around it on a touch screen. */
+@media (max-width: 700px), (pointer: coarse) { .term-link::after { inset: auto; left: 50%; top: 50%; width: 44px; height: 44px; transform: translate(-50%, -50%); } }
+
+/* The terms and the data handling (Legal.tsx): before the first use, and at /legal. */
+.consent-main { max-width: 52rem; margin: 0 auto; padding: 2rem 16px 3rem; outline: none; }
+.consent-screen h1 { margin-top: 0; }
+.consent-document h2 small, .legal-document h2 small { margin-left: .6rem; font-size: .8rem; font-weight: 400; }
+.consent-scroll { max-height: 40vh; overflow: auto; padding: .75rem 1rem; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); }
+.consent-actions { position: sticky; bottom: 0; display: flex; flex-wrap: wrap; align-items: center; gap: .5rem 1rem; margin-top: 1.25rem; padding: .75rem 0; background: var(--page); }
+.consent-actions label { display: inline-flex; align-items: center; gap: .4rem; }
+.consent-actions p { flex-basis: 100%; margin: 0; }
+.legal-text h2, .legal-text h3, .legal-text h4, .legal-text h5 { font-size: 1rem; margin: 1rem 0 .4rem; }
+.legal-text p, .legal-text li { line-height: 1.7; }
+.legal-table { overflow-x: auto; }
+.legal-table table { border-collapse: collapse; font-size: .88rem; }
+.legal-table th, .legal-table td { border: 1px solid var(--border); padding: .35rem .5rem; text-align: left; vertical-align: top; }
+.legal-page { max-width: 52rem; }
+.legal-document + .legal-document { margin-top: 2rem; }
+.consent-document + .consent-document { margin-top: 1.75rem; }
+.consent-actions input[type="checkbox"] { width: 1.15rem; height: 1.15rem; }
+/* The data of the previous format (OutdatedNotice.tsx): the line and its button. */
+.outdated-notice p { margin: 0; }
+.outdated-notice p + p { margin-top: .5rem; }
+.outdated-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem .75rem; }
+.outdated-actions .muted { color: inherit; opacity: .85; font-size: .85rem; }
+
+/* The synthetic data of the install (the demo): every chart (an svg or canvas drawn as a picture) carries the word 合成, faint in its
+   middle and small and see-through in its corner, so an invented price is not taken for a real one and the chart is not hidden
+   (design 2026-12-16-bench-synth-fx §9.3; the user 2026-12-19). The
+   pictures' data (showcase) has its own line and no mark. The mark is laid on the box that holds the picture directly: a chart with
+   its title, buttons or legend above it in that box goes in a ChartBox (ChartBox.tsx), so the mark lies on the picture and not over
+   those parts. */
+.synthetic-data :has(> :is(svg, canvas)[role="img"]) { position: relative; }
+.synthetic-data :has(> :is(svg, canvas)[role="img"])::after {
+  content: "合成"; position: absolute; inset: 0; overflow: hidden; pointer-events: none;
+  display: flex; align-items: center; justify-content: center;
+  font-size: 2rem; font-weight: 700; letter-spacing: .3em; color: #6b7280; opacity: .06;
+}
+.synthetic-data :has(> :is(svg, canvas)[role="img"])::before {
+  content: "合成データ"; position: absolute; top: .25rem; left: .35rem; z-index: 1; pointer-events: none;
+  padding: 0 .3rem; border-radius: var(--radius); font-size: .65rem; line-height: 1.4;
+  background: color-mix(in srgb, var(--warn-bg) 55%, transparent); color: var(--warn-text); opacity: .8;
+}
+/* The FX chart's box starts with 印の見方 and the readout above the canvas: its word goes to the chart's bottom left, just above the time
+   axis strip. Written with the same :has as the rule above, or that rule's top (higher specificity) stays and the word lies
+   over 印の見方 (seen on the production Mac, 2026-12-20: top 4px・bottom 28px). */
+.synthetic-data .fx-view-candles:has(> :is(svg, canvas)[role="img"])::before { top: auto; bottom: 1.75rem; }
+/* Where the word would touch text drawn inside the picture: a chart whose y-axis numbers start at its top left carries
+   data-synthetic-mark="right" and the word goes to its top right; the Strategy chart in a narrow box (data-narrow, left margin 52px, less
+   than the word's width) says 合成 only. */
+.synthetic-data :has(> svg[data-synthetic-mark="right"])::before { left: auto; right: .35rem; }
+.synthetic-data :has(> svg[data-narrow])::before { content: "合成"; }
+/* The same marks in English (the language of the screen is on <html lang>, i18n/index.ts). */
+:root:lang(en) .synthetic-data :has(> :is(svg, canvas)[role="img"])::after { content: "SYNTHETIC"; font-size: 1.6rem; letter-spacing: .2em; }
+:root:lang(en) .synthetic-data :has(> :is(svg, canvas)[role="img"])::before { content: "Synthetic"; } /* one word as wide as the Japanese one, so it does not reach the title beside it */
+/* The box of one chart (ChartBox.tsx): only the picture inside, so it takes the picture's width (a picture with its own largest width
+   keeps it, and the middle 合成 stays in the picture's middle). */
+.chart-box { min-width: 0; }
+.chart-box:has(> .fx-vary-svg) { max-width: 720px; }
+
+/* 移動平均を試す: two settings side by side (stacked on a phone), then a chart each. */
+.demo-try-settings { display: flex; flex-wrap: wrap; gap: .75rem; align-items: flex-end; margin: 1rem 0; }
+.demo-try-settings fieldset { display: flex; flex-direction: column; gap: .35rem; min-width: 0; margin: 0; }
+.demo-try-settings label { margin: 0; display: flex; align-items: center; gap: .4rem; }
+.demo-try-settings input[type="number"] { width: 5.5rem; }
+.demo-try-settings > small { flex-basis: 100%; }
+@media (max-width: 600px) { .demo-try-settings > button { flex-basis: 100%; } }
+.demo-try-chart { margin: 1rem 0; min-width: 0; }
+.demo-try-chart h2 { font-size: 1rem; margin: 0 0 .25rem; }
+.demo-try-script pre { overflow-x: auto; font-size: .8rem; }

@@ -1,0 +1,6 @@
+{
+  "name": "up_ratio",
+  "description": "上昇日比率",
+  "purpose": "期間のうち上がった日の割合",
+  "source": "$Window:20\ninput primary s: equity_bar\n\nrolling_mean(digital_score(pct_change(s.adj_close,1),0.000001,1000000),$Window)"
+}

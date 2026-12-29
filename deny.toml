@@ -1,0 +1,73 @@
+# The dependency gate (docs/spec/verification.md §1): `scripts/check.sh deps` runs
+# `cargo deny check` with this file for the workspace and for desktop/src-tauri.
+
+[graph]
+all-features = true
+
+[advisories]
+# A vulnerability always stops the check. An unsound advisory stops it anywhere in the graph,
+# and a yanked version too (cargo-deny's own defaults look at unsound advisories only for the
+# workspace's direct dependencies and only warn about a yanked version).
+# An unmaintained crate stops it only when QRP depends on it directly: for one that comes
+# through another crate (chrono through arrow, rustybuzz and ttf-parser through resvg, the
+# D-Bus crates through Tauri) there is no version to move to, so it is not a gate.
+# An exception goes into `ignore` with its id and the reason it does not reach QRP.
+unmaintained = "workspace"
+unsound = "all"
+yanked = "deny"
+ignore = [
+    # glib 0.18 (VariantStrIter): the GTK side of Tauri, built only for a Linux desktop
+    # window. The desktop app is shipped for Windows; Tauri 2 pins this glib.
+    { id = "RUSTSEC-2024-0429", reason = "Linux GTK only, through Tauri; the desktop app ships for Windows" },
+    # zbus (RUSTSEC-2026-0724, denial of service on D-Bus: a message with an unknown header field cuts
+    # the program off the bus): the D-Bus side of Tauri's notification and single-instance plugins,
+    # built only for Linux. The desktop app ships for Windows. 5.19.0 has no fix (the fix is 6.9.0 and
+    # later) and the two plugins ask for zbus ^5. Checked 2026-12-27: `cargo tree --locked --target
+    # x86_64-pc-windows-msvc -e normal,build` (and aarch64-apple-darwin, x86_64-apple-darwin) in
+    # desktop/src-tauri shows no zbus; for x86_64-unknown-linux-gnu it shows 5.19.0 and 6.5.0.
+    # Look again when the desktop app is built for Linux, or when the plugins accept zbus 6.9 or later.
+    { id = "RUSTSEC-2026-0724", reason = "Linux D-Bus only, through Tauri's notification and single-instance plugins; the desktop app ships for Windows; no zbus 5.x fix" },
+]
+
+[licenses]
+# Licences a distributed binary may carry: all permissive. A copyleft or unknown licence
+# stops the check and is decided by a person (AGENTS.md: 規約の線).
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+confidence-threshold = 0.9
+# One list serves two crate graphs (the workspace and desktop/src-tauri).
+unused-allowed-license = "allow"
+# MPL-2.0 (file-level copyleft) comes only with the desktop window (Tauri's HTML and CSS
+# parsing). The crates are used unchanged from crates.io; the third-party notice names them.
+exceptions = [
+    { allow = ["MPL-2.0"], crate = "cssparser" },
+    { allow = ["MPL-2.0"], crate = "cssparser-macros" },
+    { allow = ["MPL-2.0"], crate = "dtoa-short" },
+    { allow = ["MPL-2.0"], crate = "option-ext" },
+    { allow = ["MPL-2.0"], crate = "selectors" },
+]
+
+[licenses.private]
+# QRP's own crates (publish = false) carry no licence field yet.
+ignore = true
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

@@ -1,0 +1,6 @@
+# The dist the app bundles (scripts/make-dist.ps1 makes it), the build and the CLI's packages.
+/dist/
+/src-tauri/target/
+/src-tauri/gen/
+/node_modules/
+version.json

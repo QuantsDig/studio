@@ -1,0 +1,6 @@
+{
+  "name": "n_day_low",
+  "description": "N日安値(終値ベース。Lag日前の値)",
+  "purpose": "ストップ幅の線などに使う。既定は前日までの10日の調整後終値の最小(Strategyの10日安値Exitと同じ)",
+  "source": "$Window:10\n$Lag:1\ninput primary s: equity_bar\n\nlag(rolling_min(s.adj_close,$Window),$Lag)*s.close/s.adj_close"
+}

@@ -1,0 +1,50 @@
+# Installs the Windows installer of a build over a released version and over itself, on a
+# disposable GitHub-hosted machine, and checks the pages a person sees and that their data stays
+# (scripts/installer-check.ps1). Run by hand before a release; it is not a condition of a merge.
+# How to run it: docs/release/README.md.
+name: installer-check
+
+on:
+  workflow_dispatch:
+    inputs:
+      previous:
+        description: The release tag to install over (e.g. v2026.12.13.2)
+        required: true
+      run_id:
+        description: The run of the workflow `desktop` that built the installer under test
+        required: true
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  check:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PREVIOUS: ${{ inputs.previous }}
+      RUN_ID: ${{ inputs.run_id }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - name: fetch the two installers
+        shell: pwsh
+        run: |
+          gh release download $env:PREVIOUS -R $env:GITHUB_REPOSITORY -p '*setup.exe' -D installers/previous
+          if ($LASTEXITCODE) { throw "no installer in the release $env:PREVIOUS" }
+          # A build without the screen's AI (`ai=off`, handed out from beta2) names its artifact -noai.
+          gh run download $env:RUN_ID -R $env:GITHUB_REPOSITORY -n quantsdig-desktop-windows -D installers/new
+          if ($LASTEXITCODE) {
+            gh run download $env:RUN_ID -R $env:GITHUB_REPOSITORY -n quantsdig-desktop-windows-noai -D installers/new
+            if ($LASTEXITCODE) { throw "no artifact quantsdig-desktop-windows(-noai) in the run $env:RUN_ID" }
+          }
+      - name: install over it and check
+        shell: pwsh
+        run: ./scripts/installer-check.ps1
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        if: always()
+        with:
+          name: installer-check
+          path: out
+          if-no-files-found: ignore

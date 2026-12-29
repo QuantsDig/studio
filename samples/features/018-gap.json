@@ -1,0 +1,6 @@
+{
+  "name": "gap",
+  "description": "寄り付きギャップ",
+  "purpose": "前日の終値から当日の始値までの動き",
+  "source": "input primary s: equity_bar\n\ns.adj_open/lag(s.adj_close,1)-1"
+}

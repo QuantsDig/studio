@@ -1,0 +1,299 @@
+name: desktop
+
+# The desktop app (desktop/, runtime.md §1.5): its own checks, and the Windows installer
+# around the dist of scripts/make-dist.ps1, kept as a build artifact. It runs only by hand
+# (user decisions 2026-10-27 and 2026-10-28: little CI on GitHub): before merging a change to
+# the app, or to build an installer from the current crates and screen.
+#
+# Two jobs, both on GitHub's Windows runner (windows-latest): `build` (the dist, the checks, the
+# installer: almost all of the time), and `launch` (what a friend does: install it, start it, open its
+# screen, quit it, uninstall it), which starts from the installer `build` kept.
+on:
+  workflow_dispatch:
+    inputs:
+      ai:
+        description: "Only the names of what is made, since 2026-12-19: the Service has no screen AI and the app no longer reads a mark, so both values make the same app. `off`: the names carry -noai (the build handed out since beta 2). `key` (default): they do not. Taking this input out is 旧Issue 1512."
+        type: choice
+        # Quoted: an unquoted off is the boolean false in YAML (the dispatch is then refused: "off" not in the list).
+        options: ["key", "off"]
+        default: "key"
+      sign:
+        description: "Make the signed update files too (installer .sig and latest.json). Needs the secrets TAURI_SIGNING_PRIVATE_KEY and TAURI_SIGNING_PRIVATE_KEY_PASSWORD."
+        type: boolean
+        default: false
+      url_base:
+        description: "With sign: the address the installer will be downloaded from (latest.json points there), no trailing slash."
+        type: string
+        default: ""
+      notes:
+        description: "With sign: the short notice in latest.json (what changed, how important). It is public: no names, no numbers."
+        type: string
+        default: ""
+
+# The token of this workflow only reads the repository (it checks out and builds; the artifacts it keeps need no
+# permission). Without this line the token has the repository's default, which may be read and write.
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - name: Install the pinned toolchain
+        run: rustup toolchain install
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020  # v4.4.0
+        with:
+          node-version: 24
+      - name: make the dist the app bundles
+        run: |
+          # make-dist refuses a dist that is already there.
+          if (Test-Path -LiteralPath desktop/dist) { Remove-Item -LiteralPath desktop/dist -Recurse -Force }
+          # -HandedOut: the app is handed out to other people, so it keeps the features of docs/release/shut.json shut.
+          ./scripts/make-dist.ps1 desktop/dist -HandedOut
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # The installer carries the connectors: a dist made without them (make-dist.ps1 -WithoutConnectors) is not bundled.
+          if (Test-Path -LiteralPath desktop/dist/connectors-not-included.txt) { throw 'the dist lacks the connectors (connectors-not-included.txt); the installer is not made from it' }
+          # The synthetic demo a distribution carries (runtime.md 1.6): the check below sees it.
+          cargo run --release --locked -p qrp-data --example make_demo -- desktop/dist/demo
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # The dist's notices again, with what the app's window is built from (Tauri) as well.
+          node scripts/third-party-notices.mjs --out desktop/dist/THIRD-PARTY-NOTICES.txt --desktop
+          if ($LASTEXITCODE -ne 0) { throw 'third-party-notices failed' }
+      - name: keep the runner's paths out of the app
+        # As make-dist does for quantsdig.exe: the dependencies' source paths in quantsdig-desktop.exe are
+        # written as /cargo/… and /home/… (the later flag wins). The runner's paths hold no space.
+        run: |
+          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
+          [IO.File]::AppendAllText($env:GITHUB_ENV, "RUSTFLAGS=--remap-path-prefix=$($env:USERPROFILE)=/home --remap-path-prefix=$cargoHome=/cargo`n")
+      - name: cargo fmt, clippy and test
+        working-directory: desktop/src-tauri
+        run: |
+          cargo fmt --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo clippy --all-targets --locked -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked
+      - name: name the app's version after the tag
+        id: version
+        # What the person who started the run typed (a branch or tag name, the inputs) reaches the script through the
+        # environment, never as text pasted into it: a name with a quote in it can not change the script.
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_AI: ${{ inputs.ai }}
+          INPUT_SIGN: ${{ inputs.sign }}
+        # Run on a tag `vYYYY.MM.DD.N` (docs/release/README.md), the app is `YYYY.M.D+N`
+        # (Windows shows YYYY.M.D.N); on a branch, the day of its last commit (UTC), which is
+        # below every tag of that day. The config's own version is only for a local build.
+        run: |
+          if ($env:REF_TYPE -eq 'tag' -and $env:REF_NAME -match '^v(\d{4})\.(\d{2})\.(\d{2})\.(\d+)$') {
+            $version = "{0}.{1}.{2}+{3}" -f [int]$Matches[1], [int]$Matches[2], [int]$Matches[3], [int]$Matches[4]
+          } else {
+            $day = [DateTimeOffset]::FromUnixTimeSeconds([long](git show -s --format=%ct HEAD)).UtcDateTime
+            $version = "{0}.{1}.{2}" -f $day.Year, $day.Month, $day.Day
+          }
+          Write-Host "app version: $version"
+          [IO.File]::AppendAllText($env:GITHUB_STEP_SUMMARY, "app version $version, screen AI: $($env:INPUT_AI), signed update files: $($env:INPUT_SIGN)`n")
+          [IO.File]::AppendAllText($env:GITHUB_OUTPUT, "version=$version`n")
+          # With `sign`, the config also asks for the update files (the installer's .sig), which need the signing key.
+          $config = @{ version = $version }
+          if ($env:INPUT_SIGN -eq 'true') { $config.bundle = @{ createUpdaterArtifacts = $true } }
+          [IO.File]::WriteAllText("$PWD/desktop/version.json", ($config | ConvertTo-Json -Depth 5 -Compress))
+      - name: build the installer
+        working-directory: desktop
+        # The signing key (a secret of this repository, set by the owner; never written in a file or a log) reaches the
+        # build only when `sign` is asked: Tauri signs the installer with it.
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ inputs.sign && secrets.TAURI_SIGNING_PRIVATE_KEY || '' }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ inputs.sign && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
+          INPUT_SIGN: ${{ inputs.sign }}
+        run: |
+          if ($env:INPUT_SIGN -eq 'true' -and -not $env:TAURI_SIGNING_PRIVATE_KEY) { throw 'sign was asked, but the secret TAURI_SIGNING_PRIVATE_KEY is empty' }
+          # An installer left in bundle/nsis would be taken for this build's (and its stale .sig with it). Clear it first.
+          $bundle = Join-Path $PWD 'src-tauri/target/release/bundle/nsis'
+          if (Test-Path -LiteralPath $bundle) { Remove-Item -LiteralPath $bundle -Recurse -Force }
+          npm ci --no-audit --no-fund
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npx tauri build --ci --config version.json
+      - name: name the installer
+        env:
+          INPUT_AI: ${{ inputs.ai }}
+        # No space in the name of a file that is downloaded and whose name is written in SHA256SUMS.txt and latest.json
+        # (`QuantsDigStudio_…_x64-setup.exe`). A build without the screen's AI (off) is only for checks, and must not be
+        # taken for the one that is handed out when they are put side by side: its installer is `…_x64-noai-setup.exe`.
+        # The signature is of the file's bytes, so the .sig stays valid under the new name (renamed with it); latest.json
+        # and the checksums below are made from the new name.
+        run: |
+          $dir = 'desktop/src-tauri/target/release/bundle/nsis'
+          $installers = @(Get-ChildItem "$dir/*-setup.exe")
+          if ($installers.Count -ne 1) { throw "expected one installer in $dir, found $($installers.Count)" }
+          $installer = $installers[0]
+          $newName = $installer.Name -replace ' ', ''
+          if ($env:INPUT_AI -ne 'key') { $newName = $newName -replace '-setup\.exe$', '-noai-setup.exe' }
+          if ($newName -eq $installer.Name) { throw "the installer's name was not changed: $($installer.Name)" }
+          $sig = "$($installer.FullName).sig"
+          Rename-Item -LiteralPath $installer.FullName -NewName $newName
+          if (Test-Path -LiteralPath $sig) { Rename-Item -LiteralPath $sig -NewName "$newName.sig" }
+          Write-Host "installer: $newName"
+      - name: write the checksum
+        run: |
+          $dir = 'desktop/src-tauri/target/release/bundle/nsis'
+          $installer = Get-ChildItem "$dir/*-setup.exe"
+          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $installer.FullName).Hash.ToLower()
+          [IO.File]::WriteAllText("$dir/SHA256SUMS.txt", "$hash  $($installer.Name)`n")
+          Write-Host "installer sha256 $hash"
+      - name: make the update file (latest.json)
+        if: ${{ inputs.sign }}
+        # What the updater reads (https://v2.tauri.app/plugin/updater/, static JSON): the version, the notice, the date, and per
+        # platform the installer's address and its signature (the content of the .sig). The installer is put where url_base
+        # says, before this file is: the order is installer, page, latest.json (auto-update-guide.md 1-5).
+        env:
+          URL_BASE: ${{ inputs.url_base }}
+          NOTES: ${{ inputs.notes }}
+          APP_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $dir = 'desktop/src-tauri/target/release/bundle/nsis'
+          $installer = Get-ChildItem "$dir/*.exe" | Select-Object -First 1
+          if (-not $installer) { throw 'no installer' }
+          $sigFile = "$($installer.FullName).sig"
+          if (-not (Test-Path -LiteralPath $sigFile)) { throw "no signature beside the installer: $sigFile (is createUpdaterArtifacts in effect?)" }
+          $signature = ([IO.File]::ReadAllText($sigFile)).Trim()
+          if (-not $signature) { throw 'the signature is empty' }
+          if (-not $env:URL_BASE) { throw 'url_base is empty: latest.json cannot say where the installer is' }
+          $name = [Uri]::EscapeDataString($installer.Name)
+          $latest = [ordered]@{
+            version  = $env:APP_VERSION
+            notes    = $env:NOTES
+            pub_date = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+            platforms = [ordered]@{ 'windows-x86_64' = [ordered]@{ signature = $signature; url = ($env:URL_BASE.TrimEnd('/') + '/' + $name) } }
+          }
+          [IO.File]::WriteAllText("$dir/latest.json", ($latest | ConvertTo-Json -Depth 6))
+          Write-Host "latest.json for $($env:APP_VERSION)"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          # The mark of a build without the screen AI is in the artifact's name too: quantsdig-desktop-windows (key, handed out)
+          # or quantsdig-desktop-windows-noai (off, for checks).
+          name: quantsdig-desktop-windows${{ inputs.ai != 'key' && '-noai' || '' }}
+          # The installer and SHA256SUMS.txt; with sign, also the installer's .sig and latest.json.
+          path: |
+            desktop/src-tauri/target/release/bundle/nsis/*.exe
+            desktop/src-tauri/target/release/bundle/nsis/*.exe.sig
+            desktop/src-tauri/target/release/bundle/nsis/latest.json
+            desktop/src-tauri/target/release/bundle/nsis/SHA256SUMS.txt
+          if-no-files-found: error
+
+  launch:
+    needs: build
+    runs-on: windows-latest
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          name: quantsdig-desktop-windows${{ inputs.ai != 'key' && '-noai' || '' }}
+          path: installer
+      - name: install the app, launch it and check its Service
+        # What a friend does: run the installer (silently, for the current user), start the app
+        # and look at its screen's Service on port 8100 (it has no AI of its own, runtime.md 1.4);
+        # it opens the screen in the browser with no window of its own, a second start ends at once, quitting stops both.
+        shell: pwsh
+        env:
+          QRP_APP_VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installer = (Get-ChildItem installer/*.exe).FullName
+          # The checksum handed out with the installer names it and matches it.
+          $sum = (Get-FileHash -Algorithm SHA256 -LiteralPath $installer).Hash.ToLower()
+          $line = ([IO.File]::ReadAllText((Get-ChildItem installer/SHA256SUMS.txt).FullName)).Trim()
+          if ($line -ne "$sum  $(Split-Path -Leaf $installer)") { throw "SHA256SUMS.txt says '$line'" }
+          Start-Process -FilePath $installer -ArgumentList '/S' -Wait
+          $exe = Get-ChildItem "$env:LOCALAPPDATA\Quants Dig Studio" -Filter *.exe -Recurse |
+            Where-Object { $_.Name -notmatch 'uninstall' } | Select-Object -First 1
+          if (-not $exe) { throw 'the installer left no app under %LOCALAPPDATA%\Quants Dig Studio' }
+          Write-Host "app: $($exe.FullName)"
+          # The terms of use and the data-handling document are installed with the dist (scripts/legal-docs.mjs).
+          foreach ($document in 'LICENSE', 'PRIVACY') {
+            $path = Join-Path $exe.DirectoryName "dist\$document"
+            if (-not (Test-Path -LiteralPath $path)) { throw "the installer left no $path" }
+          }
+          # Windows lists the app under the version of this build.
+          $listed = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' |
+            Where-Object { $_.DisplayName -eq 'Quants Dig Studio' } | Select-Object -First 1
+          if (-not $listed) { throw 'Windows does not list the app as installed' }
+          if ($listed.DisplayVersion -ne $env:QRP_APP_VERSION) { throw "Windows lists version $($listed.DisplayVersion), not $env:QRP_APP_VERSION" }
+          $app = Start-Process -FilePath $exe.FullName -PassThru
+          function Status($path) {
+            try { return [int](Invoke-WebRequest -UseBasicParsing "http://127.0.0.1:8100$path" -TimeoutSec 5).StatusCode }
+            catch { if ($_.Exception.Response) { return [int]$_.Exception.Response.StatusCode } else { return 0 } }
+          }
+          $up = $false
+          for ($i = 0; $i -lt 90 -and -not $up; $i++) {
+            Start-Sleep -Seconds 2
+            $up = (Status '/api/health') -eq 200
+          }
+          if (-not $up) { throw 'the Service did not come up on 127.0.0.1:8100' }
+          # The Service has no screen AI (runtime.md 1.4, taken out 2026-12-19): whatever the
+          # input `ai` names the files, its address answers 404 NOT_FOUND.
+          if ((Status '/api/agent') -ne 404) { throw 'the Service still answers GET /api/agent' }
+          # A first install reads the demo (runtime.md 1.6).
+          $setup = Invoke-RestMethod -TimeoutSec 5 'http://127.0.0.1:8100/api/setup'
+          if ($setup.demo -ne $true) { throw 'a first install does not read the demo' }
+          # The Service does not wait for a consent (runtime.md 1.10: the terms are agreed to on the installer's
+          # page): the data is answered before any is recorded, the screen is not asked to show the consent page,
+          # and a POST from this machine is still recorded.
+          $before = Status '/api/features/context'
+          if ($before -ne 200) { throw "without a consent GET /api/features/context answers $before, not 200" }
+          $consent = Invoke-RestMethod -TimeoutSec 5 'http://127.0.0.1:8100/api/consent'
+          if ($consent.needed -ne $false) { throw 'the Service asks the screen for the consent' }
+          if ($consent.recorded -ne $false) { throw 'a consent is recorded that nobody gave' }
+          $agree = @($consent.documents | ForEach-Object { @{ document = $_.id; version = $_.version } })
+          $body = ConvertTo-Json -InputObject @{ agree = $agree } -Depth 4 -Compress
+          $agreed = Invoke-RestMethod -TimeoutSec 5 -Method Post -ContentType 'application/json' -Body $body 'http://127.0.0.1:8100/api/consent'
+          if ($agreed.recorded -ne $true) { throw 'the consent was not recorded' }
+          $context = Invoke-RestMethod -TimeoutSec 5 'http://127.0.0.1:8100/api/features/context'
+          if ($context.context.first -ne '2024-12-02') { throw "the screens do not read the demo: $($context.context.first)" }
+          # The app has no window (runtime.md 1.5, 2026-12-18): once `quantsdig start` has returned, it opens the
+          # Service screen in the default browser and records that in its own log, and tells once that it stays in the tray.
+          $log = $null
+          $opened = $null
+          for ($i = 0; $i -lt 30 -and -not $opened; $i++) {
+            Start-Sleep -Seconds 1
+            $log = Get-ChildItem "$env:LOCALAPPDATA" -Filter app.log -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($log) { $opened = Get-Content $log.FullName | Where-Object { $_ -like 'open *' } | Select-Object -First 1 }
+          }
+          if ($log) { Get-Content $log.FullName | ForEach-Object { Write-Host "app.log: $_" } }
+          if (-not $opened) { throw 'the app did not report opening the screen in the browser' }
+          if ($opened -ne 'open http://127.0.0.1:8100/') { throw "the app opened another address: $opened" }
+          if (-not (Get-Content $log.FullName | Where-Object { $_ -like 'notice of the tray: *' })) { throw 'the app did not try to tell that it stays in the tray' }
+          # No WebView2 of the app's own: no process the app started is msedgewebview2 (a window would start one).
+          $children = @(Get-CimInstance Win32_Process -Filter "ParentProcessId = $($app.Id)" | Where-Object { $_.Name -like 'msedgewebview2*' })
+          if ($children.Count -gt 0) { throw "the app started WebView2: $($children.Count) processes" }
+          if ($app.HasExited) { throw 'the app ended after opening the screen' }
+          if ((Status '/api/health') -ne 200) { throw 'the Service stopped after the screen was opened' }
+          # A second start ends at once; the first app and its Service stay.
+          $second = Start-Process -FilePath $exe.FullName -PassThru
+          if (-not $second.WaitForExit(30000)) { throw 'a second start of the app did not end' }
+          if ($app.HasExited) { throw 'the app ended when it was started a second time' }
+          if ((Status '/api/health') -ne 200) { throw 'the Service stopped when the app was started a second time' }
+          # Quitting (what "quit" in the tray's menu does) ends the app and stops the Service.
+          $quit = Start-Process -FilePath $exe.FullName -ArgumentList '--quit' -PassThru
+          if (-not $app.WaitForExit(30000)) { throw 'the app did not exit when it was told to quit' }
+          $null = $quit.WaitForExit(30000)
+          Start-Sleep -Seconds 5
+          if ((Status '/api/health') -ne 0) { throw 'the Service still answers after the app quit' }
+          # Uninstalling (silently, so without the choice to delete the app's data) removes the
+          # app and leaves what the user made: the home with its data (runtime.md 1.5).
+          $dir = $exe.DirectoryName
+          $data = Get-ChildItem "$env:LOCALAPPDATA" -Directory | Where-Object { Test-Path (Join-Path $_.FullName 'home') } | Select-Object -First 1
+          if (-not $data) { throw 'the app made no home under %LOCALAPPDATA%' }
+          $uninstaller = Join-Path $dir 'uninstall.exe'
+          if (-not (Test-Path $uninstaller)) { throw "no uninstaller at $uninstaller" }
+          # `_?=` keeps the uninstaller in place, so that it can be waited for.
+          Start-Process -FilePath $uninstaller -ArgumentList '/S', "_?=$dir" -Wait
+          if (Test-Path $exe.FullName) { throw 'the app is still there after uninstalling' }
+          if (-not (Test-Path (Join-Path $data.FullName 'home'))) { throw 'uninstalling deleted the home (the data of the user)' }
+          $run = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -ErrorAction SilentlyContinue
+          if ($run -and $run.PSObject.Properties.Name -contains 'Quants Dig Studio') { throw 'the start at login is still registered after uninstalling' }
+          Write-Host "left after uninstalling: $($data.FullName)"

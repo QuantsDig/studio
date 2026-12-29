@@ -1,0 +1,6 @@
+{
+  "name": "bb_z",
+  "description": "ボリンジャーzスコア",
+  "purpose": "終値が移動平均から標準偏差の何倍離れているか（買われすぎ・売られすぎ）",
+  "source": "$Window:20\ninput primary s: equity_bar\n\nrolling_zscore(s.adj_close,$Window)"
+}

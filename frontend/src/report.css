@@ -1,0 +1,30 @@
+.report-operation { margin-block: 1.5rem; }
+/* The operation's name is a link a finger can hit (23px). */
+@media (max-width: 700px), (pointer: coarse) { .report-operation h2 a { display: inline-flex; align-items: center; min-height: 44px; } }
+.report-charts { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 28rem), 1fr)); gap: 1rem; margin-block: 1rem; }
+.report-chart { min-width: 0; }
+.report-chart h3 { margin: 0 0 0.25rem; font-size: 1rem; }
+.report-order-lines { margin: 0 0 0.5rem; padding-left: 1.2rem; }
+
+/* The account's proposals: 保留・見送り beside each buy (the pressed one stands out by aria-pressed, not by colour alone). */
+.report-proposal-actions { display: inline-flex; gap: .4rem; }
+.report-proposal-actions button { padding: .25rem .6rem; }
+.report-proposal-actions button[aria-pressed="true"] { background: var(--text, #1f2937); color: var(--surface, #fff); border-color: transparent; font-weight: 600; }
+.report-proposal-skipped td:nth-child(-n+4) { color: var(--muted); }
+.report-proposal-detail > td { background: var(--surface); padding: .6rem .5rem; }
+/* 今日の注意: one fact per line, its kind as a small framed word (not a colour). */
+.report-attention { list-style: none; margin: .4rem 0; padding: 0; display: flex; flex-direction: column; gap: .35rem; }
+.report-tag { display: inline-block; font-size: .72rem; padding: 0 .35rem; border: 1px solid var(--border); border-radius: 3px; color: var(--muted); margin-right: .2rem; }
+.report-freshness { margin: .2rem 0; font-size: .85rem; }
+.report-note { margin: .2rem 0 .4rem; font-size: .82rem; }
+.report-operation h3 { font-size: 1rem; margin: 1rem 0 .4rem; }
+/* 為替 of the report: the way a binding runs, as a framed word that is always shown (not a colour). */
+.report-mode { display: inline-block; padding: 0 .4rem; border: 1px solid var(--text, #1f2937); border-radius: 3px; font-size: .85rem; font-weight: 600; }
+.report-fx h4 { font-size: .95rem; margin: 1rem 0 .4rem; }
+.report-fx .win { color: var(--c-1f6fb5); }
+.report-fx .loss { color: var(--c-d9731a); }
+.report-restated a { white-space: nowrap; }
+.report-restated-sell { display: block; min-width: 9em; }
+.report-ledger-over p { margin-bottom: 0.25em; }
+.report-ledger-over ul { margin: 0 0 0.5em; padding-left: 1.2em; }
+.report-volume { display: block; }

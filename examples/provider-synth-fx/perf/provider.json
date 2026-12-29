@@ -1,0 +1,9 @@
+{
+  "name": "synth-perf",
+  "version": "0.2.0",
+  "protocol": {"min": "0.2", "max": "0.2"},
+  "command": {"windows": ["qrp-provider-synth-fx.exe", "--perf"], "unix": ["qrp-provider-synth-fx", "--perf"]},
+  "hosts": [],
+  "synthetic": true,
+  "needs": ["撮影用の合成データの data root(SHOWCASE の印)。ほかの data root ではつながらない", "性能測定用。流れる値・注文・約定はすべて作りもので、実在の相場・取引先ではない"]
+}

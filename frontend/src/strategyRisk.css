@@ -1,0 +1,17 @@
+.strategy-risk { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 22rem), 1fr)); gap: .8rem 1.2rem; }
+.strategy-risk > section { min-width: 0; }
+.strategy-risk h4 { margin: 0 0 .3rem; font-size: .95rem; }
+.strategy-risk p { margin: .3rem 0 0; font-size: .8rem; }
+.strategy-risk-table { width: 100%; border-collapse: collapse; font-size: .85rem; font-variant-numeric: tabular-nums; }
+.strategy-risk-table th { color: var(--muted); font-weight: 600; font-size: .76rem; text-align: left; }
+.strategy-risk-table th, .strategy-risk-table td { padding: .25rem .4rem; border-bottom: 1px solid var(--border); white-space: nowrap; }
+.strategy-risk-table td small { display: block; color: var(--muted); font-size: .72rem; }
+.strategy-risk-years th:not(:first-child), .strategy-risk-years td:not(:first-child), .strategy-risk-drawdowns th:first-child, .strategy-risk-drawdowns td:first-child, .strategy-risk-drawdowns th:last-child, .strategy-risk-drawdowns td:last-child { text-align: right; }
+/* Narrow screens: each drawdown becomes a block of label: value pairs instead of a wide row. */
+@media (max-width: 40rem) {
+  .strategy-risk-drawdowns thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+  .strategy-risk-drawdowns tr { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .1rem .6rem; padding: .35rem 0; border-bottom: 1px solid var(--border); }
+  .strategy-risk-drawdowns td, .strategy-risk-drawdowns td:first-child, .strategy-risk-drawdowns td:last-child { display: block; border: 0; padding: 0; white-space: normal; text-align: left; }
+  .strategy-risk-drawdowns td:first-child { grid-column: 1 / -1; font-weight: 700; }
+  .strategy-risk-drawdowns td::before { content: attr(data-label) " "; color: var(--muted); font-size: .72rem; }
+}

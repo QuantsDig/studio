@@ -1,0 +1,6 @@
+{
+  "name": "bb_middle",
+  "description": "ボリンジャーバンド中心(単純移動平均)",
+  "purpose": "価格軸に重ねる中心線。既定は20日",
+  "source": "$Window:20\ninput primary s: equity_bar\n\nrolling_mean(s.adj_close,$Window)*s.close/s.adj_close"
+}

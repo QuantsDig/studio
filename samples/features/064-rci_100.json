@@ -1,0 +1,6 @@
+{
+  "name": "rci_100",
+  "description": "RCI(Period)。順位相関指数（調整後終値）を100倍した-100〜100。組み込み関数 rci と同じ計算。",
+  "purpose": "買われすぎ・売られすぎ、トレンドの強さ",
+  "source": "$Period:9\ninput primary c: equity_bar\n100 * rci(c.adj_close, $Period)"
+}

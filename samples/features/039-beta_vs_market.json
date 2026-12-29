@@ -1,0 +1,6 @@
+{
+  "name": "beta_vs_market",
+  "description": "市場等加重リターンに対するベータ",
+  "purpose": "成績や銘柄の動きを比べる基準（市場・業種の平均）と、それに対する銘柄の動き",
+  "source": "$Window:60\ninput primary s: equity_bar\n\nrolling_beta(pct_change(s.adj_close,1), mean(pct_change(s.adj_close,1)), $Window)"
+}

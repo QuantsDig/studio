@@ -1,0 +1,6 @@
+{
+  "name": "turnover_surge",
+  "description": "売買代金急増（前日までの平均比）",
+  "purpose": "売買代金がふだんよりどれだけ増えたか",
+  "source": "$Window:20\ninput primary s: equity_bar\n\ns.turnover/rolling_mean(lag(s.turnover,1),$Window)"
+}

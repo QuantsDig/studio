@@ -1,0 +1,6 @@
+{
+  "name": "return_z",
+  "description": "日次リターンのzスコア",
+  "purpose": "その日の動きが、ふだんの動きに比べてどれだけ大きいか",
+  "source": "$Window:20\ninput primary s: equity_bar\n\nrolling_zscore(pct_change(s.adj_close,1),$Window)"
+}

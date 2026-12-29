@@ -1,0 +1,26 @@
+.practice-question { margin: 1rem 0; }
+.practice-candidates { list-style: none; padding: 0; margin: 0; display: grid; gap: 1rem; }
+.practice-candidates > li { border: 1px solid var(--border, #c9ced6); border-radius: 6px; padding: 0.75rem; }
+.practice-picks { display: flex; flex-wrap: wrap; gap: 1rem; align-items: center; margin-top: 0.5rem; }
+.practice-picks label { display: inline-flex; gap: 0.35rem; align-items: center; }
+.practice-aside { margin-top: 1rem; }
+.practice-aside summary { cursor: pointer; }
+.practice-shape { display: inline-flex; align-items: center; gap: 0.5rem; flex-wrap: wrap; }
+.practice-shape-box { fill: none; stroke: currentColor; stroke-opacity: 0.35; }
+.practice-shape-dashed { stroke-dasharray: 3 3; }
+.practice-shape-mid { stroke: currentColor; stroke-opacity: 0.5; stroke-width: 1; }
+.practice-shape-rise { fill: currentColor; }
+.practice-shape-fall { fill: none; stroke: currentColor; stroke-width: 1.5; }
+.practice-shape-text { white-space: nowrap; }
+.practice-card { border: 1px solid var(--border, #c9ced6); border-radius: 6px; padding: 0.75rem; margin: 0.75rem 0; }
+.practice-card h3 { margin: 0.25rem 0; }
+.practice-progress { margin: 0; font-weight: 600; font-variant-numeric: tabular-nums; }
+.practice-buttons { display: flex; gap: 0.75rem; align-items: stretch; margin-top: 0.75rem; }
+.practice-buttons button { min-height: 3rem; font-size: 1.05rem; }
+.practice-buttons .practice-buy, .practice-buttons .practice-pass { flex: 1 1 0; }
+.practice-reason { display: block; margin-top: 0.5rem; }
+.practice-review { list-style: none; padding: 0; margin: 0.5rem 0; display: grid; gap: 0.25rem; }
+.practice-confirm { border: 1px solid var(--border, #c9ced6); border-radius: 6px; padding: 0.75rem; margin: 0.75rem 0; }
+.practice-slots { margin: .2rem 0; font-variant-numeric: tabular-nums; }
+.practice-filled { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem 1rem; margin: .4rem 0; padding: .4rem .6rem; border: 1px solid var(--border, #c9d1dc); border-radius: 6px; }
+.practice-filled p { margin: 0; }

@@ -1,0 +1,6 @@
+{
+  "name": "stoch_k",
+  "description": "ストキャスティクス%K",
+  "purpose": "買われすぎ・売られすぎ。期間の高値と安値の間のどこに終値があるか",
+  "source": "$Window:14\ninput primary s: equity_bar\n\n(s.adj_close-rolling_min(s.adj_low,$Window))/(rolling_max(s.adj_high,$Window)-rolling_min(s.adj_low,$Window))"
+}

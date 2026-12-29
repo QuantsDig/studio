@@ -1,0 +1,6 @@
+{
+  "name": "rsi_wilder",
+  "description": "Wilder RSI（データの先頭から）",
+  "purpose": "買われすぎ・売られすぎ。データの先頭から計算する",
+  "source": "$Period:14\ninput primary s: equity_bar\n\n100*wilder_mean((difference(s.adj_close,1)+abs(difference(s.adj_close,1)))/2,$Period,start=first)/(wilder_mean((difference(s.adj_close,1)+abs(difference(s.adj_close,1)))/2,$Period,start=first)+wilder_mean((abs(difference(s.adj_close,1))-difference(s.adj_close,1))/2,$Period,start=first))"
+}

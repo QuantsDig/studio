@@ -1,0 +1,6 @@
+{
+  "name": "bb_width",
+  "description": "ボリンジャー幅",
+  "purpose": "値動きの幅が広がっているか縮んでいるか",
+  "source": "$Window:20\ninput primary s: equity_bar\n\n4*rolling_std(s.adj_close,$Window)/rolling_mean(s.adj_close,$Window)"
+}

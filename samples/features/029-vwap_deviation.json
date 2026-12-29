@@ -1,0 +1,6 @@
+{
+  "name": "vwap_deviation",
+  "description": "VWAP乖離率",
+  "purpose": "終値が出来高加重の平均値段からどれだけ離れているか",
+  "source": "$Window:20\ninput primary s: equity_bar\n\ns.adj_close/(rolling_sum(s.adj_close*s.adj_volume,$Window)/rolling_sum(s.adj_volume,$Window))-1"
+}

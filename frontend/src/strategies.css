@@ -1,0 +1,561 @@
+/* Strategy layout. Shared visuals live in styles.css and features.css. */
+.strategy-role { border-top: 1px solid var(--border); padding-top: .75rem; margin-top: .75rem; }
+.strategy-role h3 { margin-bottom: .35rem; }
+.strategy-role-head { display: flex; align-items: center; justify-content: space-between; gap: .6rem; flex-wrap: wrap; margin-bottom: .35rem; }
+.strategy-role-head h3 { margin: 0; }
+.strategy-role-head label { display: flex; align-items: center; gap: .35rem; margin: 0; font-size: .86rem; font-weight: 400; white-space: nowrap; }
+.strategy-role-head input:not([type="checkbox"]):not([type="radio"]) { width: 4.5rem; height: 1.85rem; margin: 0; padding: 0 .35rem; font-size: .86rem; }
+.strategy-role:first-of-type { border-top: 0; margin-top: 0; padding-top: 0; }
+.strategy-field-error { color: var(--error-text); font-size: .88rem; margin: .2rem 0; }
+.strategy-blocked { background: var(--soft); border-radius: 8px; padding: .6rem .8rem; margin: .8rem 0 0; }
+.strategy-optional { margin-top: .75rem; }
+.strategy-optional > summary, .strategy-score-builder > summary, .strategy-allocation > summary, .strategy-result-conditions > summary, .strategy-result-reading > summary { cursor: pointer; font-weight: 600; color: var(--accent); }
+.strategy-score-builder { margin: .4rem 0 .6rem; font-size: .9rem; }
+.strategy-score-builder fieldset { background: var(--page); border: 1px solid var(--border); border-radius: 8px; padding: .6rem .8rem; margin-top: .4rem; }
+.strategy-diff ins { text-decoration: none; background: var(--c-e3f4ea); }
+.strategy-diff del { background: var(--c-fbe7e7); }
+.strategy-preview { display: grid; grid-template-columns: minmax(0, 1fr); gap: .9rem; }
+.strategy-preview > * { margin: 0; min-width: 0; }
+.strategy-result-conditions { min-width: 0; overflow-x: auto; }
+.strategy-conditions legend { padding: 0; margin-bottom: .3rem; }
+.strategy-conditions-notes { border: 0; padding: 0; margin: .3rem 0 0; min-width: 0; }
+.strategy-conditions-notes .feature-preview-controls:empty { display: none; }
+.strategy-run { align-items: center; min-height: 2.9rem; }
+.strategy-progress { border: 1px dashed var(--control-border); border-radius: 8px; padding: .7rem .9rem; }
+.strategy-stale { background: var(--c-fff6e0); border: 1px solid var(--c-e5c372); border-radius: 8px; padding: .6rem .8rem; font-weight: 600; }
+.strategy-empty { background: var(--soft); border-radius: 8px; padding: .8rem; }
+.strategy-result { display: grid; grid-template-columns: minmax(0, 1fr); gap: .8rem; }
+.strategy-result > * { margin: 0; min-width: 0; }
+.strategy-metrics { display: grid; grid-template-columns: repeat(auto-fill, minmax(10rem, 1fr)); gap: .5rem; margin: 0; }
+.strategy-metrics div { background: var(--page); border: 1px solid var(--border); border-radius: 8px; padding: .5rem .7rem; }
+.strategy-metrics dt { color: var(--muted); font-size: .76rem; }
+.strategy-metrics dd { margin: 0; font-weight: 700; font-size: 1.05rem; font-variant-numeric: tabular-nums; }
+.strategy-metrics dd.muted { font-weight: 400; font-size: .76rem; }
+.strategy-decision-counts { margin: .5rem 0 0; font-size: .85rem; }
+.strategy-decision-counts p { margin: .15rem 0; }
+.strategy-chart { margin: 0; }
+.strategy-chart svg { width: 100%; height: auto; display: block; cursor: var(--cursor-cross); }
+.strategy-line { fill: none; stroke-width: 2; stroke-linecap: round; }
+.strategy-line-bridge { stroke-width: 1; stroke-dasharray: 3 3; stroke-linecap: butt; opacity: .5; }
+.strategy-bars { fill: none; }
+.strategy-candles line, .strategy-candles rect { stroke: currentColor; stroke-width: 1; }
+.strategy-candles.strategy-line-price { color: var(--c-315c9b); }
+.strategy-candle-up rect { fill: var(--surface); }
+.strategy-candle-down rect { fill: currentColor; }
+.strategy-swing path { fill: var(--surface); stroke: currentColor; stroke-width: 1.2; pointer-events: all; }
+.strategy-line-volume { stroke: var(--c-8a94a6); }
+.strategy-sum-bars rect { fill: var(--c-8a94a6); stroke: none; }
+.strategy-swatch.strategy-line-volume { color: var(--c-8a94a6); }
+.strategy-line-equity { stroke: var(--c-315c9b); }
+.strategy-line-price { stroke: var(--c-315c9b); }
+.strategy-swatch { display: inline-block; width: .9rem; height: .2rem; vertical-align: middle; background: currentColor; }
+.strategy-swatch.strategy-line-equity { color: var(--c-315c9b); }
+.strategy-swatch.strategy-line-price { color: var(--c-315c9b); }
+.strategy-chart-guide { stroke: var(--c-8a94a6); stroke-dasharray: 4 3; }
+.strategy-chart-hline { stroke: var(--c-8a94a6); stroke-dasharray: 2 3; stroke-width: 1; }
+.strategy-chart-event line { stroke: var(--c-b4462f); stroke-width: 1.5; stroke-dasharray: 2 2; }
+.strategy-chart-event path { fill: var(--c-b4462f); }
+.strategy-chart-band { fill: var(--c-177457); fill-opacity: .13; }
+.strategy-chart-band-holding { fill: var(--c-315c9b); fill-opacity: .12; }
+.strategy-chart-band.strategy-chart-band-strip { fill: var(--c-177457); fill-opacity: .75; }
+/* A trade as a band between the buy price and the sale price: win blue, loss orange (apart from the green buy and red sell marks), darker for a bigger move (5%, 10%, 20%). The sign is also written beside the band. */
+.strategy-trade-fill { stroke: none; }
+.strategy-trade-even { --trade: var(--c-7a8494); }
+.strategy-trade-win-1 { --trade: var(--c-1f6fb5); --level: .16; }
+.strategy-trade-win-2 { --trade: var(--c-1f6fb5); --level: .3; }
+.strategy-trade-win-3 { --trade: var(--c-1f6fb5); --level: .48; }
+.strategy-trade-win-4 { --trade: var(--c-1f6fb5); --level: .68; }
+.strategy-trade-loss-1 { --trade: var(--c-d9731a); --level: .16; }
+.strategy-trade-loss-2 { --trade: var(--c-d9731a); --level: .3; }
+.strategy-trade-loss-3 { --trade: var(--c-d9731a); --level: .48; }
+.strategy-trade-loss-4 { --trade: var(--c-d9731a); --level: .68; }
+.strategy-trade-even { --level: .16; }
+.strategy-trade-split, .strategy-trade-undetermined { --trade: var(--c-7a8494); --level: .08; }
+.strategy-trade-split .strategy-trade-step, .strategy-trade-fill.strategy-trade-split, .strategy-trade-undetermined .strategy-trade-step, .strategy-trade-fill.strategy-trade-undetermined { stroke-dasharray: 3 3; }
+.strategy-trade-fill { fill: var(--trade); fill-opacity: var(--level); }
+.strategy-trade-fill.strategy-trade-open { fill-opacity: calc(var(--level) * .5); }
+.strategy-trade-buy-line { stroke: var(--c-4b5563); stroke-width: 1.2; }
+.strategy-trade-step { fill: none; stroke: var(--trade); stroke-width: 1.6; stroke-linejoin: round; }
+.strategy-trade-open .strategy-trade-step { stroke-dasharray: 4 3; }
+.strategy-trade-sell text { font-size: 11px; font-weight: 700; fill: var(--c-1f2937); paint-order: stroke; stroke: var(--surface); stroke-width: 3px; stroke-linejoin: round; }
+.strategy-trade-swatches { display: inline-flex; gap: .15rem; vertical-align: -.1rem; }
+.strategy-trade-swatches i { display: inline-block; width: .9rem; height: .7rem; background: var(--trade); opacity: calc(var(--level) + .15); }
+.strategy-band-swatch-strip { display: inline-block; width: .9rem; height: .3rem; vertical-align: .1rem; background: color-mix(in srgb, var(--c-177457) 75%, transparent); }
+.strategy-band-swatch-holding { display: inline-block; width: .9rem; height: .7rem; vertical-align: -.05rem; background: color-mix(in srgb, var(--c-315c9b) 20%, transparent); border: 1px solid color-mix(in srgb, var(--c-315c9b) 50%, transparent); }
+.strategy-band-swatch { display: inline-block; width: .9rem; height: .7rem; vertical-align: -.05rem; background: color-mix(in srgb, var(--c-177457) 20%, transparent); border: 1px solid color-mix(in srgb, var(--c-177457) 45%, transparent); }
+.strategy-split-legend { color: var(--c-b4462f); font-weight: 600; }
+.strategy-mark circle { stroke: var(--surface); stroke-width: 1; }
+.strategy-mark circle.strategy-mark-hit { fill: transparent; stroke: none; }
+.strategy-chart-narrow .feature-chart-tick { font-size: 12px; }
+.strategy-chart-narrow .feature-chart-title { font-size: 13px; }
+.strategy-mark[role="button"] { cursor: pointer; }
+/* Buys and sales are told apart by shape and by row, not by colour (blue and orange mean a win and a loss). */
+.strategy-mark-buy path, .strategy-mark-both path { fill: var(--c-3b4453); stroke: var(--surface); stroke-width: 1; }
+.strategy-mark-sell path { fill: var(--surface, #fff); stroke: var(--c-3b4453); stroke-width: 1.5; stroke-linejoin: round; }
+.strategy-mark-key { display: flex; flex-wrap: wrap; gap: .25rem .9rem; margin: .2rem 0 0; font-size: .8rem; color: var(--muted); }
+.strategy-mark-key > span { display: inline-flex; align-items: center; gap: .25rem; }
+.strategy-mark-key circle { stroke: none; }
+.strategy-chart .strategy-mark-key svg { width: 12px; height: 12px; flex: none; max-width: none; }
+.strategy-mark-key > span { white-space: nowrap; }
+.strategy-chart .strategy-mark-key svg { width: 12px; height: 12px; flex: none; max-width: none; }
+.strategy-mark-key > span { white-space: nowrap; }
+.strategy-mark-entry circle:not(.strategy-mark-hit) { fill: var(--c-c89514); }
+.strategy-mark-exit circle:not(.strategy-mark-hit) { fill: var(--c-755a9a); }
+.strategy-mark-chart-filled circle:not(.strategy-mark-hit) { fill: var(--c-6b4c9a); stroke-width: 1; }
+.strategy-mark-chart-hollow circle:not(.strategy-mark-hit) { fill: var(--surface, #fff); stroke: var(--c-6b4c9a); stroke-width: 1.75; }
+.strategy-mark-signal-filtered path { fill: none; stroke: var(--c-3b4453); stroke-width: 1.5; }
+.strategy-mark-signal-skipped rect { fill: var(--c-3b4453); stroke: var(--surface); stroke-width: 1; }
+.strategy-line-level-0 { stroke: var(--c-1f7a8c); stroke-dasharray: none; color: var(--c-1f7a8c); }
+.strategy-line-level-1 { stroke: var(--c-8a5a00); stroke-dasharray: 6 3; color: var(--c-8a5a00); }
+.strategy-line-level-2 { stroke: var(--c-6b4c9a); stroke-dasharray: 2 3; color: var(--c-6b4c9a); }
+.strategy-line-level-3 { stroke: var(--c-3b4453); stroke-dasharray: 8 3 2 3; color: var(--c-3b4453); }
+.strategy-line-band { stroke: var(--c-1f7a8c); stroke-width: 1.25; color: var(--c-1f7a8c); }
+.strategy-line-band-middle { stroke: var(--c-1f7a8c); stroke-width: 1; stroke-dasharray: 5 4; color: var(--c-1f7a8c); }
+.strategy-line-exit-signal { stroke: var(--c-8a5a00); stroke-dasharray: 6 3; color: var(--c-8a5a00); }
+/* The lines of a script's chart(…) statements: over the price and in a pane: purple, green, magenta, teal dashed, slate dashed, olive. Blue and orange are left out, they mean a won and a lost trade (ユーザー決定). Bars are grey. */
+.strategy-line-chart-over-0 { stroke: var(--c-6b4c9a); stroke-width: 1.25; color: var(--c-6b4c9a); }
+.strategy-line-chart-over-1 { stroke: var(--c-15803d); stroke-width: 1.25; color: var(--c-15803d); }
+.strategy-line-chart-over-2 { stroke: var(--c-be185d); stroke-width: 1.25; color: var(--c-be185d); }
+.strategy-line-chart-over-3 { stroke: var(--c-0f766e); stroke-width: 1.25; stroke-dasharray: 5 3; color: var(--c-0f766e); }
+.strategy-line-chart-over-4 { stroke: var(--c-3b4453); stroke-width: 1.25; stroke-dasharray: 5 3; color: var(--c-3b4453); }
+.strategy-line-chart-over-5 { stroke: var(--c-6b7a1a); stroke-width: 1.25; color: var(--c-6b7a1a); }
+.strategy-line-chart-pane-0 { stroke: var(--c-6b4c9a); stroke-width: 1.5; color: var(--c-6b4c9a); }
+.strategy-line-chart-pane-1 { stroke: var(--c-15803d); stroke-width: 1.5; color: var(--c-15803d); }
+.strategy-line-chart-pane-2 { stroke: var(--c-be185d); stroke-width: 1.5; color: var(--c-be185d); }
+.strategy-line-chart-pane-3 { stroke: var(--c-0f766e); stroke-width: 1.5; stroke-dasharray: 5 3; color: var(--c-0f766e); }
+.strategy-line-chart-pane-4 { stroke: var(--c-3b4453); stroke-width: 1.5; stroke-dasharray: 5 3; color: var(--c-3b4453); }
+.strategy-line-chart-pane-5 { stroke: var(--c-6b7a1a); stroke-width: 1.5; color: var(--c-6b7a1a); }
+/* A hindsight function (reads the days after each day): dotted, apart from the lines a decision could use. */
+[class*="strategy-line-chart-"].strategy-line-hindsight { stroke-dasharray: 1.5 3; stroke-linecap: round; }
+.strategy-line-chart-bars { stroke: var(--c-8a94a6); color: var(--c-8a94a6); }
+.strategy-chart-zero { stroke: var(--c-8a94a6); stroke-width: 1; }
+.strategy-line-exit-threshold { stroke: var(--c-8a5a00); stroke-dasharray: 2 3; stroke-width: 1.5; color: var(--c-8a5a00); }
+.strategy-overview-compare { margin: .5rem 0; overflow-x: auto; }
+.strategy-scroll-hint { display: none; }
+@media (max-width: 640px) { .strategy-scroll-hint { display: block; font-size: .78rem; } }
+.strategy-overview-compare caption { text-align: left; font-size: .8rem; }
+.strategy-overview-gap th, .strategy-overview-gap td { font-style: italic; }
+.strategy-chart-stack { display: flex; flex-direction: column; }
+.strategy-chart-attached { position: relative; margin: 0; }
+.strategy-chart-attached svg { display: block; }
+.strategy-chart-attached:not(:first-child) .feature-chart-legend { position: absolute; top: 2px; z-index: 1; margin: 0; gap: .1rem .8rem; font-size: .75rem; pointer-events: none; }
+.strategy-chart-readout { min-height: 1.3rem; font-size: .8rem; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.strategy-tabs { display: flex; gap: .4rem; flex-wrap: wrap; }
+.strategy-filters { display: grid; grid-template-columns: repeat(auto-fill, minmax(10rem, 1fr)); gap: 0 1rem; align-items: end; }
+.strategy-table th, .strategy-table td { padding: .45rem .5rem; white-space: nowrap; }
+.strategy-table td small.strategy-name { display: block; color: var(--muted); }
+/* A cell of running text folds (a day's long reason made the table 13 times the frame). */
+.strategy-table td.wrap { white-space: normal; overflow-wrap: anywhere; min-width: 14rem; }
+.strategy-row-candidate { background: var(--c-f2f8f4); }
+.strategy-details, .strategy-instrument, .strategy-history { border-top: 1px solid var(--border); padding-top: .8rem; }
+.asset-scroll { overflow-x: auto; }
+
+.strategy-period-presets { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; grid-column: 1 / -1; margin-bottom: .35rem; }
+.strategy-period-presets button { min-height: 40px; }
+.strategy-period-presets button.active, .strategy-period-presets button.active:hover:not(:disabled) { background: var(--primary); color: var(--on-primary); border-color: var(--primary); }
+.strategy-period-note { grid-column: 1 / -1; margin: .35rem 0 0; }
+
+/* Touch screens: the small inline buttons and the back link get a target a finger can hit. */
+@media (max-width: 640px) {
+  .dsl-help button.link, .feature-help button.link { min-width: 44px; min-height: 36px; }
+  .feature-page > p > a, main > p > a { display: inline-block; padding: 0.5rem 0; }
+  /* The summary tiles go two per row so 増減 and 最大下落 are in the first screen of results. */
+  .strategy-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .4rem; }
+  .strategy-metrics div { padding: .4rem .55rem; }
+  .strategy-metrics dd { font-size: 1rem; }
+  /* Wide tables scroll sideways; their first column (the day, or the run) stays in view. */
+  .strategy-table th:first-child, .strategy-table td:first-child { position: sticky; left: 0; z-index: 1; background: var(--surface); box-shadow: 1px 0 0 var(--border); }
+  .strategy-table thead th:first-child { background: var(--page); }
+  .strategy-row-candidate td:first-child { background: var(--c-f2f8f4); }
+  /* The lists keep the main columns on a phone (the rest are in the detail); a name and its small line fold. */
+  .strategy-table .narrow-hide { display: none; }
+  .strategy-table.list-table th, .strategy-table.list-table td.fold, .strategy-table.list-table td.fold small { white-space: normal; overflow-wrap: anywhere; }
+  .strategy-table.list-table th, .strategy-table.list-table td { padding: .45rem .3rem; }
+  .strategy-table.list-table th.num { white-space: nowrap; }
+  .strategy-table.list-table td.fold { min-width: 5rem; }
+}
+.strategy-detail-description { margin: .2rem 0 .8rem; }
+.strategy-last-run { background: var(--soft); border-radius: 8px; padding: 0 .8rem; height: 2.6rem; display: flex; align-items: center; gap: .8rem; overflow: hidden; }
+.strategy-last-run-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.strategy-last-run button { flex: none; white-space: nowrap; }
+@media (max-width: 640px) {
+  .strategy-last-run { height: 3.8rem; }
+  .strategy-last-run-text { white-space: normal; }
+}
+.strategy-result:focus { outline: none; }
+.strategy-saved-definition > summary { cursor: pointer; font-weight: 600; color: var(--accent); margin: .5rem 0; }
+
+
+/* A description keeps the line breaks it was written with (【買い】【売り】 sections). */
+.strategy-description { white-space: pre-line; overflow-wrap: anywhere; }
+.strategy-description-fold > summary { cursor: pointer; color: var(--accent); }
+.strategy-description-fold[open] > .strategy-description { margin-top: .4rem; }
+.list-description-more > summary { cursor: pointer; color: var(--accent); font-size: .85rem; }
+.list-description-more[open] > .strategy-description { margin-top: .3rem; }
+
+.strategy-editor-head { display: flex; justify-content: space-between; align-items: baseline; gap: .75rem; flex-wrap: wrap; }
+.strategy-editor-head h2 { margin: 0; }
+.strategy-pair { display: grid; grid-template-columns: minmax(0, 1fr); gap: .75rem; align-items: start; margin-top: .75rem; }
+.strategy-fold { border: 1px solid var(--border); border-radius: var(--radius); padding: .5rem .75rem .75rem; min-width: 0; }
+.strategy-fold > summary { cursor: pointer; font-weight: 600; }
+.strategy-help-hidden { grid-template-columns: minmax(0, 1fr); }
+.strategy-line-threshold { stroke: var(--c-b4462f); stroke-dasharray: 4 3; stroke-width: 1.5; }
+.strategy-swatch.strategy-line-threshold { color: var(--c-b4462f); }
+.strategy-trace { margin-top: .75rem; display: flex; flex-direction: column; gap: .5rem; min-width: 0; }
+.strategy-trace > h3 { font-size: .9rem; margin: .6rem 0 0; padding-top: .5rem; border-top: 1px solid var(--border); color: var(--muted); }
+.strategy-trace-pick { display: flex; gap: .4rem; align-items: center; flex-wrap: wrap; }
+.strategy-trace-pick label { display: flex; align-items: center; gap: .4rem; margin: 0; white-space: nowrap; }
+.strategy-trace-pick button { height: 1.85rem; padding: 0 .7rem; font-size: .86rem; line-height: 1; }
+.strategy-trace-pick input:not([type="checkbox"]):not([type="radio"]) { height: 1.85rem; margin: 0; padding: 0 .4rem; font-size: .86rem; }
+.strategy-trace-pick button.active { background: var(--primary); color: var(--on-primary); border-color: var(--primary); }
+.strategy-trace-code { width: 7rem; }
+/* A touch screen (iPhone Safari) zooms into an input under 16px when it is focused: these small inputs stay 16px there. */
+@media (max-width: 640px), (pointer: coarse) {
+  .strategy-trace-pick input:not([type="checkbox"]):not([type="radio"]), .strategy-role-head input:not([type="checkbox"]):not([type="radio"]) { font-size: 16px; }
+}
+.strategy-trace-start { display: flex; gap: .4rem; align-items: center; flex-wrap: wrap; }
+.strategy-trace-start input[type="date"] { width: 9rem; }
+.strategy-trace-candidates { list-style: none; margin: 0; padding: 0; border: 1px solid var(--border); border-radius: var(--radius); max-width: 28rem; }
+.strategy-trace-candidates li + li { border-top: 1px solid var(--border); }
+.strategy-trace-candidates button { width: 100%; text-align: left; padding: .25rem .6rem; }
+.strategy-trace-name { margin: 0; }
+.strategy-trace-stale > :not(.strategy-trace-previous) { opacity: .5; }
+.strategy-trace-previous { margin: .2rem 0; font-weight: 600; }
+/* The room of a line that comes and goes with a run (loading, previous result): kept while it is out, so the result under it does not move (an empty line holds one line's height, as the text will). */
+.strategy-trace-start input.strategy-trace-asking { opacity: .6; }
+.strategy-trace-steps.strategy-trace-asking { opacity: .6; }
+.strategy-trace-room:empty::before { content: "\200b"; }
+/* The idle line of a note that can run to two lines carries the text it will have (an attribute, not text: nothing reads it), unseen, so it holds the same number of lines. */
+.strategy-trace-room[data-room]:empty::before { content: attr(data-room); visibility: hidden; }
+/* It stays under the bar of the picker while the chart under it is in view, whatever the pane is scrolled to. */
+.strategy-pane .strategy-trace-previous { position: sticky; top: var(--trace-bar-h, 3rem); z-index: 14; padding: .2rem 0; background: var(--surface); }
+.strategy-pane .strategy-trace-previous:empty { position: static; }
+.strategy-overview { display: flex; flex-direction: column; gap: .6rem; min-width: 0; }
+.strategy-overview-stats { display: flex; flex-wrap: wrap; gap: .3rem 1rem; margin: 0; font-size: .9rem; }
+.strategy-overview-axis .synthetic-tag { margin-right: .5rem; padding: 0 .3rem; border-radius: var(--radius); font-size: .65rem; line-height: 1.4; background: color-mix(in srgb, var(--warn-bg) 55%, transparent); color: var(--warn-text); opacity: .8; white-space: nowrap; }
+.strategy-overview-bars { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 2px; --overview-bar: 3.5rem; }
+.strategy-overview-bars li { display: flex; flex-direction: column; justify-content: flex-end; align-items: stretch; min-width: 0; text-align: center; font-size: .7rem; }
+.strategy-overview-bars i { display: block; background: var(--c-1f6fb5); min-height: 1px; flex: none; }
+.strategy-overview-lose i { background: var(--c-d9731a); }
+/* One line, the whole number (the page breaks a long word anywhere: 526 became 52 and 6); a count wider than its bar is thinned out in InstrumentTrace (countStep), so it does not reach the next. */
+.strategy-overview-count { color: var(--muted, inherit); white-space: nowrap; overflow-wrap: normal; word-break: keep-all; align-self: center; line-height: 1.2; min-height: 1.2em; }
+/* Every bar's lower end, upright (read from the bottom up) and hung under the bar at its left edge, so 30 labels fit a phone's width
+   without dropping any (rotated: the bottom border is the line under the bars, the line's start is the bar's left). */
+.strategy-overview-label { white-space: nowrap; overflow: hidden; text-overflow: clip; writing-mode: vertical-rl; transform: rotate(180deg); text-align: end;
+  height: 2.9rem; border-bottom: 1px solid var(--border); padding-bottom: 2px; line-height: 1; font-size: .62rem; font-variant-numeric: tabular-nums; }
+/* 勝ち側と負け側 (ESides): the two sums as one split bar, then the tails as bars each way from the middle. */
+.e-sides { display: flex; flex-direction: column; gap: .4rem; min-width: 0; }
+.e-sides .win { color: var(--c-1f6fb5); }
+.e-sides .loss { color: var(--c-d9731a); }
+.e-sides-head { display: flex; flex-wrap: wrap; gap: .3rem 1rem; margin: 0; font-size: .9rem; align-items: baseline; }
+.e-sides-note { margin: 0; font-size: .78rem; }
+.e-sides-split { display: flex; height: .9rem; border-radius: 3px; overflow: hidden; background: var(--border); }
+.e-sides-split i { display: block; height: 100%; }
+.e-sides-loss, .e-sides-left i { background: var(--c-d9731a); }
+.e-sides-win, .e-sides-right i { background: var(--c-1f6fb5); }
+.e-sides-top td, .e-sides-top th { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.e-sides-tails { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: max-content minmax(0, 1fr) max-content minmax(0, 1fr) max-content max-content; gap: 1px .3rem; font-size: .72rem; font-variant-numeric: tabular-nums; }
+/* Each row takes the list's columns (subgrid), so the counts take the width they need and the rows still line up. */
+.e-sides-tails li { display: grid; grid-column: 1 / -1; grid-template-columns: subgrid; align-items: center; }
+.e-sides-count { white-space: nowrap; }
+.e-sides-count.loss { text-align: right; }
+.e-sides-count small { font-size: .9em; }
+.e-sides-at { text-align: center; white-space: nowrap; }
+.e-sides-bar { display: flex; height: .7rem; }
+.e-sides-left { justify-content: flex-end; }
+.e-sides-bar i { display: block; height: 100%; min-width: 0; }
+.e-sides-net { white-space: nowrap; }
+@media (max-width: 700px) {
+  .e-sides-tails { grid-template-columns: max-content minmax(0, 1fr) max-content minmax(0, 1fr) max-content; }
+  .e-sides-net, .e-sides-count small { display: none; }
+}
+.strategy-grade { display: flex; flex-direction: column; gap: .4rem; min-width: 0; }
+.strategy-grade h4 { margin: .4rem 0 0; font-size: .88rem; }
+.strategy-grade p { margin: 0; font-size: .82rem; }
+.strategy-grade-scroll { overflow-x: auto; }
+.strategy-grade-trades { display: flex; flex-direction: column; gap: .5rem; }
+.strategy-grade-trades td:nth-child(2), .strategy-grade-trades td:nth-child(3) { text-align: left; white-space: nowrap; }
+.strategy-grade caption { text-align: left; font-size: .8rem; }
+.strategy-grade td { text-align: right; font-variant-numeric: tabular-nums; }
+.strategy-overview-cases { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .75rem; }
+.strategy-overview-cases h4 { margin: 0 0 .2rem; font-size: .88rem; }
+.strategy-overview-list { margin: 0; padding-left: 1.3rem; font-size: .85rem; }
+.strategy-overview-list button { text-align: left; }
+.strategy-draft-note { margin: 0 0 .5rem; }
+/* 条件・売りの項の帯(1項1行)。真=塗り、偽=薄い地、不明=灰。条件は緑、売りは紫(Exitの判断の丸と同じ色) */
+.strategy-lane-ground { fill: var(--border, #d8dde6); fill-opacity: .35; }
+.strategy-lane-condition-t { fill: var(--c-177457); fill-opacity: .8; }
+.strategy-lane-exit-t { fill: var(--c-755a9a); fill-opacity: .8; }
+.strategy-lane-condition-f, .strategy-lane-exit-f { fill: none; }
+.strategy-lane-condition-u, .strategy-lane-exit-u { fill: var(--c-8a94a6); fill-opacity: .55; }
+.strategy-lane-label { font-size: 10px; fill: var(--text, #1c2430); paint-order: stroke; stroke: var(--surface, #fff); stroke-width: 3px; stroke-linejoin: round; pointer-events: none; }
+/* まとめの帯。買い成立(全条件 ∧ Signal≥閾値)はEntryの判断の丸と同じ琥珀、売り成立(どれかの項)は濃い紫 */
+.strategy-lane-buy-t { fill: var(--c-c89514); fill-opacity: .9; }
+.strategy-lane-sell-t { fill: var(--c-5a3d86); fill-opacity: .95; }
+.strategy-lane-buy-f, .strategy-lane-sell-f { fill: none; }
+.strategy-lane-buy-u, .strategy-lane-sell-u { fill: var(--c-8a94a6); fill-opacity: .55; }
+/* script の「構成」パネル: 変数の数と、買う・売るの各条件(名前を押すと script の該当位置へ) */
+.strategy-structure { font-size: .88rem; margin-bottom: .8rem; }
+.strategy-structure h3 { margin: 0 0 .25rem; font-size: .95rem; }
+.strategy-structure h4 { margin: .6rem 0 .15rem; font-size: .88rem; }
+.strategy-structure ol { margin: 0; padding-left: 1.4rem; }
+.strategy-structure li { line-height: 1.5; }
+.strategy-structure li > .link { text-align: left; }
+.strategy-structure-whole { margin: .15rem 0 .3rem; }
+.strategy-structure-whole summary { font-size: .8rem; color: var(--muted); cursor: pointer; }
+.strategy-structure-whole code { display: block; margin-top: .2rem; padding: .35rem .5rem; background: var(--soft); border-radius: 6px; font-size: .8rem; white-space: pre-wrap; overflow-wrap: anywhere; }
+
+/* 対象の市場区分: チェックボックスは import 行を書き換える。 */
+.strategy-markets { display: flex; flex-wrap: wrap; gap: .3rem 1rem; align-items: center; margin: 0 0 .6rem; padding: .4rem .6rem; border: 1px solid var(--border, #d8dde6); border-radius: 6px; }
+.strategy-markets legend { padding: 0 .3rem; font-size: .88rem; font-weight: 600; }
+.strategy-markets label { display: inline-flex; gap: .3rem; align-items: center; }
+.strategy-markets small { flex-basis: 100%; }
+
+/* A chart's menu (表示 ▾): at the pointer on a wide screen, a bottom sheet on a narrow one. */
+.strategy-chart-menued { position: relative; }
+.strategy-chart-menued svg { -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; }
+.strategy-chart-toolbar { display: flex; align-items: flex-start; justify-content: space-between; gap: .5rem; }
+.strategy-chart-toolbar .feature-chart-ranges { flex: 1 1 auto; min-width: 0; }
+.strategy-chart-menu-button { flex: none; padding: .25rem .7rem; font-size: .86rem; }
+.strategy-chart-menu-corner { position: absolute; top: 0; right: 0; z-index: 2; }
+.strategy-chart-menu-corner .strategy-chart-menu-button { padding: .1rem .5rem; font-size: .75rem; }
+.strategy-chart-menu-backdrop { position: fixed; inset: 0; z-index: 40; }
+.strategy-chart-menu { position: absolute; z-index: 41; left: max(0px, min(var(--menu-x), calc(100% - 17rem))); top: var(--menu-y); width: 17rem; max-width: 100%; box-sizing: border-box;
+  background: var(--surface); border: 1px solid var(--border); border-radius: 8px; box-shadow: 0 6px 24px rgb(0 0 0 / .18); padding: .5rem .7rem; font-size: .86rem; text-align: left; }
+.strategy-chart-menu-section { display: flex; flex-direction: column; gap: .15rem; padding: .3rem 0; }
+.strategy-chart-menu-section + .strategy-chart-menu-section { border-top: 1px solid var(--border); }
+.strategy-chart-menu .strategy-chart-menu-item { display: flex; align-items: flex-start; gap: .5rem; margin: 0; padding: .2rem 0; }
+.strategy-chart-menu .strategy-chart-menu-item input { flex: none; margin: .2rem 0 0; padding: 0; width: auto; height: auto; }
+.strategy-chart-menu-item small { display: block; font-size: .75rem; }
+.strategy-chart-menu .strategy-chart-menu-action { display: block; text-align: left; margin: 0; padding: .2rem 0; }
+.strategy-chart-menu-action small { display: block; font-size: .75rem; }
+.strategy-chart-snippets { display: flex; flex-wrap: wrap; align-items: baseline; gap: .25rem .75rem; }
+.feature-help-snippets pre { margin: .25rem 0 .75rem; }
+.strategy-chart-menu-close { width: 100%; margin-top: .3rem; }
+.strategy-legend-toggle { background: none; border: 0; padding: 0; margin: 0; font: inherit; color: inherit; cursor: pointer; pointer-events: auto; text-align: left; }
+.strategy-legend-toggle:hover { text-decoration: underline; }
+.strategy-legend-off { opacity: .55; text-decoration: line-through; }
+.strategy-legend-off .strategy-swatch { opacity: .4; }
+.strategy-line-volume-ma-short { stroke: var(--c-0f766e); stroke-width: 1.5; color: var(--c-0f766e); }
+.strategy-line-volume-ma-long { stroke: var(--c-7c3aed); stroke-width: 1.5; stroke-dasharray: 6 3; color: var(--c-7c3aed); }
+@media (max-width: 640px) {
+  .strategy-chart-menu-backdrop { background: rgb(0 0 0 / .35); }
+  .strategy-chart-menu { position: fixed; left: 0; right: 0; top: auto; bottom: 0; width: auto; max-width: none; max-height: 70vh; overflow-y: auto; border-radius: 12px 12px 0 0; padding: .6rem 1rem calc(.8rem + env(safe-area-inset-bottom)); font-size: .95rem; }
+  .strategy-chart-menu .strategy-chart-menu-item { min-height: 44px; align-items: center; }
+  .strategy-chart-menu .strategy-chart-menu-action { min-height: 44px; }
+  .strategy-chart-menu .strategy-chart-menu-item input { width: 1.2rem; height: 1.2rem; margin: 0; }
+  .strategy-chart-menu-close { min-height: 44px; }
+  .strategy-legend-toggle { min-height: 28px; }
+}
+
+/* The row that picks the instrument stays at the top while the charts under it scroll (ユーザー指示 2026-11-09: 銘柄切り替えと足切り替えが離れてスクロールが多い). */
+.strategy-trace-bar { position: sticky; top: 0; z-index: 15; background: var(--surface); padding: .35rem 0; border-bottom: 1px solid var(--border); }
+.strategy-trace-picks { position: absolute; left: 0; right: 0; top: 100%; z-index: 16; background: var(--surface); border: 1px solid var(--border); border-radius: 8px; box-shadow: 0 6px 24px rgb(0 0 0 / .18); padding: .6rem .8rem; max-height: 60vh; overflow-y: auto; }
+.strategy-trace-picks > button { margin-top: .4rem; }
+@media (max-width: 640px) { .strategy-overview-cases { grid-template-columns: minmax(0, 1fr); } }
+
+/* The edit screen in three parts, with a row of them that stays at the top and a bar that stays at the bottom (ユーザー指示 2026-11-09 「導線整理」「一旦この案で進めて下さい」). */
+.strategy-section-nav { position: sticky; top: 0; z-index: 30; display: flex; gap: .5rem; align-items: center; height: 3rem; padding: 0 .25rem; margin: 0 -.25rem; background: var(--surface); border-bottom: 1px solid var(--border); }
+.strategy-section-pill { border: 1px solid var(--border); border-radius: 999px; padding: .25rem .9rem; background: var(--surface); color: var(--text); font-weight: 600; cursor: pointer; font: inherit; font-weight: 600; }
+.strategy-section-pill.on { background: var(--primary); border-color: var(--primary); color: var(--on-primary); }
+.strategy-section { margin: .8rem 0; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); scroll-margin-top: 3.5rem; }
+/* A jump to the result or the Preview lands below the sticky section bar (3rem), not under it. */
+#strategy-result, #strategy-preview { scroll-margin-top: 3.75rem; }
+.strategy-section > summary { display: flex; align-items: baseline; gap: .8rem; padding: .6rem .9rem; cursor: pointer; list-style: none; }
+.strategy-section > summary::-webkit-details-marker { display: none; }
+.strategy-section > summary::before { content: "▸"; color: var(--muted); }
+.strategy-section[open] > summary::before { content: "▾"; }
+.strategy-section > summary h2 { margin: 0; font-size: 1.05rem; }
+.strategy-section-summary { flex: 1; min-width: 0; font-size: .85rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.strategy-section[open] > summary .strategy-section-summary { display: none; }
+.strategy-section-body { padding: 0 .9rem .9rem; border-top: 1px solid var(--border); }
+.strategy-edit { padding-bottom: 5rem; }
+/* The 確認 and the 試算 in one pane (PreviewPane.tsx, 旧番号 2192): a strip fixed above the save bar below 1200px, a column beside the script from 1200px up.
+   Only CSS tells the two apart, so the script's editor is never rebuilt when the window crosses the width. */
+.strategy-edit { --save-h: calc(3.7rem + env(safe-area-inset-bottom)); }
+.strategy-pane-head, .strategy-pane-room, .strategy-pane-vgrip, .strategy-pane-editor-toggle { display: none; }
+.strategy-pane .strategy-section { scroll-margin-top: .25rem; }
+/* The tables of the results are narrower cells in the pane (about 600px at 1440px wide): a table of six columns reached 596px and its last column (平均) was cut by the edge. */
+.strategy-pane :is(th, td) { padding: .5rem .45rem; }
+.strategy-edit .strategy-pane .strategy-trace-bar { top: 0; }
+/* In the narrow pane the hint under the period buttons takes its own row (otherwise it breaks into a column a few characters wide). */
+.strategy-pane .feature-chart-zoom-hint { flex: 1 0 100%; margin-left: 0; }
+/* The editor is never taller than the room above the strip and the save bar (under the row of sections), so that the line typed in it is always in view. */
+.strategy-edit .dsl-source .cm-scroller { max-height: max(6rem, min(70vh, calc(100dvh - var(--strip-h, 0px) - var(--save-h, 3.7rem) - 4rem))); }
+@media (max-width: 1199px) {
+  .strategy-pane { position: fixed; left: 0; right: 0; bottom: var(--save-h); z-index: 29; display: flex; flex-direction: column; background: var(--surface); border-top: 1px solid var(--border); box-shadow: 0 -4px 16px rgb(0 0 0 / .12); }
+  .strategy-pane-wrap[data-open="true"] .strategy-pane { height: var(--pane-h); max-height: max(120px, calc(100dvh - 300px)); }
+  .strategy-pane-head { position: relative; display: flex; align-items: center; gap: .6rem; flex: none; min-height: 2.6rem; padding: 0 .75rem; }
+  .strategy-pane-grip { position: absolute; left: 0; right: 0; top: -8px; height: 16px; cursor: ns-resize; touch-action: none; }
+  .strategy-pane-grip::after { content: ""; position: absolute; left: 50%; top: 6px; width: 44px; height: 4px; margin-left: -22px; border-radius: 2px; background: var(--muted); opacity: .6; }
+  .strategy-pane-grip:focus-visible { outline: none; }
+  .strategy-pane-grip:focus-visible::after { background: var(--primary); opacity: 1; height: 6px; top: 5px; }
+  .strategy-pane-toggle { min-height: 2.2rem; padding: 0 .8rem; border: 1px solid var(--border); border-radius: 999px; background: var(--surface); color: var(--text); font: inherit; font-weight: 600; cursor: pointer; }
+  .strategy-pane-summary { flex: 1; min-width: 0; font-size: .85rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .strategy-pane-body { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 0 max(.75rem, calc((100% - 1180px) / 2 + 1rem)); }
+  .strategy-pane-wrap[data-open="false"] .strategy-pane-body { display: none; }
+  .strategy-pane-room { display: block; height: 2.6rem; }
+  .strategy-pane-wrap[data-open="true"] .strategy-pane-room { height: min(var(--pane-h), max(120px, calc(100dvh - 300px))); }
+}
+/* From 1200px: the script in one column and the pane in a column of its own that stays while the page scrolls (its own scroll inside), a handle between them. */
+@media (min-width: 1200px) {
+  main:has(.strategy-edit) { max-width: min(1760px, 100%); }
+  .strategy-split { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .9rem; align-items: start; }
+  .strategy-split-make { min-width: 0; container-type: inline-size; }
+  /* In the narrower column the help goes under the editor, as it does on a narrow window. */
+  @container (max-width: 860px) { .feature-workbench { grid-template-columns: minmax(0, 1fr); } }
+  .strategy-pane-wrap { position: sticky; top: 3.25rem; width: var(--pane-w); height: var(--pane-avail, calc(100dvh - 3.25rem - var(--save-h) - .75rem)); margin: .8rem 0; }
+  .strategy-pane { position: relative; display: flex; flex-direction: column; height: 100%; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); }
+  .strategy-pane-head { display: flex; justify-content: flex-end; align-items: center; flex: none; min-height: 2.6rem; padding: 0 .6rem; border-bottom: 1px solid var(--border); }
+  .strategy-pane-vgrip { display: block; position: absolute; left: -12px; top: 0; bottom: 0; width: 14px; cursor: ew-resize; touch-action: none; z-index: 2; }
+  .strategy-pane-vgrip::after { content: ""; position: absolute; top: 50%; left: 5px; width: 4px; height: 44px; margin-top: -22px; border-radius: 2px; background: var(--muted); opacity: .6; }
+  .strategy-pane-vgrip:focus-visible { outline: none; }
+  .strategy-pane-vgrip:focus-visible::after { background: var(--primary); opacity: 1; width: 6px; left: 4px; }
+  .strategy-pane-editor-toggle { display: inline-block; min-height: 2.2rem; padding: 0 .8rem; border: 1px solid var(--border); border-radius: 999px; background: var(--surface); color: var(--text); font: inherit; font-weight: 600; cursor: pointer; }
+  .strategy-pane-toggle, .strategy-pane-grip, .strategy-pane-summary { display: none; }
+  .strategy-pane-body { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 0 .75rem; }
+  .strategy-split[data-editor="folded"] { grid-template-columns: minmax(0, 1fr); }
+  .strategy-split[data-editor="folded"] .strategy-split-make { display: none; }
+  .strategy-split[data-editor="folded"] .strategy-pane-wrap { width: auto; }
+  .strategy-split[data-editor="folded"] .strategy-pane-vgrip { display: none; }
+}
+.strategy-save-bar { position: fixed; left: 0; right: 0; bottom: 0; z-index: 30; display: flex; gap: .8rem; align-items: center; justify-content: flex-end; padding: .6rem 1rem calc(.6rem + env(safe-area-inset-bottom)); background: var(--surface); border-top: 1px solid var(--border); }
+.strategy-save-state { margin-right: auto; font-size: .86rem; color: var(--muted); }
+.strategy-save-dot { display: inline-block; width: .55rem; height: .55rem; border-radius: 50%; background: var(--c-d97706); margin-right: .4rem; }
+.strategy-save-reason { font-size: .8rem; }
+.strategy-save-bar button { min-height: 2.4rem; padding: 0 1.2rem; }
+@media (max-width: 640px) {
+  .strategy-section-nav { gap: .35rem; }
+  .strategy-section-pill { padding: .25rem .7rem; font-size: .92rem; }
+  .strategy-save-reason { display: none; }
+  .strategy-save-state { font-size: .8rem; }
+}
+
+/* The asset chart's two lines: the line with the open positions at their prices (blue) and the staircase of what the sales have settled (dark); the space between is blue where the open positions are ahead of their cost, orange where behind. */
+.strategy-line-dim { opacity: .22; }
+.strategy-legend-dim { opacity: .45; }
+.strategy-line-equity-settled { stroke: var(--c-1d2b44); stroke-width: 2.5; stroke-linejoin: miter; stroke-linecap: butt; }
+.strategy-swatch.strategy-line-equity-settled { color: var(--c-1d2b44); }
+.strategy-between-up { fill: var(--c-1f6fb5); opacity: .16; stroke: none; }
+.strategy-between-down { fill: var(--c-d9731a); opacity: .22; stroke: none; }
+.strategy-between-dim { opacity: .35; }
+.strategy-step-flag-up { fill: var(--c-1f6fb5); }
+/* A loss is hollow as well as orange, so a win and a loss differ without the colour (pale, both read grey). */
+.strategy-step-flag-down { fill: var(--c-b4580f); }
+.strategy-step-flag-down path { fill: var(--surface); stroke: var(--c-b4580f); stroke-width: 1.5; stroke-linejoin: round; }
+.strategy-step-flag-up text, .strategy-step-flag-down text { font-size: 11px; font-weight: 600; }
+.strategy-step-flags-dim { opacity: .3; }
+/* On the dark page the faint marks sank into the ground: the step flags keep more of their colour there. */
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) .strategy-step-flags-dim { opacity: .7; } }
+:root[data-theme="dark"] .strategy-step-flags-dim { opacity: .7; }
+
+/* The holdings whose price rows ran out: one block with the three causes in a table; the ones whose price came back are folded away. */
+.strategy-unquoted h4 { margin: 0 0 .3rem; }
+.strategy-unquoted > p { margin: 0 0 .5rem; }
+.strategy-unquoted ul { margin: .4rem 0; padding-left: 1.2rem; }
+.strategy-unquoted-back > summary { cursor: pointer; color: var(--accent); font-weight: 600; }
+
+/* 変数の @comment: 構成の一覧で、条件の名前の下に薄く1行 */
+.strategy-structure-name { margin-left: .2rem; }
+/* The reading of a result is prose: the term above its words (two columns leave the words a third of a phone). */
+.strategy-result-reading dl { display: block; }
+.strategy-result-reading dt { font-weight: 700; color: var(--text); margin-top: .5rem; }
+.strategy-result-reading dd { margin: .1rem 0 0; }
+
+/* グラフ下の長い説明は、「グラフの見方」の折りたたみに入れる（ユーザー指示 2026-11-14）。 */
+.strategy-chart-note { margin: .3rem 0; font-size: .86rem; }
+.strategy-chart-note > summary { cursor: pointer; color: var(--muted, #5b6573); }
+.strategy-chart-note p { margin: .3rem 0 0; }
+.strategy-notice { background: var(--c-fff6e0); border: 1px solid var(--c-e5c372); border-radius: 8px; padding: .6rem .9rem; display: grid; gap: .5rem; }
+.strategy-notice h2 { font-size: 1rem; margin: 0 0 .2rem; }
+.strategy-notice p, .strategy-notice ul { margin: 0 0 .2rem; }
+
+.strategy-costs { margin: .4rem 0; }
+.strategy-costs > summary { cursor: pointer; color: var(--accent); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* A grid item holds its child's margins: the wrapper has none of its own, so the field is as tall as the label beside it. The button is on the label's line (.7rem is the label's top margin). */
+.max-positions-field { position: relative; }
+.max-positions-field button { position: absolute; top: calc(.7rem + 2px); right: 0; font-size: .85em; line-height: 1.5; white-space: nowrap; }
+.strategy-field-note { margin-top: .2rem; }
+.strategy-field-note > summary { cursor: pointer; color: var(--accent); font-size: .85em; }
+.strategy-field-note > small { display: block; margin: .2rem 0; }
+.strategy-field-note > ul { margin: .3rem 0; padding-left: 1.2rem; display: grid; gap: .3rem; font-size: .85em; }
+.strategy-details-fold > summary { cursor: pointer; font-weight: 600; color: var(--accent); }
+
+.strategy-diff-list h3 { font-size: .95rem; margin: .8rem 0 .3rem; }
+.strategy-diff .added { color: var(--accent); }
+.strategy-diff .removed { color: var(--muted); text-decoration: line-through; }
+
+/* The result's one line of facts at its top (the period and the capital it came from, the end, the change, the largest fall). */
+.strategy-result-headline { margin: 0; font-size: 1.05rem; }
+.strategy-rule-text { margin: 0 0 .5rem; white-space: pre-wrap; overflow-wrap: anywhere; font-size: .85rem; background: var(--page); padding: .4rem .5rem; border-radius: 6px; }
+
+.strategy-facts { margin: 0 0 1rem; display: grid; gap: .5rem; }
+.strategy-facts h3 { margin: 0; font-size: 1rem; }
+.strategy-facts small { margin-left: .3rem; }
+
+/* The last value of a line, drawn on into the right margin with its value at the edge. */
+/* Solid and faint: the dashed lines of a chart are levels (an order's estimated price, a threshold), this one only carries a value to the edge. */
+.strategy-last-line { fill: none; stroke-width: 1; opacity: .45; }
+.strategy-last-value { font-size: 11px; fill: var(--text, #1f2937); paint-order: stroke; stroke: var(--surface, #fff); stroke-width: 3px; stroke-linejoin: round; }
+
+/* The market of an FX Strategy beside its name (a word, not a colour alone). */
+.strategy-market { margin-left: .4rem; padding: 0 .35rem; border: 1px solid var(--c-8a94a6); border-radius: 4px; font-size: .75rem; font-weight: 700; color: var(--c-3b4453); vertical-align: middle; }
+
+/* 比べる (Compare.tsx) */
+.strategy-keep { display: flex; flex-wrap: wrap; align-items: center; gap: .3rem .8rem; }
+.compare-table { margin-bottom: 1rem; }
+.compare-table caption { text-align: left; font-weight: 600; padding: .2rem 0; }
+.compare-table th[scope="row"] { font-weight: 500; white-space: nowrap; }
+.compare-table td { min-width: 8rem; }
+.compare-rules { white-space: pre-wrap; overflow-wrap: anywhere; font-size: .85em; }
+.compare-differs th[scope="row"], .compare-differs td { font-weight: 700; }
+.compare-differs-note { display: block; font-weight: 400; color: var(--muted); }
+.compare-swatch { display: inline-block; width: .9rem; height: .3rem; margin-right: .3rem; vertical-align: .15rem; }
+.compare-line { fill: none; stroke-width: 1.75; }
+
+/* The operation's and the practice's forms: a line of example under a field, and the conditions that keep their defaults folded. */
+.field-hint { display: block; font-size: .76rem; font-weight: 400; margin-top: .15rem; }
+.run-more { margin: .6rem 0; }
+.run-more > summary { cursor: pointer; font-weight: 600; }
+.run-more-now { font-weight: 400; margin-left: .3rem; }
+/* The Strategy list on a phone (at 390px 「更新」 was cut and 複製 out of sight): each Strategy is a block of
+   name, description, then the date and 複製 on one line. The date says what it is, since the header row is not shown. */
+@media (max-width: 700px) {
+  .strategy-list thead { display: none; }
+  .strategy-list tbody tr { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; border-bottom: 1px solid var(--border); padding: .35rem 0; }
+  .strategy-list tbody td { border-bottom: 0; padding: .2rem .4rem; }
+  .strategy-list td.list-name, .strategy-list td.list-desc { grid-column: 1 / -1; overflow-wrap: anywhere; }
+  .strategy-list td.list-saved { color: var(--muted); }
+  .strategy-list td.list-saved::before { content: "更新 "; }
+  :root:lang(en) .strategy-list td.list-saved::before { content: "Updated "; }
+}
+/* A row of fields with an example line under each (運用・練習を始める): the fields start at the top, so a longer example
+   does not push its neighbour's box up or down, and a column is wide enough for the account and fee choices to read in full. On a phone
+   (two 14rem columns do not fit) it is one field per line. */
+.strategy-filters:has(.field-hint) { align-items: start; grid-template-columns: repeat(auto-fill, minmax(14rem, 1fr)); }
+/* A column heading of a detail table that sorts it (StrategyDetails.tsx). */
+.details-sort { background: none; border: 0; padding: 0; min-height: 0; font: inherit; color: inherit; cursor: pointer; text-align: inherit; }
+.details-sort:hover:not(:disabled) { background: none; border-color: transparent; text-decoration: underline; }
+/* The arrow is drawn by the style, so the heading's text stays its label (the column's name for tests and screen readers; aria-sort tells the order). */
+.details-sort::after { content: " ↕"; color: var(--muted); font-weight: 400; }
+.details-sort[data-order="asc"]::after { content: " ▲"; color: inherit; }
+.details-sort[data-order="desc"]::after { content: " ▼"; color: inherit; }
+/* A link in an example line is a target a finger can hit (15px on an iPhone). */
+@media (max-width: 700px) { .field-hint a { display: inline-flex; align-items: center; min-height: 44px; } }
+/* The line that says close marks are joined wraps on its own line (a phone is narrower than it). */
+.strategy-mark-key > span.strategy-mark-joined { white-space: normal; flex-basis: 100%; }
+.strategy-step-legend { margin-left: .35rem; white-space: nowrap; font-size: .85em; }
+.strategy-chart .strategy-step-legend svg { display: inline; width: 10px; height: 8px; margin: 0 .1rem 0 .25rem; vertical-align: baseline; overflow: visible; }
+.strategy-section-pill:hover:not(.on) { background: var(--surface-2); }
+.strategy-margin-note { grid-column: 1 / -1; margin: .35rem 0 0; }
+
+/* The trading units of the instruments a Strategy names, with a field each (NamedUnits.tsx). */
+.named-units { margin: .75rem 0; }
+.named-units h4 { margin: 0 0 .25rem; }
+.named-units-table { border-collapse: collapse; }
+.named-units-table th, .named-units-table td { padding: .3rem .6rem .3rem 0; text-align: left; vertical-align: top; }
+.named-unit-form { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem; }
+.named-unit-form input { width: 6em; }
+
+/* The structure of the previous answer, kept while the next one is awaited. */
+.strategy-structure-asking { opacity: .6; }

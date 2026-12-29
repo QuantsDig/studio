@@ -1,0 +1,251 @@
+.qql-page section { margin-top: 1.75rem; }
+.qql-page h2 { font-size: 1.05rem; margin-bottom: .5rem; }
+.qql-summary { display: grid; grid-template-columns: max-content 1fr; gap: .25rem 1rem; margin: 0; }
+.qql-summary dt { color: var(--muted); }
+.qql-summary dd { margin: 0; overflow-wrap: anywhere; }
+.qql-id { font-size: .85em; }
+.qql-chart { margin: .5rem 0; }
+.qql-chart svg { display: block; width: 100%; height: auto; touch-action: pan-y; }
+.qql-chart figcaption { font-size: .8rem; margin-top: .25rem; }
+.qql-scatter { max-width: 640px; }
+.qql-row-label { font-size: 11px; fill: var(--text); }
+.qql-bench .qql-row-label { fill: var(--muted); }
+.qql-zero { stroke: var(--c-98a2b3); stroke-width: 1; }
+.qql-whisker { stroke: var(--c-667085); stroke-width: 1.5; }
+.qql-box { fill: var(--c-dbe5f3); stroke: var(--c-667085); stroke-width: 1; }
+.qql-median { stroke: var(--c-1d2939); stroke-width: 3; }
+.qql-dot { stroke: none; opacity: .8; }
+.qql-none { fill: var(--c-315c9b); color: var(--c-315c9b); stroke: var(--c-315c9b); }
+.qql-learn { fill: var(--c-315c9b); color: var(--c-315c9b); stroke: var(--c-315c9b); }
+.qql-test { fill: var(--c-c4581f); color: var(--c-c4581f); stroke: var(--c-c4581f); }
+.qql-bench .qql-dot { fill: var(--c-98a2b3); }
+.qql-curve { fill: none; stroke-width: 1; opacity: .28; }
+.qql-curve-median { fill: none; stroke: var(--c-1d2939); stroke-width: 2.5; }
+.qql-bar { stroke: none; }
+.qql-series-0 { fill: var(--c-315c9b); color: var(--c-315c9b); }
+.qql-series-1 { fill: var(--c-c4581f); color: var(--c-c4581f); }
+.qql-series-2 { fill: var(--c-2f7d4a); color: var(--c-2f7d4a); }
+.qql-series-3 { fill: var(--c-7a4bb0); color: var(--c-7a4bb0); }
+.qql-band { fill: var(--c-315c9b); opacity: .1; stroke: none; }
+.qql-swatch-median { color: var(--c-1d2939); }
+.qql-swatch-band { color: var(--c-c5d3e8); height: .6rem; }
+.qql-key { display: inline-block; width: .6rem; height: .6rem; border-radius: 50%; background: currentColor; vertical-align: middle; }
+.qql-best .qql-row-label { font-weight: 700; }
+.qql-pick { display: inline-flex; gap: .5rem; align-items: center; margin-bottom: .25rem; }
+.qql-pick { display: flex; flex-wrap: wrap; }
+.qql-pick select { width: auto; max-width: min(24rem, 100%); }
+.table-scroll { overflow-x: auto; max-width: 100%; }
+.qql-table { border-collapse: collapse; font-size: .85rem; }
+.qql-table th, .qql-table td { padding: .3rem .6rem; border-bottom: 1px solid var(--border); text-align: right; white-space: nowrap; }
+.qql-table th:first-child, .qql-table td:first-child { text-align: left; }
+.link-button { background: none; border: none; padding: 0; color: var(--accent); cursor: pointer; text-decoration: underline; font: inherit; }
+.link-button[aria-pressed="true"] { font-weight: 700; text-decoration: none; }
+.qql-differences { margin: 0; padding-left: 1rem; }
+.qql-expanded pre { overflow-x: auto; font-size: .8rem; }
+
+/* The months of an FX trial as bars from 0: blue for a month that made money, orange for one that lost (up and down say it without the colour). */
+.fx-monthly { width: 100%; margin: .25rem 0 .75rem; }
+.fx-monthly svg { display: block; }
+.fx-monthly-win { fill: var(--c-1f6fb5); }
+.fx-monthly-loss { fill: var(--c-d9731a); }
+.fx-monthly-zero { stroke: var(--text, #1f2937); stroke-width: 1; }
+.fx-monthly-grid { stroke: var(--c-e5e7eb); stroke-width: 1; }
+.fx-monthly-tick { font-size: 11px; fill: var(--c-6b7280); }
+
+/* One trading day of an FX trial: BID candles blue (hollow up, filled down), the entry a triangle by side, the exit a circle,
+   the line between them blue for a won trade and orange for a lost one, the stop (short dashes) and the take (long dashes) grey while held. */
+.fx-day-controls { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; margin: .25rem 0 .5rem; }
+.fx-day-controls > * { flex: none; width: auto; margin: 0; }
+.fx-day-controls select { max-width: 100%; }
+.fx-day-stops ul { list-style: none; padding: 0; margin: .25rem 0; display: flex; flex-wrap: wrap; gap: .25rem .75rem; }
+.fx-day-stops [aria-current="true"] { font-weight: 700; }
+.fx-day-chart svg { display: block; }
+.fx-day-grid { stroke: var(--c-e5e7eb); }
+.fx-day-tick { font-size: 11px; fill: var(--c-6b7280); }
+.fx-day-candles { color: var(--c-315c9b); }
+.fx-day-candles line, .fx-day-candles rect { stroke: currentColor; stroke-width: 1; }
+.fx-day-up rect { fill: var(--surface, #fff); }
+.fx-day-down rect { fill: currentColor; }
+.fx-day-win { --trade: var(--c-1f6fb5); }
+.fx-day-loss { --trade: var(--c-d9731a); }
+.fx-day-flat { --trade: var(--c-6b7280); }
+.fx-day-path { stroke: var(--trade); stroke-width: 2; opacity: .8; }
+.fx-day-exit { fill: var(--surface, #fff); stroke: var(--trade); stroke-width: 2; }
+.fx-day-entry { fill: var(--c-1f2937); stroke: var(--surface, #fff); stroke-width: 1; }
+.fx-day-stop line, .fx-day-take line { stroke: var(--c-6b7280); stroke-width: 1; }
+.fx-day-stop line { stroke-dasharray: 2 3; }
+.fx-day-take line { stroke-dasharray: 6 3; }
+.fx-day-stop text, .fx-day-take text { font-size: 10px; fill: var(--c-6b7280); }
+
+/* The conditions of an FX trial on the Strategy screens: the period, the slippage and the button on one row where it fits. */
+.fx-trial-conditions { display: flex; flex-wrap: wrap; gap: .5rem 1rem; align-items: flex-end; }
+.fx-trial-conditions label { display: flex; flex-direction: column; gap: .2rem; }
+.fx-trial-conditions input[type="number"] { width: 7rem; }
+.fx-trial-conditions .fx-trial-held { flex-basis: 100%; margin: 0; }
+
+/* The lines of the trial's let on the day: the chart lines' colours (purple, green, magenta, teal, slate, olive; blue and orange mean a won and a lost trade). */
+.fx-day-line { fill: none; stroke: currentColor; stroke-width: 1.5; }
+.fx-day-lane rect { fill: currentColor; opacity: .55; }
+.fx-day-line-0 { color: var(--c-7b3fa0); } .fx-day-line-1 { color: var(--c-2f7d32); } .fx-day-line-2 { color: var(--c-b0337e); }
+.fx-day-line-3 { color: var(--c-0f766e); } .fx-day-line-4 { color: var(--c-3b4453); } .fx-day-line-5 { color: var(--c-6b7a1f); }
+.fx-day-legend { display: flex; flex-wrap: wrap; gap: .25rem .9rem; margin: .25rem 0; }
+.fx-day-legend button { text-decoration: none; display: inline-flex; align-items: center; gap: .3rem; }
+.fx-day-legend button > span:last-child { color: var(--text, #1f2937); }
+.fx-day-legend button[aria-pressed="false"] { text-decoration: line-through; opacity: .6; }
+.fx-day-swatch { display: inline-block; width: 14px; height: 3px; background: currentColor; }
+/* The FX trial's reading and its long tables fold away. */
+.fx-trial-reading, .fx-trial-table { margin: .5rem 0; }
+.fx-trial-reading > summary, .fx-trial-table > summary { cursor: pointer; font-weight: 600; color: var(--accent); }
+.fx-trial-reading dl { display: block; }
+.fx-trial-reading dt { font-weight: 700; color: var(--text); margin-top: .5rem; }
+.fx-trial-reading dd { margin: .1rem 0 0; }
+/* The days' links and the lines' names are targets a finger can hit (44px; they were 25px). */
+@media (max-width: 700px), (pointer: coarse) {
+  .fx-day .link-button, .fx-trial-reading > summary, .fx-trial-table > summary { display: inline-flex; align-items: center; min-height: 44px; }
+}
+/* A link-like button keeps no button ground on hover or after a tap (the pressed pair was blue on navy). */
+.link-button:hover:not(:disabled), .link-button:focus { background: none; border-color: transparent; }
+.fx-view-list .link-button[aria-pressed="true"] { color: var(--text); }
+
+/* fx_trial_vary: the runs on a terrain (FxVaryTerrain). */
+.fx-vary { position: relative; margin: .6rem 0 1rem; }
+.fx-vary-head { display: flex; flex-wrap: wrap; gap: .8rem 1.2rem; align-items: flex-end; margin-bottom: .4rem; }
+.fx-vary-count { border: 1px solid var(--border); border-radius: 8px; padding: .35rem .8rem; line-height: 1.1; }
+.fx-vary-count small { display: inline-block; color: var(--muted); font-size: .78rem; }
+.fx-vary-count small:first-child { display: block; letter-spacing: .08em; }
+.fx-vary-count strong { font-size: 2rem; font-variant-numeric: tabular-nums; }
+.fx-vary-controls { display: flex; flex-wrap: wrap; gap: .4rem .9rem; align-items: center; font-size: .9rem; }
+.fx-vary-controls label { display: inline-flex; gap: .3rem; align-items: center; }
+/* A long name in a field (English words, a name with its query name) shrinks the field rather than the page. */
+.fx-vary-controls { min-width: 0; }
+.fx-vary-controls label { max-width: 100%; min-width: 0; flex-wrap: wrap; }
+.fx-vary-controls select { min-width: 0; max-width: 100%; }
+.fx-vary-canvas { display: block; max-width: 100%; touch-action: none; cursor: grab; border: 1px solid var(--border); border-radius: 8px; }
+.fx-vary-canvas:active { cursor: grabbing; }
+.fx-vary-tip { position: absolute; z-index: 2; pointer-events: none; background: var(--surface, var(--page)); border: 1px solid var(--border); border-radius: 6px; padding: .3rem .5rem; font-size: .82rem; box-shadow: 0 2px 8px rgba(0,0,0,.12); }
+.fx-vary-key { display: flex; flex-wrap: wrap; gap: .2rem 1rem; list-style: none; padding: 0; margin: .4rem 0; font-size: .85rem; }
+.fx-vary-picked { border: 1px solid var(--border); border-radius: 8px; padding: .5rem .8rem; margin: .5rem 0; }
+.fx-vary-picked dl { display: flex; flex-wrap: wrap; gap: .2rem 1.2rem; }
+.fx-vary-number { display: flex; gap: .35rem; }
+.fx-vary-number dd { margin: 0; font-variant-numeric: tabular-nums; }
+.fx-vary-chart { margin: 1rem 0; }
+.fx-vary-chart h4 { margin: .2rem 0; font-size: .95rem; }
+.fx-vary-chart p { margin: .2rem 0 .4rem; font-size: .88rem; }
+.fx-vary-svg { display: block; width: 100%; max-width: 720px; height: auto; border: 1px solid var(--border); border-radius: 8px; }
+.fx-vary-axes line { stroke: var(--border); stroke-width: 1; }
+.fx-vary-axes text { fill: var(--muted); font-size: 10px; font-variant-numeric: tabular-nums; }
+.fx-vary-axis-name { fill: var(--muted); font-size: 11px; }
+.fx-vary-edge { fill: none; stroke: var(--text, #111827); stroke-width: 1.2; stroke-dasharray: 4 3; }
+.fx-vary-zero { stroke: var(--muted); stroke-width: 1; }
+.fx-vary-diag { stroke: var(--muted); stroke-width: 1; stroke-dasharray: 2 3; }
+.fx-vary-pt { cursor: pointer; }
+.fx-vary-pt.picked > * { stroke: var(--text, #111827); stroke-width: 2; }
+.fx-vary-lt { display: flex; flex-wrap: wrap; gap: .2rem 1.2rem; margin: .2rem 0 .4rem; }
+.fx-vary-effects { display: flex; flex-wrap: wrap; gap: .6rem; }
+.fx-vary-effect { margin: 0; width: 240px; max-width: 100%; }
+.fx-vary-effect svg { width: 100%; height: auto; border: 1px solid var(--border); border-radius: 6px; }
+.fx-vary-effect figcaption { font-size: .82rem; text-align: center; }
+.fx-vary-band { fill: #1f6fb5; fill-opacity: .15; }
+.fx-vary-median { fill: none; stroke: #1f6fb5; stroke-width: 1.6; }
+.fx-vary-median-pt { fill: #1f6fb5; }
+.fx-vary-min { width: 4.5em; }
+.stock-optimize input.stock-optimize-hold { width: auto; max-width: 12em; }
+.stock-optimize-progress p { margin: .2rem 0; }
+.stock-optimize-progress progress { width: 100%; max-width: 28rem; }
+.instruments-search-sort { font: inherit; font-weight: inherit; text-align: inherit; }
+.instruments-search-spread { display: flex; flex-wrap: wrap; gap: .2rem .8rem; align-items: baseline; margin: .3rem 0; }
+.instruments-search-sort-note { margin: .2rem 0; font-size: .8rem; }
+.fx-vary-chart .fx-vary-controls select { width: auto; }
+.fx-vary-largest { fill: none; stroke: var(--text, #111827); stroke-width: 1.6; }
+/* Two columns (the terrain, the runs beside it) by the width of the box it is in, not of the window: in the column at the side of the script (the edit screen, 1200px and wider windows)
+   the box is about 600px, and the terrain was drawn 280px wide beside a 300px column. */
+.fx-vary { container-type: inline-size; }
+.fx-vary-stage { display: grid; grid-template-columns: minmax(0, 1fr); gap: .8rem; align-items: start; }
+@container (min-width: 900px) { .fx-vary-stage { grid-template-columns: minmax(0, 3fr) minmax(300px, 2fr); } }
+.fx-vary-left { position: relative; min-width: 0; }
+.fx-vary-canvas { border: 0; border-radius: 12px; box-shadow: 0 6px 24px rgba(5, 12, 28, .28); }
+.fx-vary-count { position: relative; min-width: 11rem; }
+.fx-vary-count strong { font-size: 2.4rem; }
+.fx-vary-progress { display: block; height: 3px; margin-top: .3rem; background: var(--border); border-radius: 2px; overflow: hidden; }
+.fx-vary-progress span { display: block; height: 100%; background: #1f6fb5; transition: width .12s linear; }
+.fx-vary-views { display: inline-flex; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+.fx-vary-views button { border: 0; border-radius: 0; padding: .25rem .7rem; background: transparent; color: inherit; min-height: 0; box-shadow: none; }
+.fx-vary-views button[aria-pressed="true"], .fx-vary-spin[aria-pressed="true"] { background: #1f6fb5; color: #fff; }
+.fx-vary-spin { border: 1px solid var(--border); border-radius: 8px; padding: .25rem .7rem; background: transparent; color: inherit; min-height: 0; box-shadow: none; }
+.fx-vary-note { font-size: .8rem; margin: .2rem 0; }
+.fx-vary-run { border: 1px solid var(--border); border-radius: 12px; padding: .7rem .8rem; background: var(--surface, transparent); }
+.fx-vary-sliders { display: grid; gap: .5rem; }
+.fx-vary-slider { display: grid; gap: .1rem; font-size: .9rem; }
+.fx-vary-slider strong { font-size: 1.2rem; font-variant-numeric: tabular-nums; }
+.fx-vary-slider input[type="range"] { width: 100%; accent-color: #1f6fb5; }
+.fx-vary-slider-ends { display: flex; justify-content: space-between; font-size: .75rem; }
+.fx-vary-run-numbers { display: grid; grid-template-columns: repeat(auto-fill, minmax(8.5rem, 1fr)); gap: .3rem .8rem; margin: .6rem 0; }
+.fx-vary-run-numbers div { display: grid; }
+.fx-vary-run-numbers dt { font-size: .75rem; color: var(--muted); }
+.fx-vary-run-numbers dd { margin: 0; font-size: 1.05rem; font-variant-numeric: tabular-nums; }
+.fx-vary-run-chart { margin: 0; }
+.fx-vary-run-chart svg { width: 100%; height: auto; display: block; }
+.fx-vary-run-bg { fill: #0a1222; }
+.fx-vary-run-price { fill: none; stroke: rgba(200, 220, 250, .75); stroke-width: 1; }
+.fx-vary-run-equity { fill: none; stroke-width: 1.8; }
+.fx-vary-run-zero { stroke: rgba(200, 220, 250, .3); stroke-dasharray: 3 3; }
+.fx-vary-run-held { stroke: rgba(200, 220, 250, .5); stroke-dasharray: 2 3; }
+.fx-vary-run-period { font-size: .8rem; margin: .6rem 0 0; }
+.fx-vary-run-axis { fill: rgba(200, 215, 240, .8); font-size: 10px; font-variant-numeric: tabular-nums; }
+.fx-vary-run-chart figcaption { font-size: .8rem; margin-top: .3rem; }
+/* The Service's refusal in the caption is a box of its own: as an inline box its frame is drawn per line and lies over the next. */
+.fx-vary-run-chart figcaption [role="alert"] { display: block; }
+.fx-vary-run-note { font-size: .8rem; margin: .4rem 0 0; }
+.fx-vary-boxed-table { max-height: 18rem; overflow: auto; }
+.fx-vary-boxed table { border-collapse: collapse; font-size: .85rem; }
+.fx-vary-boxed th, .fx-vary-boxed td { padding: .15rem .6rem; text-align: right; font-variant-numeric: tabular-nums; }
+.fx-vary-boxed tr { cursor: pointer; }
+.fx-vary-boxed tr.picked td { background: rgba(31, 111, 181, .12); }
+.fx-vary-head select, .fx-vary-head input[type="number"] { width: auto; }
+.fx-vary-boxed table { width: auto; min-width: 22rem; }
+.fx-vary-head .fx-vary-controls { flex: 1 1 32rem; }
+.fx-vary-head input.fx-vary-min { width: 4.5rem; }
+@container (min-width: 900px) { .fx-vary-head { flex-wrap: nowrap; align-items: center; } .fx-vary-head .fx-vary-controls { min-width: 0; } }
+.fx-vary-range { display: inline-flex; align-items: center; gap: .3rem; flex-wrap: wrap; }
+.fx-vary-range input[type="number"] { width: 6.5rem; }
+.fx-vary-range input.fx-vary-time { width: 5rem; }
+.fx-vary-fineness { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem .8rem; margin: .6rem 0; }
+.fx-vary-fineness input[type="range"] { flex: 1 1 14rem; max-width: 26rem; }
+.fx-vary-fineness strong { font-size: 1.25rem; font-variant-numeric: tabular-nums; }
+/* 自動で細かく (refine): the switch, and its terms beside it when on. */
+.fx-vary-refine { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem .9rem; margin: .6rem 0 0; }
+.fx-vary-refine-terms { display: inline-flex; flex-wrap: wrap; gap: .4rem .9rem; font-size: .9rem; }
+.fx-vary-refine-terms label { display: inline-flex; gap: .3rem; align-items: center; }
+.fx-vary-count small.fx-vary-stages { display: block; margin-top: .2rem; font-variant-numeric: tabular-nums; }
+.fx-vary-refined ol { margin: .3rem 0 0; padding-left: 1.4rem; }
+/* The spread of every run tried, four figures of the same size (the largest is one of them, with how many it is out of). */
+.fx-vary-spread { margin: .2rem 0 .6rem; }
+.fx-vary-spread p { margin: 0 0 .3rem; font-size: .85rem; }
+.fx-vary-spread dl { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: .5rem; margin: 0; }
+.fx-vary-spread dl > div { border: 1px solid var(--border); border-radius: 8px; padding: .35rem .7rem; }
+.fx-vary-spread dt { color: var(--muted); font-size: .78rem; }
+.fx-vary-spread dd { margin: 0; font-size: 1.35rem; font-variant-numeric: tabular-nums; }
+.fx-vary-spread dd.muted { font-size: .75rem; }
+@media (max-width: 560px) { .fx-vary-spread dl { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+/* ほかのペアも: the pairs as a wrapping row of boxes. 選び直し・偶然: under the terrain, the same tiles as the spread. */
+.fx-vary-pairs { margin: .4rem 0; }
+.fx-vary-pair-list { display: flex; flex-wrap: wrap; gap: .3rem 1rem; }
+.fx-vary-checks { margin-top: .8rem; }
+.fx-vary-checks dd small { font-size: .75rem; margin-left: .3rem; }
+.fx-vary-none { border: 1px solid var(--border); border-radius: 8px; padding: .5rem .8rem; margin: .4rem 0; }
+.fx-vary-none p { margin: .2rem 0; }
+.fx-vary-slice { margin: .8rem 0 1rem; }
+.fx-vary-held { display: flex; flex-wrap: wrap; gap: .4rem; margin: .3rem 0 .6rem; }
+.fx-vary-held button { font-size: .8125rem; border-radius: 999px; padding: .25rem .7rem; }
+.fx-vary-slice-open { display: block; width: 100%; min-height: 120px; font-size: 1.1rem; font-weight: 700; border-radius: 12px; }
+/* The points table: the point's name stays at the left while the table scrolls sideways; a shade at the right edge says it goes on. */
+.instruments-points { position: relative; }
+.instruments-points .instruments-points-name { position: sticky; left: 0; z-index: 1; background: var(--surface); box-shadow: 1px 0 0 var(--border); }
+.instruments-points thead .instruments-points-name { background: var(--surface-2); }
+.instruments-points thead th.instruments-points-sorted { min-width: 7.5em; }
+.instruments-points-cut { -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 2.5rem), transparent); mask-image: linear-gradient(to right, #000 calc(100% - 2.5rem), transparent); }
+.instruments-points-wide { margin: .2rem 0; font-size: .8rem; }
+.fx-vary-views button:hover:not(:disabled):not([aria-pressed="true"]) { background: var(--surface-2); color: inherit; }
+
+/* The exits' notes (exit_notes): a long condition breaks inside, on a phone too. */
+.qql-exit-notes code { overflow-wrap: anywhere; }

@@ -1,0 +1,3131 @@
+//! Currency orders pressed for by hand at this machine's screen (design 2026-11-28-fx-manual-orders,
+//! the user's permission 2026-11-27).
+//!
+//! - **Only what was shown is sent.** `POST /api/fx/orders` with `dry_run` makes the orders one
+//!   press would send (the *steps*) and keeps them for [`PLAN_FOR_MS`] under a `plan_id`; the
+//!   second press sends `{plan_id, human_confirmed, pressed_at}` and nothing else, so the
+//!   screen cannot change a quantity or a price between the two.
+//! - One press allows the whole of its steps: the market order, and the stop put on the
+//!   position once it is filled (the provider takes them after the fill, `attach: AFTER_FILL`).
+//!   No order outside the steps is ever sent; a step that cannot be done stops the plan and
+//!   says so.
+//! - An order whose answer did not come is `UNKNOWN`: it is never sent again, and is looked up
+//!   by its `client_id` (provider.md §5.3).
+//! - The provider's answers are what holds: positions and the balance are asked for each time
+//!   and never worked out from QRP's records.
+//! - The ledger (`<data root>/fx/manual/<account>/<YYYY-MM>.ndjson`, appended only, outside the
+//!   Data Plane) is the person's record of what was shown, sent and filled. It holds prices, so
+//!   it is read only at this machine's screen; the currency log gets times and pips, no price.
+//! - The limits are the user's (2026-11-27): at most [`SIZE_MAX`] of the base currency an
+//!   order; a new position with no stop is warned of, and refused when the positions after it
+//!   would be worth more than [`LEVERAGE_MAX_WITHOUT_STOP`] times the account; whether a
+//!   position may be opened against one of the other side is the account's setting
+//!   (`hedging`). The account's budget, where it has one, is the most the positions after a
+//!   new order may need as margin (one in [`MARGIN_ONE_IN`] of what they are worth, 2026-12-18).
+//!   No count of orders and no loss of a day is limited.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use qrp_engine::Decimal;
+use qrp_strategy::live::BoundAccount;
+use serde_json::{Map, Value, json};
+
+use crate::http::Response;
+
+type Answer = Result<Response, Response>;
+
+/// The most of the base currency one order may be for.
+pub const SIZE_MAX: u64 = 100;
+/// A new position with no stop is refused when the positions after it would be worth more
+/// than this many times the account.
+pub const LEVERAGE_MAX_WITHOUT_STOP: u64 = 2;
+/// The part of what the positions are worth that is their margin: one in this many (the
+/// leverage of a person's currency account in Japan, 25).
+pub const MARGIN_ONE_IN: u64 = 25;
+/// How long the steps made by a dry run may be pressed for.
+pub const PLAN_FOR_MS: i64 = 30_000;
+/// A rate older than this is not one to press on.
+const QUOTE_FRESH_MS: i64 = 10_000;
+/// A plan that is not through this long after its press is stopped (nothing more is sent).
+const PLAN_MOST_MS: i64 = 120_000;
+/// How long an order with no answer is looked for before the plan stops.
+const UNKNOWN_FOR_MS: i64 = 15_000;
+/// For how long the position of a new order read as filled without its fill is asked for.
+const POSITION_LOOK_MS: i64 = 86_400_000;
+/// How long a new limit (IFD・IFDOCO) is looked at before its plan leaves it resting: one
+/// filled in this while is timed like a market order.
+const ENTRY_LOOK_MS: i64 = 5_000;
+/// How often putting the stop on is tried, and how long between.
+const PROTECT_TRIES: u64 = 3;
+const PROTECT_GAP_MS: i64 = 5_000;
+/// The wait before a protective order refused for the company's rate (`RATE_LIMITED`) is sent
+/// again: the position goes without its stop meanwhile, and the company takes one order a second.
+const PROTECT_RATE_GAP_MS: i64 = 1_500;
+const _: () = assert!(PROTECT_RATE_GAP_MS < PROTECT_GAP_MS);
+
+/// What a call of the provider came to.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Called {
+    Ok(Value),
+    /// The provider or the broker said no; nothing is open because of this call.
+    Refused(String),
+    /// Nothing was handed over (not connected, busy): the same call may be made again.
+    Later(String),
+    /// Handed over, and no answer: whether it took effect is not known.
+    Unknown(String),
+}
+
+/// The latest rate of a pair.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Quote {
+    pub bid: Decimal,
+    pub ask: Decimal,
+    /// UTC ms the rate came.
+    pub at: i64,
+    /// The rate's own time (the venue's clock, UTC ms).
+    pub source_t: i64,
+}
+
+impl Quote {
+    /// As the ledger keeps it: `t` is when it came, `source_t` the venue's own time of it.
+    pub(crate) fn json(&self) -> Value {
+        json!({"bid": text(self.bid), "ask": text(self.ask), "t": self.at,
+            "source_t": self.source_t})
+    }
+}
+
+/// The provider and the rates, as the orders need them.
+pub(crate) trait Venue {
+    fn spec(&self) -> Result<Value, Response>;
+    fn call(&self, method: &str, params: &Value) -> Called;
+    fn quote(&self, pair: &str) -> Option<Quote>;
+    /// UTC ms now (read again after a call, for the time its answer took).
+    fn now(&self) -> i64;
+    /// The hours of the day the pair's spread is widest in the history, when it holds enough.
+    fn wide_spread(&self, pair: &str) -> Option<Wide>;
+}
+
+/// The time of day a pair's spread is widest, measured from the bars of the history: nothing
+/// here is a fixed figure. `from` and `to` are minutes of the day in Japan (`to` is the last
+/// minute of it).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Wide {
+    /// The spread at the widest minute of the day, in pips (the median over the days).
+    pub pips: Decimal,
+    pub from: u32,
+    pub to: u32,
+    /// The days it was measured over.
+    pub days: usize,
+}
+
+/// The days a pair's widest spread is measured over, and the fewest that make a measure.
+pub(crate) const WIDE_DAYS: i64 = 10;
+const WIDE_DAYS_AT_LEAST: usize = 3;
+
+/// [`Wide`] from one-minute bars `(open time UTC ms, spread at the close in pips)`: for each
+/// minute of the day in Japan the median of its spreads over the days; the widest minute, and
+/// the minutes around it whose median is at least half of that. None when fewer than
+/// [`WIDE_DAYS_AT_LEAST`] days have that minute.
+pub(crate) fn wide_of(bars: &[(i64, f64)]) -> Option<Wide> {
+    const DAY_MIN: usize = 1440;
+    let mut by_minute: Vec<Vec<f64>> = vec![Vec::new(); DAY_MIN];
+    for (open, spread) in bars {
+        if spread.is_finite() {
+            let minute = (open + 9 * 3_600_000)
+                .div_euclid(60_000)
+                .rem_euclid(DAY_MIN as i64);
+            by_minute[minute as usize].push(*spread);
+        }
+    }
+    let median = |values: &Vec<f64>| -> Option<f64> {
+        let mut sorted = values.clone();
+        sorted.sort_by(f64::total_cmp);
+        (sorted.len() >= WIDE_DAYS_AT_LEAST).then(|| sorted[sorted.len() / 2])
+    };
+    let medians: Vec<Option<f64>> = by_minute.iter().map(median).collect();
+    let (peak, widest) = medians
+        .iter()
+        .enumerate()
+        .filter_map(|(minute, m)| Some((minute, (*m)?)))
+        .max_by(|a, b| a.1.total_cmp(&b.1))?;
+    let wide = |minute: usize| medians[minute % DAY_MIN].is_some_and(|m| m >= widest / 2.0);
+    // Outward from the widest minute while the minutes stay wide (two narrow minutes end it).
+    let reach = |step: usize| {
+        let mut at = peak;
+        for _ in 0..DAY_MIN {
+            let (one, two) = ((at + step) % DAY_MIN, (at + 2 * step) % DAY_MIN);
+            if wide(one) {
+                at = one;
+            } else if wide(two) {
+                at = two;
+            } else {
+                break;
+            }
+        }
+        at as u32
+    };
+    Some(Wide {
+        pips: Decimal::from_str(&format!("{widest:.1}")).ok()?,
+        from: reach(DAY_MIN - 1),
+        to: reach(1),
+        days: by_minute[peak].len(),
+    })
+}
+
+fn clock_text(minute: u32) -> String {
+    format!("{}:{:02}", minute / 60, minute % 60)
+}
+
+impl Wide {
+    fn json(&self) -> Value {
+        json!({"pips": text(self.pips), "from": clock_text(self.from),
+            "to": clock_text((self.to + 1) % 1440), "days": self.days})
+    }
+
+    /// The warning for a stop `distance` pips away, when it is no further than the spread
+    /// gets (the user's line is a warning, never a refusal).
+    fn warning(&self, distance: Decimal) -> Option<String> {
+        (distance <= self.pips).then(|| {
+            format!(
+                "日本時間 {}〜{} ごろは、スプレッドが約 {} pips に広がります（取り込んだ足の直近{}日の実測）。損切りまで {} pips なので、相場が動かなくても、広がっただけで損切りが約定することがあります",
+                clock_text(self.from),
+                clock_text((self.to + 1) % 1440),
+                text(self.pips),
+                self.days,
+                text(distance.round_dp(1)),
+            )
+        })
+    }
+}
+
+fn refuse(status: u16, code: &str, message: &str) -> Response {
+    Response::error(status, code, message)
+}
+
+fn dec(value: &Value) -> Option<Decimal> {
+    match value {
+        Value::String(text) => Decimal::from_str(text.trim()).ok(),
+        Value::Number(n) => Decimal::from_str(&n.to_string()).ok(),
+        _ => None,
+    }
+}
+
+fn text(value: Decimal) -> String {
+    value.normalize().to_string()
+}
+
+fn pip_of(pair: &str) -> Decimal {
+    if pair.ends_with("_JPY") {
+        Decimal::new(1, 2)
+    } else {
+        Decimal::new(1, 4)
+    }
+}
+
+/// A price of the pair, to a tenth of a pip.
+fn price_of(pair: &str, value: Decimal) -> Decimal {
+    value.round_dp(if pair.ends_with("_JPY") { 3 } else { 5 })
+}
+
+/// UTC ms of a provider's time (`YYYY-MM-DDTHH:MM:SS[.fff]Z`); the value as it is when it is
+/// not such a text.
+fn ms_of(at: &Value) -> Value {
+    let parsed = at.as_str().and_then(|text| {
+        let whole = text.strip_suffix('Z')?;
+        let (seconds, fraction) = whole.split_once('.').unwrap_or((whole, "0"));
+        let ms = format!("{fraction:0<3}").get(..3)?.parse::<i64>().ok()?;
+        Some(crate::clock::parse_utc_timestamp(&format!("{seconds}Z"))? * 1000 + ms)
+    });
+    parsed.map_or_else(|| at.clone(), |ms| json!(ms))
+}
+
+fn opposite(side: &str) -> &'static str {
+    if side == "BUY" { "SELL" } else { "BUY" }
+}
+
+fn side_text(side: &str) -> &'static str {
+    if side == "BUY" { "買う" } else { "売る" }
+}
+
+// ---------------------------------------------------------------------------------------
+// The ledger.
+
+/// The ledger of one QRP account: of the orders pressed for by hand, or of the orders sent
+/// for its signals ([`auto::ledger`]).
+pub(crate) struct Ledger {
+    dir: PathBuf,
+    /// The first letter of the `client_id` of its orders: `q` pressed for by hand, `a` sent
+    /// for a signal. Whose an order is, is read from the ledger that holds it, not from this.
+    head: &'static str,
+    /// The file that holds lines written and not yet made durable ([`Ledger::append_behind`]).
+    behind: std::cell::RefCell<Option<(PathBuf, std::fs::File)>>,
+}
+
+/// One writer at a time, and one plan advanced at a time (a step is never sent twice because
+/// the press and the worker both looked at it).
+static WORK: Mutex<()> = Mutex::new(());
+
+/// What the person is told when a plan stopped while nobody pressed (the notification
+/// channels of the Settings): that it happened, and nothing of the order itself.
+const STOPPED_SUBJECT: &str = "QuantsDig 為替の手動注文が途中で止まりました";
+const STOPPED_TEXT: &str = "為替の手動注文の並びが、終わる前に止まりました。これ以上は何も送りません。損切りのない建玉や、かかったままの注文が残っているかもしれません。QuantsDig を動かしている機械の画面で、建玉と注文を確かめてください。";
+
+/// Whether a plan may still have a step to take (the worker looks only then).
+static RUNNING: AtomicBool = AtomicBool::new(true);
+/// How many times the worker was told to look ([`wake`]): a look that ends while it was told
+/// again does not put the worker to rest.
+static WAKES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Tells the worker that a plan may have a step to take.
+fn wake() {
+    WAKES.fetch_add(1, Ordering::SeqCst);
+    RUNNING.store(true, Ordering::SeqCst);
+}
+
+fn month_of(ms: i64) -> String {
+    crate::clock::utc_timestamp(ms.div_euclid(1000))[..7].to_owned()
+}
+
+fn day_of(ms: i64) -> String {
+    crate::clock::utc_timestamp(ms.div_euclid(1000))[..10].to_owned()
+}
+
+impl Ledger {
+    pub fn new(data_root: &Path, account_id: &str) -> Ledger {
+        Ledger::at(data_root.join("fx").join("manual").join(account_id), "q")
+    }
+
+    /// The ledger kept in `dir`, of the orders whose `client_id` begins with `head`.
+    pub(crate) fn at(dir: PathBuf, head: &'static str) -> Ledger {
+        Ledger {
+            dir,
+            head,
+            behind: Default::default(),
+        }
+    }
+
+    /// Adds a line and makes it durable, with the lines written behind it in the same file.
+    fn append(&self, now: i64, line: Value) -> Result<(), Response> {
+        let (path, file) = self.written(now, line)?;
+        file.sync_data().map_err(not_written)?;
+        // Syncing a file makes all of it durable: the lines behind in the same file are.
+        match self.behind.borrow_mut().take() {
+            Some((behind, file)) if behind != path => file.sync_data().map_err(not_written),
+            _ => Ok(()),
+        }
+    }
+
+    /// Adds a line that is made durable with the next line added, or when this ledger is
+    /// let go of: for a line the order's `SENT` follows at once (the signal taken up, the
+    /// plan). Each sync is one full flush of the disk on a Mac (about 5 ms alone, and one
+    /// after another when several are asked for at once, as measured 2026-12-07); a line
+    /// each was three of them before an order left. The line is in the file at once for
+    /// whoever reads the ledger; it is `SENT` that must be durable before the order is sent,
+    /// and its sync covers these.
+    fn append_behind(&self, now: i64, line: Value) -> Result<(), Response> {
+        let (path, file) = self.written(now, line)?;
+        let before = self.behind.borrow_mut().replace((path.clone(), file));
+        match before {
+            // Lines of the month before, left behind as the month turned.
+            Some((behind, file)) if behind != path => file.sync_data().map_err(not_written),
+            _ => Ok(()),
+        }
+    }
+
+    fn written(&self, now: i64, mut line: Value) -> Result<(PathBuf, std::fs::File), Response> {
+        line["at"] = json!(now);
+        std::fs::create_dir_all(&self.dir).map_err(not_written)?;
+        let path = self.dir.join(format!("{}.ndjson", month_of(now)));
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .append(true)
+            .open(&path)
+            .map_err(not_written)?;
+        // A line cut off by a stop while it was written (the file ends without a newline) is
+        // closed first: this line is not joined to it, and reading leaves only the cut one
+        // out. Nothing of the file is taken away.
+        let cut = if ends_cut(&mut file).map_err(not_written)? {
+            "\n"
+        } else {
+            ""
+        };
+        file.write_all(format!("{cut}{line}\n").as_bytes())
+            .map_err(not_written)?;
+        Ok((path, file))
+    }
+
+    /// The lines of every month, in the order written. Every month, not the last ones only:
+    /// a position held for longer than a month is still QRP's, and its stop still its guard.
+    ///
+    /// The ledger of the orders sent for signals grows with every signal and is read before
+    /// every order, so the lines read once are kept ([`Keep`]) and only what was added to the
+    /// files since is read and parsed (an order with 10,000 lines in the ledger spent 24 ms
+    /// of its 54 ms reading them again, as measured 2026-12-08 with made-up lines). What is
+    /// returned is what reading every file again returns.
+    fn lines(&self) -> Arc<Vec<Value>> {
+        let months = self.months();
+        let mut keep = lock(&KEEP);
+        match keep.read(&self.dir, &months) {
+            Some(lines) => lines,
+            None => Arc::new(read_whole(&months)),
+        }
+    }
+
+    /// The files of the months, in the order of the months.
+    fn months(&self) -> Vec<PathBuf> {
+        let mut months: Vec<PathBuf> = std::fs::read_dir(&self.dir)
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| Some(entry.ok()?.path()))
+            .filter(|path| path.extension().is_some_and(|e| e == "ndjson"))
+            .collect();
+        // "YYYY-MM.ndjson": the names sort as the months do.
+        months.sort();
+        months
+    }
+}
+
+/// Whether the file has bytes and its last is not a newline.
+fn ends_cut(file: &mut std::fs::File) -> std::io::Result<bool> {
+    use std::io::{Read, Seek, SeekFrom};
+    if file.metadata()?.len() == 0 {
+        return Ok(false);
+    }
+    file.seek(SeekFrom::End(-1))?;
+    let mut last = [0_u8; 1];
+    file.read_exact(&mut last)?;
+    Ok(last[0] != b'\n')
+}
+
+/// The lines of the files, each read whole: what the kept lines must equal, and what is
+/// returned when they cannot be kept.
+fn read_whole(months: &[PathBuf]) -> Vec<Value> {
+    months
+        .iter()
+        .filter_map(|month| std::fs::read(month).ok())
+        .flat_map(|bytes| parsed(&bytes))
+        .collect()
+}
+
+/// The lines that are JSON values, each line by itself: bytes that are not text (a line cut
+/// off inside a character) leave out that line and not the rest of the file.
+fn parsed(bytes: &[u8]) -> Vec<Value> {
+    bytes
+        .split(|&b| b == b'\n')
+        .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
+        .collect()
+}
+
+/// The most bytes of ledger files whose lines are kept, of all ledgers together (the parsed
+/// lines took 4 to 12 times that in memory, as measured 2026-12-08 on Linux with made-up
+/// lines: about 50 MB at the most). The ledger read least lately is let go of first; a
+/// ledger larger than this alone is read whole each time.
+const KEPT_BYTES_MOST: u64 = 4 << 20;
+/// The most ledgers kept (an account that is gone leaves its key behind until then).
+const KEPT_LEDGERS_MOST: usize = 64;
+/// How many of the last bytes read of a file are compared before more is read behind them.
+const KEPT_SEAM_BYTES: usize = 64;
+
+/// The lines of the ledgers as last read, by the directory of the ledger.
+static KEEP: Mutex<Keep> = Mutex::new(Keep {
+    ledgers: BTreeMap::new(),
+    reads: 0,
+});
+
+struct Keep {
+    ledgers: BTreeMap<PathBuf, Kept>,
+    /// Counts the reads: which ledger was read least lately.
+    reads: u64,
+}
+
+struct Kept {
+    months: Vec<KeptMonth>,
+    lines: Arc<Vec<Value>>,
+    read_at: u64,
+}
+
+/// A file as far as it was read: its lines are in [`Kept::lines`].
+struct KeptMonth {
+    path: PathBuf,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    /// The last bytes read (at most [`KEPT_SEAM_BYTES`]).
+    seam: Vec<u8>,
+}
+
+impl KeptMonth {
+    /// The lines added to the file since it was read this far, and the file as far as read
+    /// now. `None`: the file cannot be read on from here (not there, rewritten, its end not
+    /// a whole line), and the ledger is read whole.
+    fn more(&self) -> Option<(Vec<Value>, KeptMonth)> {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut file = std::fs::File::open(&self.path).ok()?;
+        let at = self.len - self.seam.len() as u64;
+        file.seek(SeekFrom::Start(at)).ok()?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).ok()?;
+        let modified = file.metadata().ok()?.modified().ok();
+        let (seam, added) = bytes.split_at_checked(self.seam.len())?;
+        let rewritten = self.len > 0 && added.is_empty() && modified != self.modified;
+        if seam != self.seam || rewritten {
+            return None;
+        }
+        if !(added.is_empty() || added.ends_with(b"\n")) {
+            return None;
+        }
+        let from = bytes.len().saturating_sub(KEPT_SEAM_BYTES);
+        let month = KeptMonth {
+            path: self.path.clone(),
+            len: self.len + added.len() as u64,
+            modified,
+            seam: bytes[from..].to_vec(),
+        };
+        Some((parsed(added), month))
+    }
+
+    fn new(path: &Path) -> KeptMonth {
+        KeptMonth {
+            path: path.to_owned(),
+            len: 0,
+            modified: None,
+            seam: Vec::new(),
+        }
+    }
+}
+
+impl Keep {
+    /// The lines of the ledger in `dir`, whose files are `months` now. `None` when they
+    /// cannot be kept (then nothing of this ledger is).
+    fn read(&mut self, dir: &Path, months: &[PathBuf]) -> Option<Arc<Vec<Value>>> {
+        self.reads += 1;
+        let kept = self.ledgers.remove(dir);
+        // The files read before are the first of the files now, or everything is read again.
+        let kept = kept.filter(|kept| {
+            kept.months.len() <= months.len()
+                && kept.months.iter().zip(months).all(|(a, b)| &a.path == b)
+        });
+        let mut kept = kept.unwrap_or_else(|| Kept {
+            months: Vec::new(),
+            lines: Arc::default(),
+            read_at: 0,
+        });
+        let mut added = Vec::new();
+        let mut now = Vec::with_capacity(months.len());
+        for (at, path) in months.iter().enumerate() {
+            let before = kept.months.get(at);
+            let read = match before {
+                Some(before) => before.more(),
+                None => KeptMonth::new(path).more(),
+            };
+            let (lines, month) = match read {
+                Some(read) => read,
+                // Read before and no longer as it was: once more, with nothing kept.
+                None if !kept.months.is_empty() => return self.read(dir, months),
+                None => return None,
+            };
+            // Only the last file read before, and the files after it, may have more.
+            if !lines.is_empty() && at + 1 < kept.months.len() {
+                return self.read(dir, months);
+            }
+            added.extend(lines);
+            now.push(month);
+        }
+        if !added.is_empty() {
+            // Whoever still holds the lines read before keeps them as they were.
+            Arc::make_mut(&mut kept.lines).extend(added);
+        }
+        kept.months = now;
+        kept.read_at = self.reads;
+        let lines = kept.lines.clone();
+        // A ledger too large alone is not kept (and lets go of no other for its sake).
+        if kept.months.iter().map(|m| m.len).sum::<u64>() <= KEPT_BYTES_MOST {
+            self.ledgers.insert(dir.to_owned(), kept);
+            self.trim();
+        }
+        Some(lines)
+    }
+
+    fn bytes(&self) -> u64 {
+        let of = |kept: &Kept| kept.months.iter().map(|m| m.len).sum::<u64>();
+        self.ledgers.values().map(of).sum()
+    }
+
+    /// Lets go of the ledgers read least lately while there are too many or too much.
+    fn trim(&mut self) {
+        while self.ledgers.len() > KEPT_LEDGERS_MOST || self.bytes() > KEPT_BYTES_MOST {
+            let oldest = self
+                .ledgers
+                .iter()
+                .min_by_key(|(_, kept)| kept.read_at)
+                .map(|(dir, _)| dir.clone());
+            let Some(oldest) = oldest else { return };
+            self.ledgers.remove(&oldest);
+        }
+    }
+}
+
+fn not_written(error: std::io::Error) -> Response {
+    refuse(
+        500,
+        "FX_LEDGER_NOT_WRITTEN",
+        &format!("為替の注文の記録に書けません: {error}"),
+    )
+}
+
+impl Drop for Ledger {
+    /// The lines written behind that no other line followed are made durable here.
+    fn drop(&mut self) {
+        if let Some((path, file)) = self.behind.get_mut().take()
+            && let Err(error) = file.sync_data()
+        {
+            eprintln!("fx ledger {}: not synced: {error}", path.display());
+        }
+    }
+}
+
+/// A plan as the ledger's lines leave it.
+#[derive(Clone, Debug)]
+pub(crate) struct PlanState {
+    pub plan: Value,
+    pub steps: Vec<Value>,
+    pub stopped: Option<Value>,
+}
+
+/// Whether a step needs nothing more for its plan to go on: an order that rests (a stop, a
+/// limit) is through once the broker has it.
+fn settled(step: &Value) -> bool {
+    // A new limit (IFD・IFDOCO) that waits for its price also rests, once it has been looked
+    // at for a while (`ENTRY_LOOK_MS`, then `left_resting`) so that one filled at once is timed.
+    let rests = matches!(step["kind"].as_str(), Some("LIMIT" | "STOP" | "OCO"))
+        && (!step["protect"].is_object() || step["left_resting"] == true);
+    match step["state"].as_str() {
+        Some("FILLED" | "CANCELLED" | "REJECTED" | "EXPIRED" | "SKIPPED") => true,
+        Some("PENDING" | "PARTIALLY_FILLED") => rests,
+        _ => false,
+    }
+}
+
+impl PlanState {
+    pub fn id(&self) -> &str {
+        self.plan["plan_id"].as_str().unwrap_or_default()
+    }
+
+    pub fn state(&self) -> &'static str {
+        if self.stopped.is_some() {
+            "STOPPED"
+        } else if self.steps.iter().all(settled) {
+            "DONE"
+        } else {
+            "RUNNING"
+        }
+    }
+
+    fn json(&self) -> Value {
+        let mut plan = json!({
+            "plan_id": self.plan["plan_id"], "at": self.plan["at"], "pair": self.plan["pair"],
+            "action": self.plan["action"], "state": self.state(), "stopped": self.stopped,
+            "steps": self.steps,
+        });
+        // Who sent it, when not the person (an AI by a tool of the screen).
+        if self.plan["by"].is_string() {
+            plan["by"] = self.plan["by"].clone();
+        }
+        plan
+    }
+}
+
+/// The plans of the lines, in the order pressed, and the fills.
+fn fold(lines: &[Value]) -> (Vec<PlanState>, Vec<Value>) {
+    let mut plans: Vec<PlanState> = Vec::new();
+    let mut fills = Vec::new();
+    // Where the first plan of each id is, and the ids of the fills noted: looked up by the
+    // id as written (its JSON text), not by going through all of them for every line.
+    let mut first: HashMap<String, usize> = HashMap::new();
+    let mut noted: HashSet<String> = HashSet::new();
+    for line in lines {
+        let plan =
+            |first: &HashMap<String, usize>| first.get(&line["plan_id"].to_string()).copied();
+        match line["kind"].as_str() {
+            Some("plan") => {
+                first
+                    .entry(line["plan_id"].to_string())
+                    .or_insert(plans.len());
+                plans.push(PlanState {
+                    plan: line.clone(),
+                    steps: line["steps"].as_array().cloned().unwrap_or_default(),
+                    stopped: None,
+                })
+            }
+            Some("step") => {
+                if let Some(at) = plan(&first) {
+                    let found = plans[at].steps.iter_mut().find(|s| s["n"] == line["n"]);
+                    if let (Some(step), Some(changed)) = (found, line["set"].as_object()) {
+                        for (key, value) in changed {
+                            step[key.as_str()] = value.clone();
+                        }
+                        step["updated_at"] = line["at"].clone();
+                    }
+                }
+            }
+            Some("note") if line["stopped"].is_object() => {
+                if let Some(at) = plan(&first) {
+                    plans[at].stopped = Some(line["stopped"].clone());
+                }
+            }
+            // A fill noted twice (once more as outside while the month before was not read,
+            // 2026-12-01) is the first one noted.
+            Some("fill")
+                if line["fill_id"].is_null() || noted.insert(line["fill_id"].to_string()) =>
+            {
+                fills.push(line.clone())
+            }
+            _ => {}
+        }
+    }
+    (plans, fills)
+}
+
+// ---------------------------------------------------------------------------------------
+// What the provider holds.
+
+fn params_of(account: &BoundAccount) -> Value {
+    let mut params = json!({});
+    if !account.account.is_empty() {
+        params["account"] = json!(account.account);
+    }
+    params
+}
+
+fn unavailable(what: &str, called: &Called) -> Response {
+    let why = match called {
+        Called::Refused(code) | Called::Later(code) | Called::Unknown(code) => code.as_str(),
+        Called::Ok(_) => "INVALID_ANSWER",
+    };
+    refuse(
+        409,
+        "FX_ACCOUNT_UNAVAILABLE",
+        &format!("{what}を読めませんでした（{why}）。何も送りません"),
+    )
+}
+
+/// A position as the provider gives it.
+#[derive(Clone, Debug, PartialEq)]
+struct Position {
+    id: String,
+    pair: String,
+    side: String,
+    size: Decimal,
+    avg_price: Option<Decimal>,
+    opened_at: Value,
+}
+
+fn positions(venue: &dyn Venue, account: &BoundAccount) -> Result<Vec<Position>, Response> {
+    let called = venue.call("account.positions", &params_of(account));
+    let Called::Ok(answer) = &called else {
+        return Err(unavailable("建玉", &called));
+    };
+    let rows = answer["positions"]
+        .as_array()
+        .ok_or_else(|| unavailable("建玉", &Called::Ok(Value::Null)))?;
+    rows.iter()
+        .map(|row| {
+            Some(Position {
+                id: row["position_id"].as_str()?.to_owned(),
+                pair: row["instrument"]["symbol"].as_str()?.to_owned(),
+                side: row["side"].as_str()?.to_owned(),
+                size: dec(&row["quantity"])?,
+                avg_price: dec(&row["avg_price"]),
+                opened_at: row["opened_at"].clone(),
+            })
+        })
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| unavailable("建玉", &Called::Ok(Value::Null)))
+}
+
+/// The balance row of the account's currency.
+fn balance(venue: &dyn Venue, account: &BoundAccount) -> Result<Value, Response> {
+    let mut params = params_of(account);
+    params["refresh"] = json!(true);
+    let called = venue.call("account.balance", &params);
+    let Called::Ok(answer) = &called else {
+        return Err(unavailable("口座の残高", &called));
+    };
+    answer["balances"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|row| row["currency"] == account.currency.as_str())
+        .cloned()
+        .ok_or_else(|| unavailable("口座の残高", &Called::Ok(Value::Null)))
+}
+
+/// The margin ratio the provider gives, while some margin is held. With none held there is
+/// nothing to divide by, and what a provider sends then is a filler, not a ratio (GMO Coin
+/// sent the largest number it can hold, 2026-12-04): none.
+fn margin_ratio(row: &Value) -> Value {
+    match dec(&row["x-margin"]) {
+        Some(margin) if margin > Decimal::ZERO => row["x-margin_ratio"].clone(),
+        _ => Value::Null,
+    }
+}
+
+/// What the account is worth: its net value where the provider gives it, else its cash.
+fn equity(row: &Value) -> Option<Decimal> {
+    dec(&row["net_liquidation"])
+        .or_else(|| dec(&row["cash"]))
+        .filter(|v| *v > Decimal::ZERO)
+}
+
+/// What `size` of `pair` is worth in the account's currency (yen), at the middle of the
+/// rates; none when a rate it needs is not there.
+fn worth(
+    venue: &dyn Venue,
+    pair: &str,
+    size: Decimal,
+    fallback: Option<Decimal>,
+) -> Option<Decimal> {
+    let middle = |pair: &str| {
+        venue
+            .quote(pair)
+            .map(|q| (q.bid + q.ask) / Decimal::from(2))
+    };
+    let price = middle(pair).or(fallback)?;
+    let (_, quoted) = pair.split_once('_')?;
+    let to_yen = if quoted == "JPY" {
+        Decimal::ONE
+    } else {
+        middle(&format!("{quoted}_JPY"))?
+    };
+    Some(size * price * to_yen)
+}
+
+/// The terms of ordering the provider declares for the currency market.
+pub(crate) struct Terms {
+    unit: Decimal,
+    kinds: Vec<(String, String)>,
+    effects: bool,
+    /// The protective kinds a new LIMIT order takes with it (`attach: AT_ENTRY`): IFD, IFDOCO.
+    pub(crate) at_entry: Vec<String>,
+}
+
+pub(crate) fn terms(spec: &Value) -> Terms {
+    let declared = [
+        &spec["markets"]["FX"]["orders.place"],
+        &spec["features"]["orders.place"],
+    ];
+    let first = |key: &str| {
+        declared
+            .iter()
+            .map(|d| &d[key])
+            .find(|v| !v.is_null())
+            .cloned()
+            .unwrap_or(Value::Null)
+    };
+    let effects = first("position_effects");
+    Terms {
+        unit: dec(&first("min_unit"))
+            .filter(|u| *u > Decimal::ZERO)
+            .unwrap_or(Decimal::ONE),
+        kinds: first("order_types")
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|t| {
+                Some((
+                    t["kind"].as_str()?.to_owned(),
+                    t["position_effect"].as_str()?.to_owned(),
+                ))
+            })
+            .collect(),
+        at_entry: first("order_types")
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|t| {
+                t["kind"] == "LIMIT" && t["position_effect"] == "OPEN" && t["attach"] == "AT_ENTRY"
+            })
+            .flat_map(|t| t["protect"].as_array().cloned().unwrap_or_default())
+            .filter_map(|k| k.as_str().map(str::to_owned))
+            .collect(),
+        effects: ["OPEN", "CLOSE"].iter().all(|e| {
+            effects
+                .as_array()
+                .is_some_and(|all| all.iter().any(|v| v == e))
+        }),
+    }
+}
+
+/// The resting orders of the ledger that guard `position`: their steps.
+fn guards<'a>(plans: &'a [PlanState], position: &str) -> Vec<&'a Value> {
+    plans
+        .iter()
+        .flat_map(|p| &p.steps)
+        .filter(|s| {
+            s["position"] == position
+                && (matches!(s["kind"].as_str(), Some("LIMIT" | "STOP" | "OCO"))
+                    && s["position_effect"] != "OPEN"
+                    && matches!(s["state"].as_str(), Some("PENDING" | "PARTIALLY_FILLED"))
+                    || guards_at_entry(s))
+        })
+        .collect()
+}
+
+/// A new limit filled with its stop (and take) in the same order (IFD・IFDOCO), whose
+/// protective legs still rest at the broker. Without the legs in the record, the stop is
+/// taken to rest (the provider took it with the order).
+fn guards_at_entry(step: &Value) -> bool {
+    if !step["protect"].is_object() || step["state"] != "FILLED" {
+        return false;
+    }
+    match step["legs"].as_array() {
+        None => true,
+        Some(legs) => legs.iter().any(|leg| {
+            leg["role"] != "entry"
+                && matches!(
+                    leg["status"].as_str(),
+                    Some("WAITING" | "ORDERED" | "MODIFYING")
+                )
+        }),
+    }
+}
+
+/// When the broker may first cancel the resting guard of `step` by its own term (UTC ms), as
+/// the provider said in the order's record (`expires_at`; of an IFD・IFDOCO, its resting
+/// legs'). `None`: the provider gave none. No broker's term is written here: GMO Coin's 30
+/// days are its own, and another broker's orders rest by another rule.
+fn guard_expiry(step: &Value) -> Option<i64> {
+    let at = |value: &Value| ms_of(value).as_i64();
+    if guards_at_entry(step)
+        && let Some(legs) = step["legs"].as_array()
+    {
+        return legs
+            .iter()
+            .filter(|leg| {
+                leg["role"] != "entry"
+                    && matches!(
+                        leg["status"].as_str(),
+                        Some("WAITING" | "ORDERED" | "MODIFYING")
+                    )
+            })
+            .filter_map(|leg| at(&leg["expires_at"]))
+            .min();
+    }
+    at(&step["expires_at"])
+}
+
+/// Whether the broker cancelled a guard of `position` by its term: a guard's step, or a leg
+/// of an IFD・IFDOCO, that ended `EXPIRED`.
+fn guard_expired(plans: &[PlanState], position: &str) -> bool {
+    plans.iter().flat_map(|p| &p.steps).any(|s| {
+        s["position"] == position
+            && (matches!(s["kind"].as_str(), Some("LIMIT" | "STOP" | "OCO"))
+                && s["position_effect"] != "OPEN"
+                && s["state"] == "EXPIRED"
+                || s["protect"].is_object()
+                    && s["legs"].as_array().is_some_and(|legs| {
+                        legs.iter()
+                            .any(|leg| leg["role"] != "entry" && leg["status"] == "EXPIRED")
+                    }))
+    })
+}
+
+/// `ms` (UTC) as the day and minute in Japan, `YYYY-MM-DD HH:MM`.
+fn jst_text(ms: i64) -> String {
+    let minute = (ms + 9 * 3_600_000).div_euclid(60_000);
+    let (day, of_day) = (minute.div_euclid(1440), minute.rem_euclid(1440));
+    format!(
+        "{} {:02}:{:02}",
+        qrp_data::Date(day as i32),
+        of_day / 60,
+        of_day % 60
+    )
+}
+
+/// How long before a guard's term the row warns and the person is told, and again.
+const GUARD_SOON_MS: i64 = 3 * 86_400_000;
+const GUARD_NEXT_DAY_MS: i64 = 86_400_000;
+
+// ---------------------------------------------------------------------------------------
+// Making the steps.
+
+/// The steps a dry run made, waiting for their press.
+#[derive(Clone)]
+struct Draft {
+    account: String,
+    plan: Value,
+    expires_at: i64,
+}
+
+static DRAFTS: Mutex<BTreeMap<String, Draft>> = Mutex::new(BTreeMap::new());
+/// The account of each plan pressed since the Service started (the press names only the plan).
+static PRESSED: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
+static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn base36(mut n: u64) -> String {
+    let mut out = Vec::new();
+    loop {
+        out.push(b"0123456789abcdefghijklmnopqrstuvwxyz"[(n % 36) as usize]);
+        n /= 36;
+        if n == 0 {
+            break;
+        }
+    }
+    out.reverse();
+    String::from_utf8(out).unwrap_or_default()
+}
+
+/// A new plan's id: letters and digits only (it is the head of the orders' `client_id`).
+fn new_plan_id(now: i64) -> String {
+    let count = COUNTER.fetch_add(1, Ordering::SeqCst);
+    format!(
+        "{}{}{}",
+        base36(now.unsigned_abs()),
+        base36(u64::from(std::process::id()) % 1296 + 1296),
+        base36(count % 1296 + 1296)
+    )
+}
+
+/// The `client_id` of a step's order: at most 36 letters and digits (provider.md §4.6).
+/// `head`: whose order it is ([`Ledger::head`]).
+fn client_id(head: &str, plan_id: &str, n: u64, attempt: u64) -> String {
+    format!("{head}{plan_id}s{n}t{attempt}")
+}
+
+struct Check {
+    name: &'static str,
+    ok: bool,
+    message: Option<String>,
+    warning: Option<String>,
+    more: Map<String, Value>,
+}
+
+impl Check {
+    fn of(name: &'static str, ok: bool, message: &str) -> Check {
+        Check {
+            name,
+            ok,
+            message: (!ok).then(|| message.to_owned()),
+            warning: None,
+            more: Map::new(),
+        }
+    }
+
+    fn with(mut self, key: &str, value: Value) -> Check {
+        self.more.insert(key.to_owned(), value);
+        self
+    }
+
+    fn json(&self) -> Value {
+        let mut out = self.more.clone();
+        out.insert("name".into(), json!(self.name));
+        out.insert("ok".into(), json!(self.ok));
+        if let Some(message) = &self.message {
+            out.insert("message".into(), json!(message));
+        }
+        if let Some(warning) = &self.warning {
+            out.insert("warning".into(), json!(warning));
+        }
+        Value::Object(out)
+    }
+}
+
+fn invalid(message: &str) -> Response {
+    refuse(400, "INVALID_FX_ORDER", message)
+}
+
+/// The limits the screen shows beside the positions.
+fn limits(account: &BoundAccount) -> Value {
+    json!({
+        "size_max": SIZE_MAX.to_string(),
+        "leverage_max_without_stop": LEVERAGE_MAX_WITHOUT_STOP.to_string(),
+        "hedging": account.hedging,
+        "ai_trading": account.ai_trading,
+        "new_orders_open": account.stage >= 2,
+    })
+}
+
+/// The protective order of a position: a stop, a limit, or both as one.
+fn guard_step(
+    n: u64,
+    side: &str,
+    size: Decimal,
+    stop: Option<Value>,
+    take: Option<Value>,
+) -> Value {
+    let kind = match (&stop, &take) {
+        (Some(_), Some(_)) => "OCO",
+        (Some(_), None) => "STOP",
+        _ => "LIMIT",
+    };
+    let mut step = json!({
+        "n": n, "kind": kind, "position_effect": "CLOSE", "side": opposite(side),
+        "size": text(size), "state": "PLANNED", "attempts": 0,
+    });
+    for (key, value) in [("stop", stop), ("take", take)] {
+        if let Some(Value::Object(fields)) = value {
+            for (name, v) in fields {
+                step[format!("{key}_{name}")] = v;
+            }
+        }
+    }
+    step
+}
+
+fn guard_text(step: &Value) -> String {
+    let part = |key: &str, what: &str, toward: &str| {
+        if let Some(pips) = step[format!("{key}_pips")].as_str() {
+            Some(format!("約定の値から {pips} pips {toward}に{what}"))
+        } else {
+            step[format!("{key}_price")]
+                .as_str()
+                .map(|price| format!("{price} に{what}"))
+        }
+    };
+    // The position's own side is the other side of the order that closes it.
+    let long = step["side"] == "SELL";
+    let stop = part("stop", "損切り", if long { "下" } else { "上" });
+    let take = part("take", "利確", if long { "上" } else { "下" });
+    let both: Vec<String> = [stop, take].into_iter().flatten().collect();
+    format!(
+        "{}を置く（{} 通貨）",
+        both.join("、"),
+        step["size"].as_str().unwrap_or("?")
+    )
+}
+
+/// What a dry run answers: the plan's steps, the checks and the estimates; or the refusal
+/// with the checks that did not pass.
+fn draft(
+    account: &BoundAccount,
+    ledger: &Ledger,
+    venue: &dyn Venue,
+    request: &Value,
+    now: i64,
+) -> Result<Value, Response> {
+    let field = |key: &str| request.get(key).filter(|v| !v.is_null());
+    let pair = field("pair")
+        .and_then(Value::as_str)
+        .and_then(|name| crate::fx_synthetic::pair_of_account(&account.account_id, name))
+        .ok_or_else(|| invalid("pair は表の通貨ペアです"))?;
+    let action = field("action")
+        .and_then(Value::as_str)
+        .filter(|a| ["open", "add", "close", "protect", "cancel"].contains(a))
+        .ok_or_else(|| invalid("action は open・add・close・protect・cancel のどれかです"))?;
+    let positive = |key: &str| -> Result<Option<Decimal>, Response> {
+        match field(key) {
+            None => Ok(None),
+            Some(value) => dec(value)
+                .filter(|v| *v > Decimal::ZERO)
+                .map(Some)
+                .ok_or_else(|| invalid(&format!("{key} は 0 より大きい数です"))),
+        }
+    };
+    let spec = venue.spec()?;
+    let terms = terms(&spec);
+    let held = positions(venue, account)?;
+    let (plans, _) = fold(&ledger.lines());
+    let quote = venue.quote(pair);
+    let pip = pip_of(pair);
+    let mut checks = vec![
+        Check::of(
+            "stage",
+            account.stage >= 2,
+            "この口座は注文の段階（2以上）になっていません",
+        ),
+        Check::of(
+            "busy",
+            !plans.iter().any(|p| p.state() == "RUNNING"),
+            "前の注文がまだ終わっていません",
+        ),
+        Check::of(
+            "provider",
+            terms.effects,
+            "プロバイダーが新規と決済の区別（position_effects）を宣言していません",
+        ),
+    ];
+    let declares =
+        |kind: &str, effect: &str| terms.kinds.iter().any(|(k, e)| k == kind && e == effect);
+    let mut steps: Vec<Value> = Vec::new();
+    let mut estimates = json!({});
+    match action {
+        "open" | "add" => {
+            let side = field("side")
+                .and_then(Value::as_str)
+                .filter(|s| ["BUY", "SELL"].contains(s))
+                .ok_or_else(|| invalid("side は BUY か SELL です"))?;
+            let size = positive("size")?.ok_or_else(|| invalid("size が要ります"))?;
+            let bound_pips = positive("bound_pips")?;
+            let (stop, take) = (positive("stop_pips")?, positive("take_pips")?);
+            // How the new position is entered: at the market, the stop put on once it is
+            // filled; or IFD・IFDOCO, a limit with its stop (and take) in the one order.
+            let entry = match field("entry").and_then(Value::as_str) {
+                None | Some("MARKET") => "MARKET",
+                Some("IFDOCO") => "IFDOCO",
+                Some(_) => return Err(invalid("entry は MARKET か IFDOCO です")),
+            };
+            let bound_pips = match (entry, bound_pips) {
+                ("MARKET", None) => return Err(invalid("bound_pips が要ります")),
+                (_, b) => b.unwrap_or(Decimal::ZERO),
+            };
+            let limit_pips = match field("limit_pips") {
+                None => Decimal::ZERO,
+                Some(value) => dec(value)
+                    .filter(|v| *v >= Decimal::ZERO)
+                    .ok_or_else(|| invalid("limit_pips は 0 以上の数です"))?,
+            };
+            let guard_kind = match (stop, take) {
+                (Some(_), Some(_)) => "OCO",
+                (Some(_), None) => "STOP",
+                _ => "LIMIT",
+            };
+            let same: Decimal = held
+                .iter()
+                .filter(|p| p.pair == pair && p.side == side)
+                .map(|p| p.size)
+                .sum();
+            let against = held.iter().any(|p| p.pair == pair && p.side != side);
+            if action == "add" && same.is_zero() {
+                checks.push(Check::of(
+                    "position",
+                    false,
+                    "同じ向きの建玉がありません（買い増し・売り増しは建玉があるときだけです）",
+                ));
+            }
+            checks.push(Check::of(
+                "hedge",
+                account.hedging || !against,
+                "反対の向きの建玉があります。この口座は両建てをしない設定です（決済は建玉から出します）",
+            ));
+            checks.push(
+                Check::of(
+                    "size_limit",
+                    size <= Decimal::from(SIZE_MAX),
+                    &format!("1回の数量は {SIZE_MAX} 通貨までです"),
+                )
+                .with("limit", json!(SIZE_MAX.to_string())),
+            );
+            checks.push(Check::of(
+                "unit",
+                (size % terms.unit).is_zero(),
+                &format!("数量は {} 通貨の倍数です", text(terms.unit)),
+            ));
+            if entry == "IFDOCO" {
+                checks.push(Check::of(
+                    "entry_stop",
+                    stop.is_some(),
+                    "IFD・IFDOCO で入るときは損切りが要ります",
+                ));
+                checks.push(Check::of(
+                    "order_type",
+                    declares("LIMIT", "OPEN") && terms.at_entry.iter().any(|k| k == guard_kind),
+                    "プロバイダーが、損切り付きの新規の指値（IFD・IFDOCO）を宣言していません",
+                ));
+            } else {
+                checks.push(Check::of(
+                    "order_type",
+                    declares("MARKET", "OPEN")
+                        && (stop.is_none() && take.is_none() || declares(guard_kind, "CLOSE")),
+                    "プロバイダーがこの種類の注文を宣言していません",
+                ));
+            }
+            let fresh = quote.filter(|q| now - q.at <= QUOTE_FRESH_MS);
+            checks.push(Check::of(
+                "quote",
+                fresh.is_some(),
+                "今のレートが届いていません（10秒以内のレートが要ります）",
+            ));
+            // What the positions would be worth after this order, against the account.
+            let row = balance(venue, account)?;
+            let after = held
+                .iter()
+                .map(|p| worth(venue, &p.pair, p.size, p.avg_price))
+                .chain([worth(venue, pair, size, None)])
+                .sum::<Option<Decimal>>();
+            let leverage = after
+                .zip(equity(&row))
+                .map(|(worth, equity)| (worth / equity).round_dp(2));
+            let limit = Decimal::from(LEVERAGE_MAX_WITHOUT_STOP);
+            let mut guard = Check::of(
+                "leverage",
+                stop.is_some() || leverage.is_some_and(|l| l <= limit),
+                &match leverage {
+                    Some(l) => format!(
+                        "損切りがなく、送った後の実効レバレッジが {} 倍で {LEVERAGE_MAX_WITHOUT_STOP} 倍を超えます。損切りを付けるか、数量を減らしてください",
+                        text(l)
+                    ),
+                    None => "損切りがなく、実効レバレッジを計算できません（レートか口座の時価が読めません）".to_owned(),
+                },
+            )
+            .with("limit", json!(LEVERAGE_MAX_WITHOUT_STOP.to_string()));
+            if let Some(l) = leverage {
+                guard = guard.with("effective", json!(text(l)));
+            }
+            checks.push(guard);
+            // The account's budget is the most its positions may need as margin (the user,
+            // 2026-12-18): the person's order and an AI's alike. An account with no budget
+            // is not looked at here (an AI cannot send for one: `post`).
+            if let Some(budget) = account.budget.as_deref() {
+                let budget = Decimal::from_str(budget)
+                    .ok()
+                    .filter(|_| account.currency == "JPY");
+                let margin = after.map(|worth| (worth / Decimal::from(MARGIN_ONE_IN)).round_dp(0));
+                let mut within = Check::of(
+                    "margin_limit",
+                    margin
+                        .zip(budget)
+                        .is_some_and(|(margin, budget)| margin <= budget),
+                    &match (margin, budget) {
+                        (Some(margin), Some(budget)) => format!(
+                            "送った後の建玉の必要証拠金（想定元本の {MARGIN_ONE_IN} 分の1）が {} 円で、口座の予算 {} 円を超えます。数量を減らすか、口座の予算を見直してください",
+                            text(margin),
+                            text(budget)
+                        ),
+                        (_, None) => {
+                            "口座の予算が円の数として読めず、必要証拠金と比べられません".to_owned()
+                        }
+                        (None, _) => "必要証拠金を計算できません（レートが読めません）".to_owned(),
+                    },
+                );
+                if let Some(budget) = budget {
+                    within = within.with("limit", json!(text(budget)));
+                }
+                if let Some(margin) = margin {
+                    within = within.with("effective", json!(text(margin)));
+                }
+                checks.push(within);
+            }
+            let mut present = Check::of("stop_present", true, "");
+            if stop.is_none() {
+                present.warning = Some("損切りが付いていません".to_owned());
+            }
+            checks.push(present);
+            let wide = venue.wide_spread(pair);
+            if let Some(stop) = stop {
+                let mut hours = Check::of("spread_window", true, "");
+                hours.warning = wide.and_then(|w| w.warning(stop));
+                checks.push(hours.with("stop_pips", json!(text(stop))));
+            }
+            if let (Some(q), "IFDOCO") = (fresh, entry) {
+                // The limit from the rate shown, toward the side that is better for the one who
+                // orders; the stop and the take from that limit, so their distances are as set.
+                let limit = match side {
+                    "BUY" => price_of(pair, q.ask - limit_pips * pip),
+                    _ => price_of(pair, q.bid + limit_pips * pip),
+                };
+                let long = side == "BUY";
+                let away = |pips: Decimal, below: bool| {
+                    text(price_of(
+                        pair,
+                        if below {
+                            limit - pips * pip
+                        } else {
+                            limit + pips * pip
+                        },
+                    ))
+                };
+                let stop_price = stop.map(|p| away(p, long));
+                let take_price = take.map(|p| away(p, !long));
+                let mut protect = json!({"kind": guard_kind});
+                if let Some(price) = &stop_price {
+                    protect["stop_price"] = json!(price);
+                }
+                if let Some(price) = &take_price {
+                    protect["limit_price"] = json!(price);
+                }
+                let name = if take.is_some() { "IFDOCO" } else { "IFD" };
+                let mut step = json!({
+                    "n": 1, "kind": "LIMIT", "position_effect": "OPEN", "side": side,
+                    "size": text(size), "price": text(limit), "protect": protect,
+                    "entry": name, "when": "NOW", "state": "PLANNED",
+                    "text": format!("{name}：指値 {} で {} 通貨を{}、約定したら {}{}", text(limit), text(size), side_text(side),
+                        stop_price.as_deref().map(|p| format!("{p} に損切り")).unwrap_or_default(),
+                        take_price.as_deref().map(|p| format!("・{p} に利確")).unwrap_or_default()),
+                });
+                if let Some(price) = stop_price {
+                    step["stop_price"] = json!(price);
+                }
+                if let Some(price) = take_price {
+                    step["take_price"] = json!(price);
+                }
+                steps.push(step);
+            } else if let Some(q) = fresh {
+                let bound = match side {
+                    "BUY" => price_of(pair, q.ask + bound_pips * pip),
+                    _ => price_of(pair, q.bid - bound_pips * pip),
+                };
+                steps.push(json!({
+                    "n": 1, "kind": "MARKET", "position_effect": "OPEN", "side": side,
+                    "size": text(size), "bound": text(bound), "when": "NOW", "state": "PLANNED",
+                    "text": format!("成行で {} 通貨を{}（{} まで）", text(size), side_text(side), text(bound)),
+                }));
+                if stop.is_some() || take.is_some() {
+                    let pips = |v: Option<Decimal>| v.map(|v| json!({"pips": text(v)}));
+                    let mut step = guard_step(2, side, size, pips(stop), pips(take));
+                    step["when"] = json!("AFTER_FILL");
+                    step["of"] = json!(1);
+                    step["text"] = json!(format!("約定したら、{}", guard_text(&step)));
+                    steps.push(step);
+                }
+            }
+            estimates = json!({
+                "leverage_after": leverage.map(text),
+                "worth_after_jpy": after.map(|w| text(w.round_dp(0))),
+                "stop_loss_jpy": stop
+                    .and_then(|pips| worth(venue, pair, size, None).zip(quote).map(|(w, q)| {
+                        text((w * pips * pip / ((q.bid + q.ask) / Decimal::from(2))).round_dp(0))
+                    })),
+                "margin_jpy": Value::Null,
+                "wide_spread": wide.map(|w| w.json()),
+            });
+        }
+        "close" | "protect" => {
+            let id = field("position")
+                .and_then(Value::as_str)
+                .ok_or_else(|| invalid("position（建玉の番号）が要ります"))?;
+            let found = held.iter().find(|p| p.id == id && p.pair == pair);
+            checks.push(Check::of(
+                "position",
+                found.is_some(),
+                "その建玉は、いまの口座にありません",
+            ));
+            let Some(position) = found else {
+                return Err(refused(&checks));
+            };
+            // A position opened for a signal is the signals' to see through: by hand it is
+            // closed whole only (what would be left, or a guard put by hand, is not in the
+            // signals' ledger, and its exit could not take it off). Its stop is taken off
+            // first, as the signals' own exit does.
+            let for_signals = auto::plans_beside(ledger);
+            let by_signal = auto::entry_of(&for_signals, id).is_some();
+            let whole = action == "close"
+                && field("size")
+                    .and_then(dec)
+                    .is_some_and(|size| size == position.size);
+            if by_signal && !whole {
+                return Err(Response::error(
+                    409,
+                    "FX_AUTO_POSITION",
+                    "この建玉は、合図から自動で建てたものです。手では全部の決済だけができます（半分の決済・損切りの付け直しは、印を付けた規則が見届けます）",
+                ));
+            }
+            let mut resting = guards(&plans, id);
+            resting.extend(guards(&for_signals, id));
+            let mut n = 0;
+            let mut next = || {
+                n += 1;
+                n
+            };
+            let mut cancels = |steps: &mut Vec<Value>| {
+                for guard in &resting {
+                    steps.push(json!({
+                        "n": next(), "kind": "CANCEL", "cancel": guard["client_id"],
+                        "position": id, "when": "NOW", "state": "PLANNED",
+                        "text": "かかっている損切り・利確の注文を取り消す",
+                    }));
+                }
+            };
+            if action == "close" {
+                let size = positive("size")?.ok_or_else(|| invalid("size が要ります"))?;
+                if field("order_type").is_some_and(|t| t != "MARKET") {
+                    return Err(invalid(
+                        "決済は成行だけです（指値の利確は protect で置きます）",
+                    ));
+                }
+                checks.push(Check::of(
+                    "size_limit",
+                    size <= position.size,
+                    "数量が建玉より多いです",
+                ));
+                checks.push(Check::of(
+                    "unit",
+                    (size % terms.unit).is_zero(),
+                    &format!("数量は {} 通貨の倍数です", text(terms.unit)),
+                ));
+                checks.push(Check::of(
+                    "order_type",
+                    declares("MARKET", "CLOSE"),
+                    "プロバイダーが決済の成行を宣言していません",
+                ));
+                cancels(&mut steps);
+                let close = next();
+                steps.push(json!({
+                    "n": close, "kind": "MARKET", "position_effect": "CLOSE",
+                    "side": opposite(&position.side), "size": text(size), "position": id,
+                    "when": "NOW", "state": "PLANNED",
+                    "text": format!("成行で {} 通貨を決済する", text(size)),
+                }));
+                // What guarded the position guards what is left of it, at the same prices.
+                if let Some(guard) = resting.first().filter(|_| size < position.size) {
+                    let price =
+                        |key: &str| guard[key].as_str().map(|price| json!({"price": price}));
+                    let mut step = guard_step(
+                        next(),
+                        &position.side,
+                        position.size - size,
+                        price("stop_price"),
+                        price("take_price"),
+                    );
+                    step["position"] = json!(id);
+                    step["when"] = json!("AFTER");
+                    step["of"] = json!(close);
+                    step["text"] = json!(format!("残りの建玉に、{}", guard_text(&step)));
+                    steps.push(step);
+                }
+            } else {
+                let level =
+                    |pips: &str, price: &str, below: bool| -> Result<Option<Value>, Response> {
+                        if let Some(price) = positive(price)? {
+                            return Ok(Some(json!({"price": text(price_of(pair, price))})));
+                        }
+                        let Some(pips) = positive(pips)? else {
+                            return Ok(None);
+                        };
+                        let from = position.avg_price.ok_or_else(|| {
+                            invalid("建値が読めないので、値（price）で指定してください")
+                        })?;
+                        let moved = if below {
+                            from - pips * pip
+                        } else {
+                            from + pips * pip
+                        };
+                        Ok(Some(json!({"price": text(price_of(pair, moved))})))
+                    };
+                let long = position.side == "BUY";
+                let stop = level("stop_pips", "stop_price", long)?;
+                let take = level("take_pips", "take_price", !long)?;
+                cancels(&mut steps);
+                if stop.is_some() || take.is_some() {
+                    let mut step = guard_step(next(), &position.side, position.size, stop, take);
+                    checks.push(Check::of(
+                        "order_type",
+                        declares(step["kind"].as_str().unwrap_or_default(), "CLOSE"),
+                        "プロバイダーがこの種類の注文を宣言していません",
+                    ));
+                    step["position"] = json!(id);
+                    step["when"] = json!("NOW");
+                    step["text"] = json!(guard_text(&step));
+                    steps.push(step);
+                }
+                if steps.is_empty() {
+                    return Err(invalid("外す注文も、置く損切り・利確もありません"));
+                }
+            }
+        }
+        _ => {
+            let ids = field("client_ids")
+                .and_then(Value::as_array)
+                .filter(|ids| !ids.is_empty())
+                .ok_or_else(|| invalid("client_ids（取り消す注文の番号）が要ります"))?;
+            for (n, id) in ids.iter().enumerate() {
+                let target = plans.iter().flat_map(|p| &p.steps).find(|s| {
+                    s["client_id"] == *id
+                        && matches!(s["state"].as_str(), Some("PENDING" | "PARTIALLY_FILLED"))
+                });
+                let ours = target.is_some();
+                // A new limit with its stop (IFD・IFDOCO): only the unfilled limit is taken off.
+                let entry_only = target.is_some_and(|s| s["protect"].is_object());
+                checks.push(Check::of(
+                    "order",
+                    ours,
+                    "その注文は、QuantsDig が出して今かかっている注文ではありません",
+                ));
+                let mut step = json!({
+                    "n": n + 1, "kind": "CANCEL", "cancel": id, "when": "NOW",
+                    "state": "PLANNED", "text": "注文を取り消す",
+                });
+                if entry_only {
+                    step["entry_only"] = json!(true);
+                    step["text"] = json!(
+                        "約定していない指値（IFD・IFDOCO）を取り消す（約定していたら、損切り・利確は残す）"
+                    );
+                }
+                steps.push(step);
+            }
+        }
+    }
+    if checks.iter().any(|c| !c.ok) {
+        return Err(refused(&checks));
+    }
+    let plan_id = new_plan_id(now);
+    for step in &mut steps {
+        let n = step["n"].as_u64().unwrap_or(0);
+        step["client_id"] = json!(client_id(ledger.head, &plan_id, n, 0));
+    }
+    Ok(json!({
+        "plan_id": plan_id,
+        "expires_at": now + PLAN_FOR_MS,
+        "account": account.account_id,
+        "pair": pair,
+        "action": action,
+        "quote": quote.map(|q| q.json()),
+        "steps": steps,
+        "checks": checks.iter().map(Check::json).collect::<Vec<_>>(),
+        "estimates": estimates,
+        "dry_run_only": false,
+    }))
+}
+
+fn refused(checks: &[Check]) -> Response {
+    let first = checks
+        .iter()
+        .find(|c| !c.ok)
+        .and_then(|c| c.message.clone())
+        .unwrap_or_default();
+    Response::json(
+        409,
+        &json!({
+            "error": {"code": "FX_ORDER_REFUSED", "message": first},
+            "checks": checks.iter().map(Check::json).collect::<Vec<_>>(),
+        }),
+    )
+}
+
+// ---------------------------------------------------------------------------------------
+// Taking the steps.
+
+fn set(
+    ledger: &Ledger,
+    plan: &mut PlanState,
+    n: u64,
+    now: i64,
+    changed: Value,
+) -> Result<(), Response> {
+    ledger.append(
+        now,
+        json!({"kind": "step", "plan_id": plan.plan["plan_id"], "n": n, "set": changed}),
+    )?;
+    if let Some(step) = plan.steps.iter_mut().find(|s| s["n"] == n) {
+        for (key, value) in changed.as_object().into_iter().flatten() {
+            step[key.as_str()] = value.clone();
+        }
+        step["updated_at"] = json!(now);
+    }
+    Ok(())
+}
+
+fn stop(
+    ledger: &Ledger,
+    plan: &mut PlanState,
+    now: i64,
+    code: &str,
+    message: &str,
+) -> Result<(), Response> {
+    let stopped = json!({"code": code, "message": message});
+    ledger.append(
+        now,
+        json!({"kind": "note", "plan_id": plan.plan["plan_id"], "stopped": stopped}),
+    )?;
+    plan.stopped = Some(stopped);
+    Ok(())
+}
+
+/// The ledger's line of a fill the provider gave.
+fn fill_line(fill: &Value, plan: Option<&str>) -> Value {
+    json!({
+        "kind": "fill", "fill_id": fill["fill_id"], "filled_at": fill["at"],
+        "pair": fill["instrument"]["symbol"], "side": fill["side"],
+        "position_effect": fill["position_effect"], "size": fill["quantity"],
+        "price": fill["price"], "fee": fill["fee"],
+        "realized_pnl": fill["realized_pnl"], "position": fill["position_id"],
+        "client_id": fill["client_id"], "plan_id": plan,
+        "origin": if plan.is_some() { "qrp" } else { "outside" },
+    })
+}
+
+/// [`set`] with what a record of the provider says, and the fills the record carried written
+/// to the ledger once each.
+fn seen(
+    ledger: &Ledger,
+    plan: &mut PlanState,
+    n: u64,
+    now: i64,
+    changed: Value,
+) -> Result<(), Response> {
+    let fills = changed["fills"].as_array().cloned().unwrap_or_default();
+    set(ledger, plan, n, now, changed)?;
+    if fills.is_empty() {
+        return Ok(());
+    }
+    let (_, known) = fold(&ledger.lines());
+    for fill in fills {
+        if !fill["fill_id"].is_null() && !known.iter().any(|f| f["fill_id"] == fill["fill_id"]) {
+            ledger.append(now, fill_line(&fill, Some(plan.id())))?;
+        }
+    }
+    Ok(())
+}
+
+/// What a provider's record of an order sets on its step.
+fn of_record(record: &Value) -> Value {
+    let mut changed = json!({
+        "state": record["state"].as_str().unwrap_or("UNKNOWN"),
+        "filled": record["filled_quantity"].as_str().unwrap_or("0"),
+    });
+    for (ours, theirs) in [
+        ("avg_price", "avg_price"),
+        ("reason", "reason"),
+        ("broker_order_id", "broker_order_id"),
+        ("timing", "x-timing"),
+        ("fills", "x-fills"),
+        ("broker_ordered_at", "x-broker_ordered_at"),
+        ("filled_at", "x-filled_at"),
+        ("legs", "x-legs"),
+        ("expires_at", "expires_at"),
+    ] {
+        if !record[theirs].is_null() {
+            changed[ours] = record[theirs].clone();
+        }
+    }
+    if let Some(position) = record["x-fills"][0]["position_id"].as_str() {
+        changed["position"] = json!(position);
+    }
+    changed
+}
+
+/// The order of a step, as `orders.place` takes it.
+fn order_of(account: &BoundAccount, pair: &str, step: &Value, now: i64) -> Value {
+    let mut kind = json!({"kind": step["kind"]});
+    if step["protect"].is_object() {
+        // A new limit with its stop (and take) in the one order: IFD・IFDOCO (provider.md §4.6).
+        kind["price"] = step["price"].clone();
+        let mut order = params_of(account);
+        order["client_id"] = step["client_id"].clone();
+        order["instrument"] = json!({"market": "FX", "symbol": pair});
+        order["side"] = step["side"].clone();
+        order["quantity"] = step["size"].clone();
+        order["order_type"] = kind;
+        order["position_effect"] = step["position_effect"].clone();
+        order["protect"] = step["protect"].clone();
+        order["decision_day"] = json!(day_of(now));
+        return order;
+    }
+    for (ours, theirs) in [
+        // A new limit with no stop of its own (a signal's entry whose rules give none).
+        ("price", "price"),
+        ("bound", "bound"),
+        ("stop_price", "stop_price"),
+        (
+            "take_price",
+            if step["kind"] == "OCO" {
+                "limit_price"
+            } else {
+                "price"
+            },
+        ),
+    ] {
+        if let Some(value) = step[ours].as_str() {
+            kind[theirs] = json!(value);
+        }
+    }
+    let mut order = params_of(account);
+    order["client_id"] = step["client_id"].clone();
+    order["instrument"] = json!({"market": "FX", "symbol": pair});
+    order["side"] = step["side"].clone();
+    order["quantity"] = step["size"].clone();
+    order["order_type"] = kind;
+    order["position_effect"] = step["position_effect"].clone();
+    order["decision_day"] = json!(day_of(now));
+    if let Some(position) = step["position"].as_str() {
+        order["close"] = json!({"positions": [{"id": position, "quantity": step["size"]}]});
+    }
+    order
+}
+
+/// The provider's record of the order `client_id`, when it has one.
+fn looked_up(venue: &dyn Venue, account: &BoundAccount, client_id: &Value) -> Option<Value> {
+    let mut params = params_of(account);
+    params["client_id"] = client_id.clone();
+    match venue.call("orders.list", &params) {
+        Called::Ok(answer) => answer["orders"]
+            .as_array()?
+            .iter()
+            .find(|o| o["client_id"] == *client_id)
+            .cloned(),
+        _ => None,
+    }
+}
+
+/// Takes every step of `plan` that can be taken now. Nothing is sent twice: a step is written
+/// as `SENT` before its call, and a step found `SENT` or `UNKNOWN` is only looked up.
+pub(crate) fn advance(
+    account: &BoundAccount,
+    ledger: &Ledger,
+    venue: &dyn Venue,
+    plan: &mut PlanState,
+    now: i64,
+    log: &dyn Fn(Value),
+) -> Result<(), Response> {
+    let pair = plan.plan["pair"].as_str().unwrap_or_default().to_owned();
+    let pressed = plan.plan["pressed_at"].as_i64().unwrap_or(now);
+    for index in 0..plan.steps.len() {
+        if plan.stopped.is_some() {
+            return Ok(());
+        }
+        let step = plan.steps[index].clone();
+        let n = step["n"].as_u64().unwrap_or(0);
+        let state = step["state"].as_str().unwrap_or("PLANNED").to_owned();
+        if settled(&step) {
+            continue;
+        }
+        // Past the two minutes nothing more is sent. A step sent before is read first: what
+        // it became while nobody looked (the Service was down, say) is not a plan that did
+        // not end, and only one whose record still leaves it open is stopped.
+        let late = now - pressed > PLAN_MOST_MS;
+        let timed_out = |ledger: &Ledger, plan: &mut PlanState| {
+            stop(
+                ledger,
+                plan,
+                now,
+                "PLAN_TIMED_OUT",
+                "押してから2分たっても終わらなかったので止めました。これ以上は送りません。建玉と注文を確かめてください",
+            )
+        };
+        if late && state == "PLANNED" {
+            return timed_out(ledger, plan);
+        }
+        if state != "PLANNED" {
+            // Sent before: only its record is read.
+            let since = step["sent_at"].as_i64().unwrap_or(pressed);
+            if step["kind"] == "CANCEL" {
+                let seen = looked_up(venue, account, &step["cancel"]).map(|r| of_record(&r));
+                // An IFD・IFDOCO whose new limit was filled: what is cancelled is its legs.
+                let legs_gone = seen.as_ref().is_some_and(|r| {
+                    r["state"] == "FILLED"
+                        && r["legs"].as_array().is_some_and(|legs| {
+                            legs.iter().filter(|l| l["role"] != "entry").all(|l| {
+                                matches!(l["status"].as_str(), Some("CANCELED" | "EXPIRED"))
+                            })
+                        })
+                });
+                // The broker took the cancel and has not finished it: the record reads as
+                // neither resting nor gone (a provider says `UNKNOWN` for a state it has no
+                // word for), or the legs of a filled IFD・IFDOCO still read as resting with
+                // none filled. Looked at again for as long as a lost answer is; a leg that
+                // was filled is not waited for.
+                let on_its_way = seen.as_ref().is_some_and(|r| {
+                    let legs = || {
+                        r["legs"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter(|l| l["role"] != "entry")
+                    };
+                    r["state"] == "UNKNOWN"
+                        || r["state"] == "FILLED"
+                            && legs().next().is_some()
+                            && !legs().any(|l| l["status"] == "EXECUTED")
+                });
+                match seen
+                    .as_ref()
+                    .and_then(|r| r["state"].as_str())
+                    .filter(|_| !legs_gone)
+                    .or(legs_gone.then_some("CANCELLED"))
+                {
+                    Some("CANCELLED" | "EXPIRED") => {
+                        set(ledger, plan, n, now, json!({"state": "CANCELLED"}))?;
+                        continue;
+                    }
+                    Some("PENDING") | None if now - since <= UNKNOWN_FOR_MS && !late => {
+                        return Ok(());
+                    }
+                    Some(_) if on_its_way && now - since <= UNKNOWN_FOR_MS && !late => {
+                        return Ok(());
+                    }
+                    _ => {
+                        set(ledger, plan, n, now, json!({"state": "REJECTED"}))?;
+                        return stop(
+                            ledger,
+                            plan,
+                            now,
+                            "CANCEL_NOT_DONE",
+                            "かかっていた注文を取り消せませんでした（もう約定したかもしれません）。続きは送りません。建玉を確かめてください",
+                        );
+                    }
+                }
+            }
+            match looked_up(venue, account, &step["client_id"]) {
+                Some(record) => {
+                    let changed = of_record(&record);
+                    if changed["state"] != state.as_str() || changed["filled"] != step["filled"] {
+                        seen(ledger, plan, n, now, changed)?;
+                    }
+                    if let Some(more) = noted(plan, index, pressed, now, &pair, log) {
+                        set(ledger, plan, n, now, more)?;
+                    }
+                    if entry_waits(&plan.steps[index], now) {
+                        return Ok(());
+                    }
+                    if !settled(&plan.steps[index]) && is_entry_pending(&plan.steps[index]) {
+                        set(ledger, plan, n, now, json!({"left_resting": true}))?;
+                    }
+                    if !settled(&plan.steps[index]) {
+                        if late {
+                            return timed_out(ledger, plan);
+                        }
+                        return Ok(());
+                    }
+                }
+                None => {
+                    if matches!(state.as_str(), "SENT" | "UNKNOWN") && now - since > UNKNOWN_FOR_MS
+                    {
+                        return stop(
+                            ledger,
+                            plan,
+                            now,
+                            "ORDER_UNKNOWN",
+                            "送った注文の結果が分かりません。送り直しはしません。証券会社の画面で注文と建玉を確かめてください",
+                        );
+                    }
+                    if late {
+                        return timed_out(ledger, plan);
+                    }
+                    return Ok(());
+                }
+            }
+            continue;
+        }
+        // Not sent yet. What it waits for:
+        let mut changed = json!({});
+        if matches!(step["when"].as_str(), Some("AFTER_FILL" | "AFTER")) {
+            let of = plan
+                .steps
+                .iter()
+                .find(|s| s["n"] == step["of"])
+                .cloned()
+                .unwrap_or(Value::Null);
+            if !settled(&of) {
+                return Ok(());
+            }
+            if step["when"] == "AFTER_FILL" {
+                if of["state"] != "FILLED" {
+                    set(ledger, plan, n, now, json!({"state": "SKIPPED"}))?;
+                    continue;
+                }
+                // The position the fill opened, and the prices from the fill's own.
+                let Some((position, price)) = filled_of(venue, account, &of) else {
+                    return Ok(());
+                };
+                let pip = pip_of(&pair);
+                let long = of["side"] == "BUY";
+                changed["position"] = json!(position);
+                for (key, below) in [("stop", long), ("take", !long)] {
+                    if let Some(pips) = dec(&step[format!("{key}_pips")]) {
+                        let moved = if below {
+                            price - pips * pip
+                        } else {
+                            price + pips * pip
+                        };
+                        changed[format!("{key}_price")] = json!(text(price_of(&pair, moved)));
+                    }
+                }
+            } else {
+                // What is left of the position now; nothing to guard when it is gone.
+                let left = positions(venue, account)?
+                    .into_iter()
+                    .find(|p| step["position"] == p.id.as_str())
+                    .map(|p| p.size)
+                    .unwrap_or(Decimal::ZERO);
+                if left.is_zero() {
+                    set(ledger, plan, n, now, json!({"state": "SKIPPED"}))?;
+                    continue;
+                }
+                changed["size"] = json!(text(left));
+            }
+        }
+        if step["retry_at"].as_i64().is_some_and(|at| now < at) {
+            return Ok(());
+        }
+        if step["kind"] == "CANCEL" {
+            // Taking off an IFD・IFDOCO filled in the meantime would take its stop off too, so
+            // it is taken off only when its record says it still waits (fail closed: a record
+            // that cannot be read is asked for again, and the plan stops when it never is).
+            if step["entry_only"] == true {
+                let state = looked_up(venue, account, &step["cancel"])
+                    .and_then(|r| r["state"].as_str().map(str::to_owned));
+                match state.as_deref() {
+                    Some("PENDING") => {}
+                    // Already gone (taken off elsewhere, or expired): nothing is left to cancel.
+                    Some("CANCELLED" | "EXPIRED") => {
+                        set(
+                            ledger,
+                            plan,
+                            n,
+                            now,
+                            json!({"state": "CANCELLED", "reason": "ALREADY_GONE"}),
+                        )?;
+                        continue;
+                    }
+                    None if now - pressed <= UNKNOWN_FOR_MS => return Ok(()),
+                    Some("FILLED" | "PARTIALLY_FILLED") => {
+                        set(ledger, plan, n, now, json!({"state": "SKIPPED"}))?;
+                        return stop(
+                            ledger,
+                            plan,
+                            now,
+                            "ENTRY_FILLED",
+                            "指値はもう約定していたので、取り消していません。損切り・利確はかかったままです。建玉を確かめてください",
+                        );
+                    }
+                    other => {
+                        set(ledger, plan, n, now, json!({"state": "SKIPPED"}))?;
+                        let message = match other {
+                            None => "指値の今の状態が読めなかったので、取り消していません。証券会社の画面で注文と建玉を確かめてください".to_owned(),
+                            Some(state) => format!("指値が取り消せる状態ではなかったので（{state}）、取り消していません。証券会社の画面で注文と建玉を確かめてください"),
+                        };
+                        return stop(ledger, plan, now, "ENTRY_UNKNOWN", &message);
+                    }
+                }
+            }
+            let mut params = params_of(account);
+            params["client_id"] = step["cancel"].clone();
+            // Asking twice to cancel does no harm, so a call that was not handed over is made
+            // again; what became of the order is read from its record on the next look.
+            let reason = match venue.call("orders.cancel", &params) {
+                Called::Ok(_) => Value::Null,
+                Called::Refused(code) => json!(code),
+                Called::Later(_) | Called::Unknown(_) => return Ok(()),
+            };
+            // Read at once whether it is gone (a refusal says it was no longer there to cancel).
+            let since = if reason.is_null() {
+                now
+            } else {
+                now - UNKNOWN_FOR_MS
+            };
+            set(
+                ledger,
+                plan,
+                n,
+                now,
+                json!({"state": "SENT", "sent_at": since, "reason": reason}),
+            )?;
+            return advance(account, ledger, venue, plan, now, log);
+        }
+        changed["state"] = json!("SENT");
+        changed["sent_at"] = json!(now);
+        set(ledger, plan, n, now, changed)?;
+        let mut order = order_of(account, &pair, &plan.steps[index], now);
+        // This client_id was written SENT in the ledger just now and is never sent again (a
+        // lost answer is looked up, not sent twice): the provider may skip asking the company
+        // whether it already has it (gmo-fx 0.6.2, about a quarter second).
+        order["x-first_send"] = json!(true);
+        let guard = step["position_effect"] == "CLOSE" && step["kind"] != "MARKET";
+        match venue.call("orders.place", &order) {
+            Called::Ok(record) => {
+                let mut changed = of_record(&record);
+                if guard && changed["state"] == "REJECTED" {
+                    again(ledger, plan, n, now, &changed["reason"])?;
+                    continue;
+                }
+                changed["ack_ms"] = json!(venue.now() - pressed);
+                seen(ledger, plan, n, now, changed)?;
+                if let Some(more) = noted(plan, index, pressed, now, &pair, log) {
+                    set(ledger, plan, n, now, more)?;
+                }
+                if guard && step["when"] == "AFTER_FILL" {
+                    guarded(plan, index, pressed, venue.now(), &pair, log);
+                }
+                if entry_waits(&plan.steps[index], now) {
+                    return Ok(());
+                }
+            }
+            Called::Refused(code) | Called::Later(code) if guard => {
+                again(ledger, plan, n, now, &json!(code))?;
+                continue;
+            }
+            Called::Refused(code) | Called::Later(code) => {
+                set(
+                    ledger,
+                    plan,
+                    n,
+                    now,
+                    json!({"state": "REJECTED", "reason": code}),
+                )?;
+            }
+            Called::Unknown(code) => {
+                set(
+                    ledger,
+                    plan,
+                    n,
+                    now,
+                    json!({"state": "UNKNOWN", "reason": code}),
+                )?;
+                return Ok(());
+            }
+        }
+        if !settled(&plan.steps[index]) {
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
+/// Whether a new limit (IFD・IFDOCO) sent a moment ago is still to be looked at.
+fn entry_waits(step: &Value, now: i64) -> bool {
+    is_entry_pending(step)
+        && step["sent_at"]
+            .as_i64()
+            .is_some_and(|at| now - at < ENTRY_LOOK_MS)
+}
+
+fn is_entry_pending(step: &Value) -> bool {
+    step["protect"].is_object()
+        && matches!(step["state"].as_str(), Some("PENDING" | "PARTIALLY_FILLED"))
+}
+
+/// The currency log's line when the stop put on a filled market order is taken: how long the
+/// position went without one (`unguarded_ms`, from when QRP saw the fill).
+fn guarded(
+    plan: &PlanState,
+    index: usize,
+    pressed: i64,
+    now: i64,
+    pair: &str,
+    log: &dyn Fn(Value),
+) {
+    let step = &plan.steps[index];
+    let of = plan.steps.iter().find(|s| s["n"] == step["of"]);
+    let fill_seen = of.and_then(|s| s["ms"]["press_to_fill"].as_i64());
+    log(json!({
+        "event": "fx_order_protect", "pair": pair, "kind": step["kind"],
+        "press_to_protect_ack_ms": now - pressed,
+        "unguarded_ms": fill_seen.map(|f| now - pressed - f),
+        "attempts": step["attempts"],
+    }));
+}
+
+/// A protective order that was not taken: tried again after a while with a new `client_id`,
+/// and the plan stops after [`PROTECT_TRIES`].
+fn again(
+    ledger: &Ledger,
+    plan: &mut PlanState,
+    n: u64,
+    now: i64,
+    reason: &Value,
+) -> Result<(), Response> {
+    let step = plan
+        .steps
+        .iter()
+        .find(|s| s["n"] == n)
+        .cloned()
+        .unwrap_or(Value::Null);
+    let attempts = step["attempts"].as_u64().unwrap_or(0) + 1;
+    if attempts >= PROTECT_TRIES {
+        set(
+            ledger,
+            plan,
+            n,
+            now,
+            json!({"state": "REJECTED", "reason": reason, "attempts": attempts}),
+        )?;
+        return stop(
+            ledger,
+            plan,
+            now,
+            "PROTECT_NOT_ATTACHED",
+            "損切り・利確の注文を付けられませんでした。建玉は守られていません。建玉の行から付け直すか、決済してください",
+        );
+    }
+    let id = client_id(ledger.head, plan.id(), n, attempts);
+    let gap = if reason == "RATE_LIMITED" {
+        PROTECT_RATE_GAP_MS
+    } else {
+        PROTECT_GAP_MS
+    };
+    set(
+        ledger,
+        plan,
+        n,
+        now,
+        json!({"state": "PLANNED", "reason": reason, "attempts": attempts,
+            "client_id": id, "retry_at": now + gap}),
+    )
+}
+
+/// The position a filled order opened and the price it was filled at: from the fills its
+/// record carried, else from the provider's fills; none while they are not there yet.
+fn filled_of(venue: &dyn Venue, account: &BoundAccount, step: &Value) -> Option<(String, Decimal)> {
+    let opened = |fills: &Value| -> Option<(String, Option<Decimal>)> {
+        let fill = fills
+            .as_array()?
+            .iter()
+            .find(|f| f["client_id"] == step["client_id"] && f["position_id"].is_string())?;
+        Some((
+            fill["position_id"].as_str()?.to_owned(),
+            dec(&fill["price"]),
+        ))
+    };
+    let (position, price) =
+        opened(&step["fills"]).or_else(|| match venue.call("fills.list", &params_of(account)) {
+            Called::Ok(answer) => opened(&answer["fills"]),
+            _ => None,
+        })?;
+    Some((position, dec(&step["avg_price"]).or(price)?))
+}
+
+/// The line of the currency log of a market order that was just seen filled (times and pips, no
+/// price), and what it sets on the step. None when the step is not such a one, or was noted.
+fn noted(
+    plan: &PlanState,
+    index: usize,
+    pressed: i64,
+    now: i64,
+    pair: &str,
+    log: &dyn Fn(Value),
+) -> Option<Value> {
+    let step = &plan.steps[index];
+    let entry = step["kind"] == "LIMIT" && step["position_effect"] == "OPEN";
+    if step["state"] != "FILLED" || step["kind"] != "MARKET" && !entry || !step["ms"].is_null() {
+        return None;
+    }
+    let quote = match &plan.plan["quote_pressed"] {
+        Value::Null => &plan.plan["quote"],
+        pressed => pressed,
+    };
+    // The fill against a rate, in pips, worse for the position being positive: a buy against
+    // the ask, a sell against the bid (an entry and a close alike).
+    let against = |quote: &Value| {
+        let filled = dec(&step["avg_price"])?;
+        let shown = dec(if step["side"] == "BUY" {
+            &quote["ask"]
+        } else {
+            &quote["bid"]
+        })?;
+        let worse = if step["side"] == "BUY" {
+            filled - shown
+        } else {
+            shown - filled
+        };
+        Some(text((worse / pip_of(pair)).round_dp(1)))
+    };
+    let slip = against(quote);
+    // The rate when the signal was written down (the orders sent for signals): the fill
+    // against what was seen when it was decided.
+    let decided = &plan.plan["quote_decided"];
+    let slip_decided = against(decided);
+    // From a rate to the fill, by the two clocks apart: this machine's (when the rate came,
+    // when the fill was seen) and the venue's (the rate's own time, its time of the fill).
+    let filled_at = ms_of(&step["filled_at"]).as_i64();
+    let since = |quote: &Value| {
+        json!({
+            "tick_received": quote["t"], "tick_source_t": quote["source_t"],
+            "tick_to_sent_ms": quote["t"].as_i64().map(|t| pressed - t),
+            "tick_to_fill_seen_ms": quote["t"].as_i64().map(|t| now - t),
+            "source_tick_to_broker_fill_ms":
+                quote["source_t"].as_i64().zip(filled_at).map(|(t, filled)| filled - t),
+        })
+    };
+    let received = plan.plan["confirmed_at"].as_i64().unwrap_or(pressed) - pressed;
+    let auto = &plan.plan["auto"];
+    let mut line = json!({
+        "origin": if auto.is_object() { "auto" } else { "manual" },
+        "strategy": auto["strategy"]["id"], "role": auto["role"],
+        "bar_decided": auto["decided"],
+        "sent": pressed, "fill_seen": now,
+        "provider_received_at": ms_of(&step["timing"]["received_at"]),
+        "provider_sent_at": ms_of(&step["timing"]["sent_at"]),
+        "provider_answered_at": ms_of(&step["timing"]["answered_at"]),
+        "broker_ordered_at": ms_of(&step["broker_ordered_at"]),
+        "broker_filled_at": filled_at,
+        "at_send": since(quote),
+        "slip_decided_pips": slip_decided,
+        "at_decided": if decided.is_object() { since(decided) } else { Value::Null },
+    });
+    let more = json!({
+        "event": "fx_order", "pair": pair, "side": step["side"], "size": step["size"],
+        "position_effect": step["position_effect"],
+        "press_to_received_ms": received, "press_to_ack_ms": step["ack_ms"],
+        "press_to_fill_seen_ms": now - pressed,
+        "provider_round_trip_ms": step["timing"]["round_trip_ms"],
+        "provider_lookup_ms": step["timing"]["lookup_ms"],
+        "slip_pips": slip,
+        // How it was entered (MARKET, or IFD・IFDOCO with the stop in the same order).
+        "entry": step["entry"].as_str().unwrap_or("MARKET"),
+        "protect_with_entry": step["protect"].is_object(),
+    });
+    if let (Some(line), Some(more)) = (line.as_object_mut(), more.as_object()) {
+        line.extend(more.clone());
+    }
+    log(line);
+    Some(json!({
+        // `press_to_fill` is to when QRP saw the fill (the broker's own times are in `timing`).
+        "ms": {"press_to_received": received, "press_to_ack": step["ack_ms"],
+            "press_to_fill": now - pressed},
+        "slip_pips": slip,
+        "slip_decided_pips": slip_decided,
+    }))
+}
+
+// ---------------------------------------------------------------------------------------
+// The screen's calls.
+
+/// The most letters of the name an AI's order is sent under.
+const BY_NAME_MOST: usize = 40;
+
+/// Who a press says it is from, when not the person: `by: "webmcp:<name>"`, the name the
+/// AI gives of itself (1 to [`BY_NAME_MOST`] of ASCII letters, digits, `-`, `_` and `.`). A
+/// word of the caller, kept in the ledger as said; `None` for a press without it.
+fn sender(body: &Value) -> Result<Option<String>, Response> {
+    let Some(by) = body.get("by").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let named = by
+        .as_str()
+        .and_then(|by| by.strip_prefix("webmcp:"))
+        .is_some_and(|name| {
+            (1..=BY_NAME_MOST).contains(&name.len())
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+        });
+    if !named {
+        return Err(invalid(
+            "by は webmcp:<名前> です（名前は英数字と - _ . の1〜40文字）",
+        ));
+    }
+    if body.get("human_confirmed").is_some_and(|v| !v.is_null()) {
+        return Err(invalid(
+            "by と human_confirmed は一緒に送れません（本人の押しか、AI の道具かのどちらかです）",
+        ));
+    }
+    Ok(by.as_str().map(str::to_owned))
+}
+
+/// `POST /api/fx/orders`: a dry run (`dry_run: true` with the intent) or the press
+/// (`plan_id`, `human_confirmed: true`, `pressed_at`), or an AI's in the press's place
+/// (`plan_id`, `by`, `pressed_at`) for an account that lets AIs send
+/// (`BoundAccount::ai_trading`).
+pub(crate) fn post(
+    data_root: &Path,
+    account: &BoundAccount,
+    venue: &dyn Venue,
+    body: &Value,
+    now: i64,
+    log: &dyn Fn(Value),
+) -> Answer {
+    let ledger = Ledger::new(data_root, &account.account_id);
+    if body["dry_run"] == Value::Bool(true) {
+        // What guards a position is read again before it is planned around; a new position
+        // needs no such look (it is the fast path).
+        if !matches!(body["action"].as_str(), Some("open" | "add")) {
+            let _work = lock(&WORK);
+            reread(account, &ledger, venue, now)?;
+        }
+        let plan = draft(account, &ledger, venue, body, now)?;
+        let mut drafts = lock(&DRAFTS);
+        drafts.retain(|_, d| d.expires_at > now);
+        drafts.insert(
+            plan["plan_id"].as_str().unwrap_or_default().to_owned(),
+            Draft {
+                account: account.account_id.clone(),
+                plan: plan.clone(),
+                expires_at: now + PLAN_FOR_MS,
+            },
+        );
+        return Ok(Response::json(200, &plan));
+    }
+    let id = body["plan_id"]
+        .as_str()
+        .ok_or_else(|| invalid("dry_run: true の意図か、plan_id が要ります"))?;
+    // Who sends it: the person's own press (`human_confirmed`), or an AI the person works
+    // with at the screen, by a tool of the screen, in the press's place (`by`). The second
+    // only for an account the person has let AIs send for; never both.
+    let by = sender(body)?;
+    match &by {
+        None if body["human_confirmed"] != Value::Bool(true) => {
+            return Err(refuse(
+                400,
+                "HUMAN_CONFIRMATION_REQUIRED",
+                "human_confirmed: true が必要です（本人が押した注文だけを送ります）",
+            ));
+        }
+        Some(_) if !account.ai_trading => {
+            return Err(refuse(
+                403,
+                "AI_TRADING_OFF",
+                "この口座は AI の売買を許していません。本人が QuantsDig を動かしている機械の画面で許してから送れます",
+            ));
+        }
+        Some(_) if account.budget.is_none() => {
+            return Err(refuse(
+                403,
+                "AI_BUDGET_REQUIRED",
+                "この口座には予算がありません。AI が送る注文は、口座の予算（必要証拠金の上限）を決めてから送れます",
+            ));
+        }
+        _ => {}
+    }
+    let _work = lock(&WORK);
+    let lines = ledger.lines();
+    // Pressed before: what became of it, and nothing is sent again.
+    if let Some(known) = fold(&lines).0.into_iter().find(|p| p.id() == id) {
+        return Ok(Response::json(200, &known.json()));
+    }
+    let Some(held) = lock(&DRAFTS)
+        .get(id)
+        .filter(|d| d.account == account.account_id)
+        .cloned()
+    else {
+        return Err(refuse(
+            409,
+            "FX_PLAN_EXPIRED",
+            "この注文の構えは切れています。もう一度構えてください",
+        ));
+    };
+    if held.expires_at <= now {
+        lock(&DRAFTS).remove(id);
+        return Err(refuse(
+            409,
+            "FX_PLAN_EXPIRED",
+            "この注文の構えは切れています。もう一度構えてください",
+        ));
+    }
+    // Nothing is asked of the provider between the press and the order (the checks are those
+    // of the first press, at most thirty seconds old; the broker has the last word on the
+    // position and the margin). What is looked at again is what the Service holds itself:
+    // that no other plan is on its way, and that the rate is fresh and within the bound shown.
+    if fold(&lines).0.iter().any(|p| p.state() == "RUNNING") {
+        return Err(refuse(
+            409,
+            "FX_PLAN_BUSY",
+            "前の注文がまだ終わっていません。終わってから、もう一度構えてください",
+        ));
+    }
+    let first = &held.plan["steps"][0];
+    let moved = first["bound"].as_str().is_some_and(|bound| {
+        let pair = held.plan["pair"].as_str().unwrap_or_default();
+        let fresh = venue.quote(pair).filter(|q| now - q.at <= QUOTE_FRESH_MS);
+        match (fresh, dec(&json!(bound))) {
+            (Some(q), Some(bound)) if first["side"] == "BUY" => q.ask > bound,
+            (Some(q), Some(bound)) => q.bid < bound,
+            _ => true,
+        }
+    });
+    if moved {
+        lock(&DRAFTS).remove(id);
+        return Err(refuse(
+            409,
+            "FX_PLAN_STALE",
+            "構えたときからレートが動いたか、レートが届いていません。もう一度構えてください",
+        ));
+    }
+    lock(&DRAFTS).remove(id);
+    lock(&PRESSED).insert(id.to_owned(), account.account_id.clone());
+    let mut line = held.plan.clone();
+    line["kind"] = json!("plan");
+    line["pressed_at"] = json!(body["pressed_at"].as_i64().unwrap_or(now));
+    line["confirmed_at"] = json!(now);
+    // Written only for an AI's: a plan without it is the person's own press.
+    if let Some(by) = &by {
+        line["by"] = json!(by);
+    }
+    // The rate the Service held when the press came: what the fill is measured against.
+    let pair = held.plan["pair"].as_str().unwrap_or_default();
+    line["quote_pressed"] = json!(venue.quote(pair).map(|q| q.json()));
+    plan_line(&ledger, now, &line)?;
+    line["at"] = json!(now);
+    let mut plan = PlanState {
+        steps: line["steps"].as_array().cloned().unwrap_or_default(),
+        plan: line,
+        stopped: None,
+    };
+    wake();
+    advance(account, &ledger, venue, &mut plan, now, log)?;
+    Ok(Response::json(200, &plan.json()))
+}
+
+/// Writes a plan's line before its steps are taken. A plan whose first step is an order is
+/// written behind: that step is written `SENT`, durably, before anything is sent, and the
+/// one sync covers both lines. One that begins by taking an order off calls the broker
+/// before it writes the step, so its line is made durable first, as before.
+pub(crate) fn plan_line(ledger: &Ledger, now: i64, line: &Value) -> Result<(), Response> {
+    if line["steps"][0]["kind"] == "CANCEL" {
+        ledger.append(now, line.clone())
+    } else {
+        ledger.append_behind(now, line.clone())
+    }
+}
+
+/// Takes the next steps of every plan of the account that is not through, reads again the
+/// orders that rest, and notes the fills not noted yet. Whether a plan is still running.
+pub(crate) fn tick(
+    data_root: &Path,
+    account: &BoundAccount,
+    venue: &dyn Venue,
+    now: i64,
+    log: &dyn Fn(Value),
+) -> Result<bool, Response> {
+    let ledger = Ledger::new(data_root, &account.account_id);
+    let _work = lock(&WORK);
+    let (mut plans, _) = fold(&ledger.lines());
+    let mut running = false;
+    for plan in plans.iter_mut().filter(|p| p.state() == "RUNNING") {
+        advance(account, &ledger, venue, plan, now, log)?;
+        running |= plan.state() == "RUNNING";
+        // Stopped here, with nobody pressing: the person may not be at the screen, and what
+        // the plan left (a position without its stop) is theirs to see to ([`look`] tells them).
+        if let Some(stopped) = &plan.stopped {
+            log(json!({
+                "event": "fx_plan_stopped", "pair": plan.plan["pair"],
+                "action": plan.plan["action"], "code": stopped["code"],
+            }));
+        }
+    }
+    Ok(running)
+}
+
+/// Reads again the orders of the ledger that rest at the broker (a stop that was reached is
+/// seen here). The caller holds the work.
+fn reread(
+    account: &BoundAccount,
+    ledger: &Ledger,
+    venue: &dyn Venue,
+    now: i64,
+) -> Result<(), Response> {
+    let (mut plans, _) = fold(&ledger.lines());
+    for plan in &mut plans {
+        for index in 0..plan.steps.len() {
+            let step = plan.steps[index].clone();
+            // A new order read as filled whose record came without its fill: the position
+            // it opened is not known, so nothing can close it. Asked for again for a day.
+            let unplaced = |step: &Value| {
+                step["state"] == "FILLED"
+                    && step["position_effect"] == "OPEN"
+                    && step["position"].is_null()
+                    && step["sent_at"]
+                        .as_i64()
+                        .is_some_and(|at| now - at < POSITION_LOOK_MS)
+            };
+            let rests = matches!(step["kind"].as_str(), Some("LIMIT" | "STOP" | "OCO"))
+                && matches!(step["state"].as_str(), Some("PENDING" | "PARTIALLY_FILLED"))
+                || guards_at_entry(&step);
+            if !rests && !unplaced(&step) {
+                continue;
+            }
+            if let Some(record) = looked_up(venue, account, &step["client_id"]) {
+                let mut changed = of_record(&record);
+                // A fill is not taken back: a record that reads as less than the fill the
+                // ledger has (the provider read another leg of the order, or could not read
+                // the executions) leaves the step filled, and only tells of its legs.
+                if step["state"] == "FILLED" && changed["state"] != "FILLED" {
+                    changed["state"] = step["state"].clone();
+                    changed["filled"] = step["filled"].clone();
+                    for key in ["avg_price", "fills", "filled_at", "reason"] {
+                        if let Some(object) = changed.as_object_mut() {
+                            object.remove(key);
+                        }
+                    }
+                }
+                if changed["state"] != step["state"]
+                    || changed["filled"] != step["filled"]
+                    || changed["legs"] != step["legs"] && !changed["legs"].is_null()
+                    || changed["expires_at"] != step["expires_at"]
+                        && !changed["expires_at"].is_null()
+                {
+                    seen(ledger, plan, step["n"].as_u64().unwrap_or(0), now, changed)?;
+                }
+            }
+            // The record still without it: from the provider's fills (one call).
+            if unplaced(&plan.steps[index])
+                && let Some((position, _)) = filled_of(venue, account, &plan.steps[index])
+            {
+                let n = step["n"].as_u64().unwrap_or(0);
+                set(ledger, plan, n, now, json!({"position": position}))?;
+            }
+        }
+        // A plan this reading left with a step to take is the worker's to go on with.
+        if plan.state() == "RUNNING" {
+            wake();
+        }
+    }
+    Ok(())
+}
+
+/// Notes the provider's fills the ledger does not have (those made outside QRP too). One
+/// call of `fills.list`, which a provider may answer slowly (one request a pair), so only the
+/// list of orders asks for it. The caller holds the work.
+fn import_fills(
+    account: &BoundAccount,
+    ledger: &Ledger,
+    venue: &dyn Venue,
+    now: i64,
+) -> Result<(), Response> {
+    let Called::Ok(answer) = venue.call("fills.list", &params_of(account)) else {
+        return Ok(());
+    };
+    let (plans, fills) = fold(&ledger.lines());
+    for fill in answer["fills"].as_array().into_iter().flatten() {
+        if fill["fill_id"].is_null() || fills.iter().any(|f| f["fill_id"] == fill["fill_id"]) {
+            continue;
+        }
+        let ours = plans.iter().find(|p| {
+            p.steps
+                .iter()
+                .any(|s| !fill["client_id"].is_null() && s["client_id"] == fill["client_id"])
+        });
+        ledger.append(now, fill_line(fill, ours.map(PlanState::id)))?;
+    }
+    Ok(())
+}
+
+/// `GET /api/fx/orders?account=&day=`: the plans pressed on `day` (UTC) with their steps, the
+/// orders of the provider that are not QRP's, and the fills.
+pub(crate) fn orders(
+    data_root: &Path,
+    account: &BoundAccount,
+    venue: &dyn Venue,
+    day: Option<&str>,
+    now: i64,
+) -> Answer {
+    let ledger = Ledger::new(data_root, &account.account_id);
+    {
+        let _work = lock(&WORK);
+        reread(account, &ledger, venue, now)?;
+        import_fills(account, &ledger, venue, now)?;
+    }
+    let day = day.map_or_else(|| day_of(now), str::to_owned);
+    let on_day = |line: &Value| line["at"].as_i64().is_some_and(|at| day_of(at) == day);
+    let (plans, fills) = fold(&ledger.lines());
+    // The orders sent for signals, by their ids: said so beside what is not of this ledger.
+    let for_signals = auto::plans_beside(&ledger);
+    let by_signal = |client_id: &Value| {
+        for_signals
+            .iter()
+            .find(|p| p.steps.iter().any(|s| s["client_id"] == *client_id))
+            .map(|p| p.plan["auto"]["strategy"].clone())
+    };
+    let ours: Vec<&Value> = plans
+        .iter()
+        .flat_map(|p| &p.steps)
+        .map(|s| &s["client_id"])
+        .collect();
+    let mut params = params_of(account);
+    params["day"] = json!(day);
+    let outside: Vec<Value> = match venue.call("orders.list", &params) {
+        Called::Ok(answer) => answer["orders"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|o| !ours.contains(&&o["client_id"]))
+            .map(|o| {
+                let strategy = by_signal(&o["client_id"]);
+                json!({
+                    "origin": if strategy.is_some() { "auto" } else { "outside" },
+                    "strategy": strategy,
+                    "client_id": o["client_id"], "broker_order_id": o["broker_order_id"],
+                    "pair": o["instrument"]["symbol"], "kind": o["order_type"]["kind"],
+                    "side": o["side"], "size": o["quantity"], "state": o["state"],
+                    "updated_at": o["updated_at"],
+                })
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    Ok(Response::json(
+        200,
+        &json!({
+            "plans": plans.iter().filter(|p| on_day(&p.plan)).map(PlanState::json).collect::<Vec<_>>(),
+            "outside": outside,
+            "fills": fills
+                .into_iter()
+                .filter(on_day)
+                .map(|mut fill| {
+                    // `at` is when it was filled; when the ledger noted it stays beside.
+                    fill["noted_at"] = fill["at"].take();
+                    fill["at"] = match ms_of(&fill["filled_at"]) {
+                        Value::Number(ms) => Value::Number(ms),
+                        _ => fill["noted_at"].clone(),
+                    };
+                    if let Some(strategy) = by_signal(&fill["client_id"]) {
+                        fill["origin"] = json!("auto");
+                        fill["strategy"] = strategy;
+                    }
+                    fill
+                })
+                .collect::<Vec<_>>(),
+            "as_of": now,
+        }),
+    ))
+}
+
+/// `GET /api/fx/positions?account=`: the positions the provider holds now, each with what
+/// guards it, the balance and the limits.
+pub(crate) fn held(
+    data_root: &Path,
+    account: &BoundAccount,
+    venue: &dyn Venue,
+    now: i64,
+) -> Answer {
+    let ledger = Ledger::new(data_root, &account.account_id);
+    {
+        let _work = lock(&WORK);
+        reread(account, &ledger, venue, now)?;
+    }
+    let (plans, fills) = fold(&ledger.lines());
+    let for_signals = auto::plans_beside(&ledger);
+    let opened: Vec<&Value> = fills
+        .iter()
+        .filter(|f| f["origin"] == "qrp" && f["position_effect"] == "OPEN")
+        .map(|f| &f["position"])
+        .collect();
+    let rows: Vec<Value> = positions(venue, account)?
+        .iter()
+        .map(|p| {
+            // Opened for a signal: its guard is in the signals' ledger.
+            let by_signal = auto::entry_of(&for_signals, &p.id);
+            let mut resting = guards(&plans, &p.id);
+            resting.extend(guards(&for_signals, &p.id));
+            let covered: Decimal = resting
+                .iter()
+                .filter(|s| s["stop_price"].is_string())
+                .filter_map(|s| dec(&s["size"]))
+                .sum();
+            let first = |key: &str| {
+                resting
+                    .iter()
+                    .find_map(|s| s[key].as_str())
+                    .map(str::to_owned)
+            };
+            let protect = (!resting.is_empty()).then(|| {
+                json!({
+                    "stop_price": first("stop_price"), "take_price": first("take_price"),
+                    "size": text(resting.iter().filter_map(|s| dec(&s["size"])).max().unwrap_or_default()),
+                    "client_ids": resting.iter().map(|s| s["client_id"].clone()).collect::<Vec<_>>(),
+                    "covered": covered >= p.size,
+                })
+            });
+            let pip = pip_of(&p.pair);
+            // How far the rate is from the stop, on the side the stop is judged by, against
+            // the spread of the widest hours.
+            let wide = venue.wide_spread(&p.pair);
+            let distance = first("stop_price")
+                .and_then(|stop| dec(&json!(stop)))
+                .zip(venue.quote(&p.pair))
+                .map(|(stop, q)| if p.side == "BUY" { q.bid - stop } else { stop - q.ask } / pip);
+            // The broker's own term of the guards (what the provider said), and how near.
+            let expires = resting.iter().filter_map(|s| guard_expiry(s)).min();
+            let ours = opened.iter().any(|id| **id == p.id.as_str());
+            let (stage, expiry_warning) = match (&protect, expires) {
+                (Some(_), Some(at)) if at - now <= GUARD_SOON_MS => (
+                    Some(if at - now <= GUARD_NEXT_DAY_MS { "NEXT_DAY" } else { "SOON" }),
+                    Some(format!(
+                        "この建玉の損切り・利確の注文は、{}（日本時間）から後に、会社の期限で取り消されます。その前に付け直してください",
+                        jst_text(at)
+                    )),
+                ),
+                (None, _) if ours && guard_expired(&plans, &p.id) => (
+                    Some("EXPIRED"),
+                    Some("この建玉の損切り・利確の注文は、会社の期限で取り消されました。いま損切りがありません".to_owned()),
+                ),
+                _ => (None, None),
+            };
+            let protect = protect.map(|mut protect| {
+                protect["stop_distance_pips"] = json!(distance.map(|d| text(d.round_dp(1))));
+                protect["spread_warning"] = json!(wide.zip(distance).and_then(|(w, d)| w.warning(d)));
+                protect["expires_at"] = json!(expires);
+                protect
+            });
+            let moved = venue.quote(&p.pair).zip(p.avg_price).map(|(q, avg)| {
+                if p.side == "BUY" { q.bid - avg } else { avg - q.ask }
+            });
+            let to_yen = worth(venue, &p.pair, Decimal::ONE, p.avg_price)
+                .zip(venue.quote(&p.pair).map(|q| (q.bid + q.ask) / Decimal::from(2)))
+                .map(|(one, middle)| one / middle);
+            json!({
+                "position": p.id, "pair": p.pair, "side": p.side, "size": text(p.size),
+                "avg_price": p.avg_price.map(text), "opened_at": ms_of(&p.opened_at),
+                "unrealized_pips": moved.map(|m| text((m / pip).round_dp(1))),
+                "unrealized_pnl": moved.zip(to_yen).map(|(m, yen)| text((m * p.size * yen).round_dp(0))),
+                "protect": &protect,
+                "wide_spread": wide.map(|w| w.json()),
+                // The row's one warning for the screen: the guard's term when it is near or
+                // past, else the same text as the stop's.
+                "warning": match &expiry_warning {
+                    Some(text) => json!(text),
+                    None => json!(protect.as_ref().map(|p| p["spread_warning"].clone())),
+                },
+                "guard_term": stage,
+                "origin": match by_signal {
+                    Some(_) => "auto",
+                    None if ours => "qrp",
+                    None => "outside",
+                },
+                // The Strategy whose call it was opened for (null unless `auto`).
+                "strategy": by_signal.map(|entry| entry.plan["auto"]["strategy"].clone()),
+            })
+        })
+        .collect();
+    let row = balance(venue, account)?;
+    Ok(Response::json(
+        200,
+        &json!({
+            "positions": rows,
+            "balance": {
+                "cash": row["cash"], "available": row["buying_power"],
+                "net_liquidation": row["net_liquidation"],
+                "margin": row["x-margin"], "margin_ratio": margin_ratio(&row),
+            },
+            "limits": limits(account),
+            "as_of": now,
+        }),
+    ))
+}
+
+// ---------------------------------------------------------------------------------------
+// The Service's provider and rates.
+
+/// The connected provider of an account, and the rates the Service receives.
+pub(crate) struct HubVenue<'a> {
+    pub hub: &'a crate::provider_hub::Hub,
+    pub live: &'a crate::fx_live::FxLive,
+    pub provider: &'a str,
+    pub data_root: &'a Path,
+}
+
+/// The widest hours of each pair, measured once a UTC day (the day it was measured on).
+static WIDE: Mutex<BTreeMap<String, (i64, Option<Wide>)>> = Mutex::new(BTreeMap::new());
+
+/// [`wide_of`] the last [`WIDE_DAYS`] days of the history's one-minute bars of `pair`.
+fn measured_wide(data_root: &Path, pair: &str, now: i64) -> Option<Wide> {
+    const DAY_MS: i64 = 86_400_000;
+    let view = crate::features::open_view(data_root).ok()?;
+    let pair = crate::fx_synthetic::pair_under(data_root, pair)?;
+    let bars = view.fx_bars(
+        pair,
+        qrp_data::FxFrame::M1,
+        (now - WIDE_DAYS * DAY_MS) * 1_000,
+        i64::MAX,
+        0,
+    );
+    let pip = qrp_data::fx_pip_size(pair);
+    let spreads: Vec<(i64, f64)> = bars
+        .open_times
+        .iter()
+        .enumerate()
+        .map(|(i, open)| (open / 1_000, (bars.ask[3][i] - bars.bid[3][i]) / pip))
+        .collect();
+    wide_of(&spreads)
+}
+
+impl Venue for HubVenue<'_> {
+    fn spec(&self) -> Result<Value, Response> {
+        self.hub.spec_of(self.provider)
+    }
+
+    fn call(&self, method: &str, params: &Value) -> Called {
+        use qrp_provider::session::CallError;
+        match self.hub.call(self.provider, method, params) {
+            // A connection with no feature of an account is not "later": nothing was sent, and
+            // the same call can never be answered there.
+            Err(refused) if crate::provider_hub::is_no_account_connection(&refused) => {
+                Called::Refused("NO_ACCOUNT_CONNECTION".to_owned())
+            }
+            Err(_) => Called::Later("PROVIDER_NOT_CONNECTED".to_owned()),
+            Ok(Ok(answer)) => Called::Ok(answer),
+            // The provider's own word for "sent, and no answer" (provider.md §5.3).
+            Ok(Err(CallError::Provider(e))) if e.code == "TIMEOUT" => Called::Unknown(e.code),
+            Ok(Err(CallError::Provider(e))) if e.retryable => Called::Later(e.code),
+            Ok(Err(CallError::Provider(e))) => Called::Refused(e.code),
+            Ok(Err(CallError::Timeout)) => Called::Unknown("TIMEOUT".to_owned()),
+            Ok(Err(CallError::Closed(_))) => Called::Unknown("CONNECTION_CLOSED".to_owned()),
+        }
+    }
+
+    fn quote(&self, pair: &str) -> Option<Quote> {
+        let (bid, ask, source_t, received) = self.live.last_rate(pair)?;
+        let exact = |v: f64| Decimal::from_str(&v.to_string()).ok();
+        Some(Quote {
+            bid: exact(bid)?,
+            ask: exact(ask)?,
+            at: received,
+            source_t,
+        })
+    }
+
+    fn now(&self) -> i64 {
+        crate::clock::now_millis() as i64
+    }
+
+    fn wide_spread(&self, pair: &str) -> Option<Wide> {
+        let now = self.now();
+        let day = now.div_euclid(86_400_000);
+        if let Some((measured, wide)) = lock(&WIDE).get(pair)
+            && *measured == day
+        {
+            return *wide;
+        }
+        let wide = measured_wide(self.data_root, pair, now);
+        lock(&WIDE).insert(pair.to_owned(), (day, wide));
+        wide
+    }
+}
+
+fn query_of<'a>(query: &'a str, key: &str) -> Option<&'a str> {
+    query
+        .split('&')
+        .filter_map(|part| part.split_once('='))
+        .find(|(name, value)| *name == key && !value.is_empty())
+        .map(|(_, value)| value)
+}
+
+/// The account a request of [`route`] is for (the QuantsDig account's id): the one it names,
+/// or the one its plan was made for.
+pub(crate) fn account_named(method: &str, query: &str, body: &Value) -> Option<String> {
+    // The press names only its plan: the account is the one the plan was made for.
+    let of_plan = || {
+        let plan = body["plan_id"].as_str()?;
+        let drafted = lock(&DRAFTS).get(plan).map(|d| d.account.clone());
+        drafted.or_else(|| lock(&PRESSED).get(plan).cloned())
+    };
+    match method {
+        "POST" => body["account"].as_str().map(str::to_owned).or_else(of_plan),
+        _ => query_of(query, "account").map(str::to_owned),
+    }
+}
+
+/// `/api/fx/orders` and `/api/fx/positions` (the caller has made sure the request is from this
+/// machine's screen).
+pub(crate) fn route(
+    data_root: &Path,
+    hub: &crate::provider_hub::Hub,
+    live: &crate::fx_live::FxLive,
+    method: &str,
+    segments: &[&str],
+    query: &str,
+    body: &Value,
+) -> Option<Answer> {
+    let named = account_named(method, query, body);
+    let account = || -> Result<BoundAccount, Response> {
+        match &named {
+            Some(id) => crate::accounts::bound(data_root, id),
+            None if body["plan_id"].is_string() => Err(refuse(
+                409,
+                "FX_PLAN_EXPIRED",
+                "この注文の構えは切れています。もう一度構えてください",
+            )),
+            None => Err(invalid("account（QuantsDig の口座の番号）が要ります")),
+        }
+    };
+    let now = crate::clock::now_millis() as i64;
+    let log = |line: Value| crate::fx_view::fx_log(data_root, line);
+    Some(match (method, segments) {
+        ("POST", ["orders"]) => account().and_then(|account| {
+            let venue = HubVenue {
+                hub,
+                live,
+                provider: &account.provider,
+                data_root,
+            };
+            post(data_root, &account, &venue, body, now, &log)
+        }),
+        ("GET", ["orders"]) => account().and_then(|account| {
+            let venue = HubVenue {
+                hub,
+                live,
+                provider: &account.provider,
+                data_root,
+            };
+            orders(data_root, &account, &venue, query_of(query, "day"), now)
+        }),
+        ("GET", ["auto"]) => account()
+            .and_then(|account| auto::read(data_root, &account, query_of(query, "day"), now)),
+        ("GET", ["auto", "outcomes"]) => account().and_then(|account| {
+            let of = |key: &str| query_of(query, key);
+            auto::outcomes(data_root, &account, (of("from"), of("to")), of("pair"), now)
+        }),
+        ("GET", ["book"]) => account().and_then(|account| {
+            let of = |key: &str| query_of(query, key);
+            book::read(data_root, &account, (of("from"), of("to")), of("pair"), now)
+        }),
+        ("GET", ["positions"]) => account().and_then(|account| {
+            let venue = HubVenue {
+                hub,
+                live,
+                provider: &account.provider,
+                data_root,
+            };
+            held(data_root, &account, &venue, now)
+        }),
+        _ => return None,
+    })
+}
+
+/// A data root whose orders a worker looks at, the hub its accounts' providers are reached
+/// by, and how a person is told of a plan that stopped.
+pub(crate) type Looked<'a> = (
+    &'a Path,
+    &'a crate::provider_hub::Hub,
+    &'a dyn Fn(&str, &str),
+);
+
+/// One look of the worker: the next steps of the plans not through, of every account that has
+/// a ledger, of each data root of the Service (its own first, then the made-up pair's
+/// place). The worker sleeps only when none of them has a plan left open.
+pub(crate) fn look(desks: &[Looked<'_>], live: &crate::fx_live::FxLive) {
+    // The guards' terms are the real accounts': those of the Service's own data root.
+    if let Some((data_root, hub, tell)) = desks.first() {
+        guard_terms(data_root, hub, live, tell);
+    }
+    if !RUNNING.load(Ordering::SeqCst) {
+        return;
+    }
+    let wakes = WAKES.load(Ordering::SeqCst);
+    let mut still = false;
+    for (data_root, hub, tell) in desks {
+        still |= look_at(data_root, hub, live, tell);
+    }
+    // A press (or a plan found open again) since this look began keeps the worker looking:
+    // its plan was not in what the look read.
+    if !still {
+        let _work = lock(&WORK);
+        if WAKES.load(Ordering::SeqCst) == wakes {
+            RUNNING.store(false, Ordering::SeqCst);
+        }
+    }
+}
+
+/// The look at one data root; whether it is to be looked at again.
+fn look_at(
+    data_root: &Path,
+    hub: &crate::provider_hub::Hub,
+    live: &crate::fx_live::FxLive,
+    tell: &dyn Fn(&str, &str),
+) -> bool {
+    let Ok(accounts) = qrp_strategy::live::AccountStore::new(data_root).list() else {
+        return true;
+    };
+    let mut still = false;
+    for account in accounts {
+        let qrp_strategy::live::Account::Bound(account) = account else {
+            continue;
+        };
+        if !Ledger::new(data_root, &account.account_id).dir.is_dir() {
+            continue;
+        }
+        let venue = HubVenue {
+            hub,
+            live,
+            provider: &account.provider,
+            data_root,
+        };
+        let now = crate::clock::now_millis() as i64;
+        let stopped = std::cell::Cell::new(false);
+        let log = |line: Value| {
+            stopped.set(stopped.get() || line["event"] == "fx_plan_stopped");
+            crate::fx_view::fx_log(data_root, line);
+        };
+        // A look that failed (the ledger not written, the provider not reached) is made again.
+        still |= tick(data_root, &account, &venue, now, &log).unwrap_or(true);
+        // Once for a plan: its stop is written in the ledger, and a stopped plan is not
+        // looked at again. No pair, price or size goes out with it.
+        if stopped.get() {
+            tell(STOPPED_SUBJECT, STOPPED_TEXT);
+        }
+    }
+    still
+}
+
+/// When the guards' terms are next looked at (UTC ms), and what the person was told since the
+/// Service started (account, position and stage; emptied when it has grown past any use).
+static GUARD_LOOK_AT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+static GUARD_TOLD: Mutex<std::collections::BTreeSet<String>> =
+    Mutex::new(std::collections::BTreeSet::new());
+const GUARD_LOOK_EVERY_MS: i64 = 3_600_000;
+const GUARD_TOLD_MOST: usize = 4_096;
+
+const GUARD_SUBJECT: &str = "QuantsDig 為替の建玉の損切りを確かめてください";
+const GUARD_SOON_TEXT: &str = "為替の建玉に、損切り・利確の注文が会社の期限でまもなく取り消されるものがあります。QuantsDig を動かしている機械の画面で建玉を確かめ、期限の前に付け直してください。";
+const GUARD_EXPIRED_TEXT: &str = "為替の建玉に、損切り・利確の注文が会社の期限で取り消されたものがあります。いま損切りがありません。QuantsDig を動かしている機械の画面で建玉を確かめてください。";
+
+/// The stages of `rows` (the positions of [`held`]) not told yet: each position's is told
+/// once a stage, and marked in `told`.
+fn guard_news(
+    account: &str,
+    rows: &[Value],
+    told: &mut std::collections::BTreeSet<String>,
+) -> Vec<String> {
+    if told.len() > GUARD_TOLD_MOST {
+        told.clear();
+    }
+    rows.iter()
+        .filter_map(|row| {
+            let stage = row["guard_term"].as_str()?;
+            told.insert(format!("{account}/{}/{stage}", row["position"].as_str()?))
+                .then(|| stage.to_owned())
+        })
+        .collect()
+}
+
+/// Once an hour, with nobody at the screen: reads the positions of every account that has a
+/// ledger and tells the person of a guard whose term at the broker is near or past. It only
+/// reads (the positions, the resting orders' records); nothing is ordered, and what is told
+/// has no pair, price or size.
+fn guard_terms(
+    data_root: &Path,
+    hub: &crate::provider_hub::Hub,
+    live: &crate::fx_live::FxLive,
+    tell: &dyn Fn(&str, &str),
+) {
+    let now = crate::clock::now_millis() as i64;
+    if now < GUARD_LOOK_AT.load(Ordering::SeqCst) {
+        return;
+    }
+    GUARD_LOOK_AT.store(now + GUARD_LOOK_EVERY_MS, Ordering::SeqCst);
+    let Ok(accounts) = qrp_strategy::live::AccountStore::new(data_root).list() else {
+        return;
+    };
+    for account in accounts {
+        let qrp_strategy::live::Account::Bound(account) = account else {
+            continue;
+        };
+        if !Ledger::new(data_root, &account.account_id).dir.is_dir() {
+            continue;
+        }
+        let venue = HubVenue {
+            hub,
+            live,
+            provider: &account.provider,
+            data_root,
+        };
+        // A provider not reached now is asked again in an hour.
+        let Ok(answer) = held(data_root, &account, &venue, now) else {
+            continue;
+        };
+        let Ok(answer) = serde_json::from_slice::<Value>(&answer.body) else {
+            continue;
+        };
+        let rows = answer["positions"].as_array().cloned().unwrap_or_default();
+        let news = guard_news(&account.account_id, &rows, &mut lock(&GUARD_TOLD));
+        if news.iter().any(|stage| stage == "EXPIRED") {
+            tell(GUARD_SUBJECT, GUARD_EXPIRED_TEXT);
+        }
+        if news.iter().any(|stage| stage != "EXPIRED") {
+            tell(GUARD_SUBJECT, GUARD_SOON_TEXT);
+        }
+        for stage in news {
+            crate::fx_view::fx_log(
+                data_root,
+                json!({"event": "fx_guard_term", "account": account.account_id, "stage": stage}),
+            );
+        }
+    }
+}
+
+#[path = "fx_auto.rs"]
+pub(crate) mod auto;
+
+#[path = "fx_book.rs"]
+mod book;
+
+#[cfg(test)]
+#[path = "fx_orders_tests.rs"]
+mod tests;

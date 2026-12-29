@@ -1,0 +1,51 @@
+[package]
+name = "qrp-cli"
+version = "0.1.0"
+edition.workspace = true
+default-run = "quantsdig"
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "quantsdig"
+path = "src/main.rs"
+
+# The command's name before 2026-11-30: runs `quantsdig` beside it (docs/spec/runtime.md §0).
+[[bin]]
+name = "qrp"
+path = "src/alias.rs"
+
+[dependencies]
+lettre = { version = "0.11.23", default-features = false, features = ["smtp-transport", "builder", "rustls", "ring", "webpki-roots"] }
+qrp-data = { path = "../qrp-data" }
+qrp-dsl = { path = "../qrp-dsl" }
+qrp-engine = { path = "../qrp-engine" }
+qrp-feature = { path = "../qrp-feature" }
+qrp-provider = { path = "../qrp-provider" }
+qrp-qql = { path = "../qrp-qql" }
+qrp-strategy = { path = "../qrp-strategy" }
+qrp-synth-fx = { path = "../qrp-synth-fx" }
+resvg = { version = "0.45", default-features = false, features = ["text", "system-fonts", "memmap-fonts"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.10"
+thiserror = "2.0"
+ureq = { version = "3.4.2", default-features = false, features = ["rustls"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_Power", "Win32_System_SystemServices", "Win32_System_Threading"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[features]
+# The older direct moomoo read of an account saved before providers (accounts/direct.rs).
+# Off in a dist for other people (runtime.md 1.1); `scripts/make-dist.sh --direct-read`
+# builds with it.
+direct-read = []
+# The build that is handed out to other people keeps the features of docs/release/shut.json shut
+# (shut.rs). `scripts/make-dist.sh --handed-out` builds with it; `--with-demo` implies it.
+handed-out = []

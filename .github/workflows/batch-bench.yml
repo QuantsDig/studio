@@ -1,0 +1,36 @@
+name: batch-bench
+
+# The batch bench (crates/qrp-cli/examples/batch_bench.rs, verification.md 3.5) as a Windows exe, kept as a
+# build artifact, to be run by hand on a Windows machine against a copy of its own Data Plane
+# (`--root <home>\data`). It runs only by hand, on GitHub's Windows runner (windows-latest).
+on:
+  workflow_dispatch:
+
+# The token of this workflow only reads the repository (it checks out and builds; the artifacts it keeps need no
+# permission). Without this line the token has the repository's default, which may be read and write.
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - name: Install the pinned toolchain
+        run: rustup toolchain install
+      - name: build the bench
+        run: cargo build --release --locked -p qrp-cli --example batch_bench
+      - name: gather
+        run: |
+          $out = 'batch-bench-out'
+          if (Test-Path -LiteralPath $out) { Remove-Item -LiteralPath $out -Recurse -Force }
+          New-Item -ItemType Directory -Path $out | Out-Null
+          Copy-Item target/release/examples/batch_bench.exe $out
+          (Get-FileHash "$out/batch_bench.exe" -Algorithm SHA256).Hash | Out-File "$out/SHA256.txt" -Encoding ascii
+          git rev-parse HEAD | Out-File "$out/COMMIT.txt" -Encoding ascii
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: qrp-batch-bench-windows
+          path: batch-bench-out
+          if-no-files-found: error

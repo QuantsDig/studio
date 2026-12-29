@@ -1,0 +1,6 @@
+{
+  "name": "macd_hist",
+  "description": "MACDヒストグラム(MACD線-シグナル線)",
+  "purpose": "MACD線とシグナル線の差。既定は12・26・9",
+  "source": "$Short:12\n$Long:26\n$Signal:9\ninput primary s: equity_bar\n\n((ema(s.adj_close,$Short,start=first)-ema(s.adj_close,$Long,start=first))-ema(ema(s.adj_close,$Short,start=first)-ema(s.adj_close,$Long,start=first),$Signal,start=first))*s.close/s.adj_close"
+}

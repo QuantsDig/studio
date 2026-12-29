@@ -1,0 +1,6 @@
+{
+  "name": "ema_n",
+  "description": "指数移動平均(EMA、データの先頭から)",
+  "purpose": "価格軸に重ねる線。既定は12日。start=first でデータの先頭から再帰",
+  "source": "$Span:12\ninput primary s: equity_bar\n\nema(s.adj_close,$Span,start=first)*s.close/s.adj_close"
+}

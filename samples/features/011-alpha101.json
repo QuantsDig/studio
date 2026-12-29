@@ -1,0 +1,6 @@
+{
+  "name": "alpha101",
+  "description": "Alpha#101",
+  "purpose": "定番の式（Alpha#101）。その日の値幅に対する始値から終値への動き。出典: Z. Kakushadze 「101 Formulaic Alphas」 Wilmott 2016年84号（式は DSL で書いた記述）",
+  "source": "input primary s: equity_bar\n\n(s.close-s.open)/((s.high-s.low)+0.001)"
+}

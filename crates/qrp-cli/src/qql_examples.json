@@ -1,0 +1,1160 @@
+{
+  "how_to_answer": "Send one query to qql_run. Reply to the user with the result's `page_url` (this run's result page: it draws the charts from the saved result and does not change when the query runs again), the query_id and 2-3 numbers that answer the question. Do not paste the rows. To try a variant, edit the example's `query` and run it again. Every run is kept in the history. To compare variants of a Strategy write them in one query with vary, not one call each.",
+  "which_query": "This is a guide for choosing; no query is refused or labelled for being the other kind. (1) To adjust an Entry or an Exit (its conditions, thresholds, stop widths, hold limits), use `instruments` and put the variants in `variants` with a `baseline`. Each instrument runs alone with no cash or slot limit, so the effect of a change is not mixed with which instruments the cash and the slots happened to fit. Read it per instrument: the deepest unrealised loss of a position (`max_drawdown` in trade_list and trade_stats), the worst instruments, and `paired` (the same first buy under each variant). `grade` measures the Entry and the Exit apart. (2) A `portfolio` run (and the Strategy Preview's windows) is a backtest of one account and depends a lot on luck: the start date, and which instruments the cash and the slots happened to fit. Use it to check a Strategy that is already decided, and for the questions about slots (`max_positions`), cash, the minimum lots and the start date. Do not use it to decide which Entry or Exit is better. (3) Because luck matters, do not read one run or one best setting. Vary the parameters (`vary` with `grid`) and the start dates (`windows` with `step_sessions`) and read the distribution across them (`deflate: true` counts the trials). Show the user the spread, not the best run.",
+  "rules": "QQL is the only way to read the data. Do not read the Data Plane with your own scripts. `period` is the range of decision days. The dates in the examples are placeholders: before running one, set `period` (and `from` / `to`) inside the data range strategy_list returns (data.first to data.last). Look-back windows warm up from earlier data automatically, if the data has it: a period that begins too soon after data.first is refused with DSL_INSUFFICIENT_HISTORY, whose error gives `earliest_from` (the examples with a 250-day window need a start about a year after data.first). Values after the decision day exist only in `measure`, and `agg` is the only place that may read them. Windows count market days with a row. Use `s.adj_*` for returns and `s.close` for price levels. Parameters in `parameters` and `grid` are written without `$`. strategy_list gives a saved Strategy's id, versions, parameters and data range. strategy_check with help: true lists the DigScript functions. A `portfolio` names its Settings in the query, `settings` {target_gross_budget_jpy, minimum_purchasable_lots} (or {budget_follows_cash: true, minimum_purchasable_lots}), or in every run of a `vary` patch: they decide the computation, so there is no default and leaving them out is refused (QQL_SETTINGS_REQUIRED, which also says the Service's values to copy). The data settings are only the first value the screen offers in its fields.",
+  "exit_values": "Values in an Exit, by when they are fixed. (1) Fixed value: a literal or a parameter ($n): the same for every instrument and day. (2) Holding state `position.*` (entry_price, first_entry_price, high_since_entry, low_since_entry, close_high_since_entry, bars_held, lots, stage): changes while the position is held; readable only in `exit_held` and exit1 (not in `exit`, which also stops buying where nothing is held: write market conditions in `exit` and the conditions on the holding in `exit_held`), and only point-wise (for example + - * /, comparisons, & | !, abs, clip): never inside lag/rolling_*/cumulative_*. (3) Snapshot: `snapshot name = expr` in `declarations` evaluates expr (a market value) on the buy-decision day D and keeps that one number as position.snap.name until the sale. (4) Track: `track name = max(expr) [when cond]` (or min) in `declarations` is updated on every held day with expr (when cond is true and expr known) and keeps the highest (lowest) value as position.track.name, e.g. a stop line that is raised and never lowered; unknown until its first update (guard it with is_known). The expr and cond may read the market, position.* and snapshots, not other tracks. A Strategy has no `let`; a QQL `let` is a column of a search only. Timing: an Exit is judged on day D's close (`s.close` is D's close); the sale fills at the next session's open. A buy decided on D fills at D+1's open, and position.entry_price is that fill price. high_since_entry / low_since_entry are intraday highs/lows (not closes) from the fill day through D. Examples below were run in tests; qql_examples kind portfolio lists them.",
+  "examples": [
+    {
+      "name": "search_ic_quintiles",
+      "kind": "search",
+      "history_days": 380,
+      "purpose": "Does nearness to the 52-week high predict the 20-day excess return? Gives the IC and the quintile means, per year.",
+      "query": {
+        "kind": "search",
+        "period": {
+          "from": "2022-11-01",
+          "to": "2026-09-24"
+        },
+        "let": {
+          "near": "s.adj_close / rolling_max(s.adj_close, 250)"
+        },
+        "measure": {
+          "xr": "fwd_excess(20)"
+        },
+        "group_by": [
+          "bucket(near, 5)"
+        ],
+        "agg": {
+          "n": "count()",
+          "q": "daily_mean(xr)",
+          "ic": "rank_corr(near, xr)",
+          "t": "t_nonoverlap(rank_corr(near, xr), 20)"
+        },
+        "tables": [
+          {
+            "name": "by_year",
+            "group_by": [
+              "year(date)"
+            ],
+            "agg": {
+              "ic": "rank_corr(near, xr)",
+              "q": "daily_mean(xr)"
+            }
+          }
+        ]
+      },
+      "read": "Rows = the quintiles (1 = farthest from the high). q rising with the bucket and ic > 0 with |t| > 2 means the feature predicts. `tables.by_year` shows whether the effect holds every year. `ic` (rank_corr) is computed per day, the Spearman correlation between the two columns over the group's rows of that day that have both, and then averaged over the days: it is not one correlation over all the rows pooled, and `t_nonoverlap` takes the daily values every h-th day."
+    },
+    {
+      "name": "search_today_candidates",
+      "kind": "search",
+      "history_days": 380,
+      "purpose": "Lists the instruments that met a condition on the last days: detail rows, no measure.",
+      "query": {
+        "kind": "search",
+        "period": {
+          "from": "2026-09-01",
+          "to": "2026-09-24"
+        },
+        "universe": "in_budget",
+        "let": {
+          "near": "s.adj_close / rolling_max(s.adj_close, 250)",
+          "band": "(s.adj_close - rolling_mean(s.adj_close, 20)) / rolling_std(s.adj_close, 20)"
+        },
+        "where": "band > 2 & near >= 0.95",
+        "order_by": [
+          "near desc"
+        ],
+        "limit": 20
+      },
+      "read": "One row per (date, code). in_budget applies the Settings' buying rules: the budget's price cap and the minimum lots. A detail query cannot have a measure (QQL_LOOKAHEAD)."
+    },
+    {
+      "name": "search_by_market_regime",
+      "kind": "search",
+      "history_days": 100,
+      "purpose": "Does a feature work in both rising and falling markets? Uses regime() on a market-wide condition and compares with the cap-weighted market.",
+      "query": {
+        "kind": "search",
+        "period": {
+          "from": "2022-11-01",
+          "to": "2026-09-24"
+        },
+        "let": {
+          "mom": "pct_change(s.adj_close, 60)"
+        },
+        "measure": {
+          "r": "fwd_return(20)",
+          "m": "mkt_capw_return(20)"
+        },
+        "group_by": [
+          "regime(mean(pct_change(s.adj_close, 20)) > 0)",
+          "bucket(mom, 5)"
+        ],
+        "agg": {
+          "n": "count()",
+          "r": "daily_mean(r)",
+          "mkt": "daily_mean(m)",
+          "win": "win(r)"
+        }
+      },
+      "read": "regime(...) is true, false or null per day. mkt_capw_return stands in for TOPIX. Compare r with mkt inside each regime."
+    },
+    {
+      "name": "search_by_market_quantile",
+      "kind": "search",
+      "history_days": 400,
+      "purpose": "Does a feature work on the days the market is weak by its own past? Splits the days by where the market's 20-day return ranks in its last 250 days (no look-ahead), and by the instrument's sector's 20-day return.",
+      "query": {
+        "kind": "search",
+        "period": {
+          "from": "2023-06-01",
+          "to": "2026-09-24"
+        },
+        "inputs": "input primary s: equity_bar\ninput g: sector33",
+        "let": {
+          "mom": "pct_change(s.adj_close, 60)",
+          "sec20": "group_mean(pct_change(s.adj_close, 20), g)"
+        },
+        "measure": {
+          "r": "fwd_return(20)"
+        },
+        "group_by": [
+          "regime(rolling_rank(mean(pct_change(s.adj_close, 20)), 250) <= 0.2)",
+          "bucket(mom, 5)"
+        ],
+        "agg": {
+          "n": "count()",
+          "r": "daily_mean(r)",
+          "win": "win(r)"
+        },
+        "tables": [
+          {
+            "name": "by_sector_momentum",
+            "group_by": [
+              "bucket(sec20, 5)"
+            ],
+            "agg": {
+              "n": "count()",
+              "r": "daily_mean(r)"
+            }
+          }
+        ]
+      },
+      "read": "rolling_rank(m, 250) <= 0.2 is true on the days the market's value is in the bottom 20% of its last 250 days: only past days set the line, unlike quantiles of the whole period. A let of a group's value (group_mean(..., g)) gives each instrument its sector's value; bucket(sec20, 5) splits the rows by it. The 250-day rank needs about 270 sessions before the period's first day."
+    },
+    {
+      "name": "search_split_by_outcome",
+      "kind": "search",
+      "history_days": 100,
+      "purpose": "How do the rows split by what happened after the decision day (fast vs slow doublers)? A class decided by measures cannot be a group_by key (QQL_LOOKAHEAD); count and average each class inside agg instead.",
+      "query": {
+        "kind": "search",
+        "period": {
+          "from": "2022-11-01",
+          "to": "2025-09-24"
+        },
+        "let": {
+          "mom": "pct_change(s.adj_close, 60)"
+        },
+        "measure": {
+          "m3": "fwd_max_return(61)",
+          "m12": "fwd_max_return(245)",
+          "r": "fwd_return(245)"
+        },
+        "group_by": [
+          "bucket(mom, 5)"
+        ],
+        "agg": {
+          "n": "count()",
+          "fast": "mean(m12 >= 1 & m3 >= 0.5 * m12)",
+          "slow": "mean(m12 >= 1 & m3 < 0.5 * m12)",
+          "n_fast": "known(if(m12 >= 1 & m3 >= 0.5 * m12, r))",
+          "r_fast": "mean(if(m12 >= 1 & m3 >= 0.5 * m12, r))",
+          "r_slow": "mean(if(m12 >= 1 & m3 < 0.5 * m12, r))"
+        }
+      },
+      "read": "fast and slow are the shares of rows that doubled within a year, with at least half of the rise (fast) or less (slow) in the first 3 months. if(c, x) keeps x where c holds: r_fast is the mean 1-year return of the fast ones, n_fast their count. The class is read only in agg, so it never selects rows."
+    },
+    {
+      "name": "feature_compare",
+      "kind": "feature",
+      "history_days": 380,
+      "purpose": "Ranks several candidate features in one evaluation: IC, t and quintile means against fwd_excess(horizon), overall and per year.",
+      "query": {
+        "kind": "feature",
+        "period": {
+          "from": "2022-11-01",
+          "to": "2026-09-24"
+        },
+        "features": {
+          "near": "s.adj_close / rolling_max(s.adj_close, 250)",
+          "vol60": "rolling_std(pct_change(s.adj_close, 1), 60)",
+          "mom20": "pct_change(s.adj_close, 20)"
+        },
+        "horizon": 20,
+        "buckets": 5,
+        "by": [
+          "year(date)"
+        ]
+      },
+      "read": "The main table has ic_<f> and t_<f> per feature. `tables` has ic_by1 (per year) and q_<f> (the quintile means). `expanded` is the equivalent search. Edit it to go further."
+    },
+    {
+      "name": "search_matched_by_strata",
+      "kind": "search",
+      "history_days": 380,
+      "purpose": "Does a signal beat random rows of the same kind? sample_matched draws, per day, as many random rows as the signal has, within each stratum (here the fifth of the day's 60-day momentum), so the comparison is not just a size or momentum effect.",
+      "query": {
+        "kind": "search",
+        "period": {
+          "from": "2022-11-01",
+          "to": "2025-09-24"
+        },
+        "let": {
+          "mom": "pct_change(s.adj_close, 60)",
+          "near": "s.adj_close / rolling_max(s.adj_close, 250)"
+        },
+        "where": "near >= 0.95",
+        "measure": {
+          "r": "fwd_return(20)"
+        },
+        "sample_matched": {
+          "seeds": 20,
+          "seed": 0,
+          "by": [
+            "bucket(mom, 5)"
+          ]
+        },
+        "group_by": [
+          "stratum(1)"
+        ],
+        "agg": {
+          "n": "count()",
+          "r": "mean(r)",
+          "random": "matched(mean(r))",
+          "random_sd": "matched_sd(mean(r))"
+        }
+      },
+      "read": "One row per stratum (1 = lowest momentum). n is the signal's rows; random is the mean of the 20 draws' means from the same stratum, random_sd their spread: r far from random in units of random_sd is not a stratum effect. Drop group_by for the total over the strata. by takes up to 2 keys (regime, bucket, sector); the keys are computed over the day's whole universe, and pool(...) / daily_excess cannot be used with by."
+    },
+    {
+      "name": "search_bullish_divergence",
+      "kind": "search",
+      "purpose": "Valleys and the one before it (bullish divergence: the price makes a lower low but the oscillator a higher low). No function of its own: a valley is a day whose close, 3 sessions ago, was lower than the 3 sessions before it and not higher than the 3 after it (known only 3 sessions later, so no look-ahead; strict on the left so a flat bottom stands once), and value_when keeps the value at the last valley; the one before is the last valley's value read one day earlier.",
+      "query": {
+        "kind": "search",
+        "period": {
+          "from": "2023-06-01",
+          "to": "2025-09-24"
+        },
+        "let": {
+          "osc": "(s.adj_close - rolling_mean(s.adj_close, 20)) / rolling_std(s.adj_close, 20)",
+          "valley": "lag(s.adj_close, 3) < lag(rolling_min(s.adj_close, 3), 4) & lag(s.adj_close, 3) <= rolling_min(s.adj_close, 3)",
+          "low": "value_when(valley, lag(s.adj_close, 3), start=\"2024-01-02T00:00:00Z\")",
+          "low_before": "value_when(valley, lag(low, 1), start=\"2024-01-02T00:00:00Z\")",
+          "osc_at": "value_when(valley, lag(osc, 3), start=\"2024-01-02T00:00:00Z\")",
+          "osc_before": "value_when(valley, lag(osc_at, 1), start=\"2024-01-02T00:00:00Z\")",
+          "since": "bars_since(valley, start=\"2024-01-02T00:00:00Z\")"
+        },
+        "where": "since <= 5 & low < low_before & osc_at > osc_before",
+        "measure": {
+          "r": "fwd_return(20)",
+          "x": "fwd_excess(20)"
+        },
+        "agg": {
+          "n": "count()",
+          "days": "days()",
+          "r": "mean(r)",
+          "x": "mean(x)",
+          "win": "win(r)"
+        }
+      },
+      "read": "n rows had a valley in the last 5 sessions that is lower than the one before it while the oscillator's valley is higher. Compare r and x with the same query without the oscillator condition (or with sample_matched) before reading it as a signal. Peaks (bearish divergence) are the same with rolling_max and the inequalities reversed. 3 is the confirmation delay (it appears in lag and in the window of rolling_min; the 4 is that plus one)."
+    },
+    {
+      "name": "condition_vs_random",
+      "kind": "condition",
+      "history_days": 380,
+      "purpose": "Is an entry condition better than buying random instruments on the same days? Holds each row where the condition holds with a Strategy-style exit and with fixed horizons.",
+      "query": {
+        "kind": "condition",
+        "period": {
+          "from": "2022-11-01",
+          "to": "2026-09-24"
+        },
+        "screen": "s.adj_close / rolling_max(s.adj_close, 250) >= 0.95",
+        "condition": "s.adj_close > rolling_mean(s.adj_close, 20) + 2 * rolling_std(s.adj_close, 20) & lag(s.adj_close, 1) <= lag(rolling_mean(s.adj_close, 20) + 2 * rolling_std(s.adj_close, 20), 1)",
+        "exits": {
+          "t2": {
+            "declarations": "import primary jquants.equity.daily as s\nsnapshot mid = rolling_mean(s.adj_close, 20) * s.close / s.adj_close",
+            "exit1": "s.close >= position.entry_price * 3 - position.snap.mid * 2",
+            "exit_held": "position.stage == 0 & s.close < position.snap.mid | position.stage == 1 & s.close < rolling_mean(s.adj_close, 20) * s.close / s.adj_close | position.bars_held >= 39",
+            "horizon": 60
+          }
+        },
+        "horizons": [
+          20
+        ],
+        "seeds": 20
+      },
+      "read": "Per column (t2, r20, x20): m_mean, m_win and m_t of the condition rows, beside m_random (the same-day random rows of the screen) with m_random_p05 and m_random_p95. The condition adds value when m_mean is above m_random_p95."
+    },
+    {
+      "name": "search_entry_lit",
+      "kind": "search",
+      "history_days": 380,
+      "purpose": "What follows the days a Strategy's Entry lights up, by year, beside every other row of the same days: uses the Strategy's own Entry (its Filter and its score at or above its threshold) as a condition, without pasting its text. Exits are not involved.",
+      "query": {
+        "kind": "search",
+        "period": {
+          "from": "2022-11-01",
+          "to": "2026-09-24"
+        },
+        "entries": {
+          "s": {
+            "strategy": {
+              "definition": {
+                "script": "import primary jquants.equity.daily as s\n\nentry(s.adj_close / rolling_max(s.adj_close, 250) >= 0.95, score = rank(pct_change(s.adj_close, 20)), threshold = 0.8)\nexit_held(position.bars_held >= 20)\n"
+              }
+            }
+          }
+        },
+        "let": {
+          "lit": "entry_lit(s)"
+        },
+        "measure": {
+          "r10": "fwd_return(10)",
+          "x10": "fwd_excess(10)"
+        },
+        "group_by": [
+          "year(date)",
+          "regime(lit)"
+        ],
+        "agg": {
+          "n": "count()",
+          "r": "mean(r10)",
+          "x": "mean(x10)",
+          "d": "daily_mean(x10)"
+        }
+      },
+      "read": "`entry_lit(s)` is lit on the days the Strategy's Filter holds and its Entry score is at or above the threshold, as `instruments` grade.entry counts them (the same count with `where: \"entry_lit(s)\"`). Write it as a term of `where` (`where: \"entry_lit(s)\"` keeps the lit rows, `!entry_lit(s)` the others) or as a `let` that is the call alone, as here, to split every row by it: the regime(lit) = true rows are the Entry's days, the false rows are the rest of the universe on the same days. Compare x (mean excess) between the two. n counts rows, not independent trades: consecutive days of one instrument overlap. The Exit is not part of this query: use instruments for trades."
+    },
+    {
+      "name": "instruments_market_price_band",
+      "kind": "instruments",
+      "history_days": 380,
+      "purpose": "Judges an Entry and an Exit on each instrument alone (no cash, no slots), limited to the Prime and Standard markets and to instruments priced 500-5000 yen (the `markets` and `price` clauses of the import line). Hold the Entry fixed and change the Exit with `variants`, or the other way round.",
+      "query": {
+        "kind": "instruments",
+        "strategy": {
+          "definition": {
+            "script": "import primary jquants.equity.daily as s\nuniverse(market_in(111,112), price_min(500), price_max(5000))\n\nentry(s.adj_close / rolling_max(s.adj_close, 250) >= 0.95, score = rank(pct_change(s.adj_close, 20)), threshold = 0.8)\nexit_held(position.bars_held >= 20, s.close < position.entry_price * 0.93)\n"
+          }
+        },
+        "parameters": {},
+        "period": {
+          "from": "2022-11-01",
+          "to": "2026-09-24"
+        },
+        "commission_rate": 0,
+        "slippage_bps": 0
+      },
+      "read": "`markets 111,112 price 500..5000` limits the universe to Prime (111) and Standard (112) and to instruments whose unadjusted close of the decision day is 500 to 5000 yen (both ends included; `price 500..` or `price ..5000` is one-sided). rank counts only those instruments. The band is judged on the decision day's close (the price traded that day) and the fill is the next open, so a fill can fall a little outside it. An instrument that leaves the band is outside the universe that day, so it is never bought then; with re-entry the streak is cut, and it can be bought again when it is back in the band and the condition is lit. The population rule 8 (the price cap that comes from the budget) does not apply to instruments. Before the April 2022 market reorganization the codes 111-113 select nothing, so start the period in 2022-04 or later. Change the numbers, or drop a clause, to widen it."
+    },
+    {
+      "name": "instruments_reentry",
+      "kind": "instruments",
+      "history_days": 380,
+      "purpose": "Judges an Entry and an Exit on each instrument alone (no cash, no slots) and buys again each time the Entry lights up anew, so that the number of trades is large enough to compare Exits. Hold the Entry fixed and change the Exit with `variants`.",
+      "query": {
+        "kind": "instruments",
+        "strategy": {
+          "definition": {
+            "script": "import primary jquants.equity.daily as s\n\nentry(s.adj_close / rolling_max(s.adj_close, 250) >= 0.95, score = rank(pct_change(s.adj_close, 20)), threshold = 0.8)\nexit_held(position.bars_held >= 20, s.close < position.entry_price * 0.93)\n"
+          }
+        },
+        "parameters": {},
+        "period": {
+          "from": "2022-11-01",
+          "to": "2026-09-24"
+        },
+        "commission_rate": 0,
+        "slippage_bps": 0,
+        "reentry": true,
+        "grade": true
+      },
+      "read": "`reentry: true` buys once for each run of lit days, on its first day, and again when the Entry goes out and lights up anew, even while an earlier buy is still held (the trades of one instrument may overlap). Without it an instrument has one position and a lit day while it is held is ignored. The answer adds `entries`: `lit_days`, `continued_days` and `continued_share` (the lit days that only continued a run and were not bought), `max_open_seen` (the most trades of one instrument held at once) and `top10_share` (the share of all trades made by the ten most traded instruments: a high share means a few instruments dominate the result). A day outside the universe, a delisting notice, supervision or a day the Entry or Filter says no ends a run; a day that cannot be told, or has no price row, carries it. A run whose first-day buy did not happen is not bought on later days. `e` is the product of an instrument's trades, which is not an account that buys again in turn. It is refused with a fee table, the withheld tax or settings."
+    },
+    {
+      "name": "portfolio_windows",
+      "kind": "portfolio",
+      "history_days": 380,
+      "purpose": "How does a Strategy do over 1-year windows that start every month? Gives the distribution of the windows' returns, not one backtest. The Strategy is written in the query (an unsaved definition with the parameter `n`); to run a saved one, give {\"id\", \"version\"} from strategy_list and its own parameter names.",
+      "query": {
+        "kind": "portfolio",
+        "strategy": {
+          "definition": {
+            "script": "$n:20\nimport primary jquants.equity.daily as s\n\nentry(s.adj_close / rolling_max(s.adj_close, 250) >= 0.95, score = rank(pct_change(s.adj_close, $n)), threshold = 0.8)\nexit_held(position.bars_held >= $n, s.close < position.entry_price * 0.93)\n"
+          }
+        },
+        "parameters": {
+          "n": 20
+        },
+        "period": {
+          "from": "2022-11-01",
+          "to": "2026-09-24"
+        },
+        "windows": {
+          "sessions": 245
+        },
+        "initial_cash": 1000000,
+        "settings": {
+          "target_gross_budget_jpy": 1000000,
+          "minimum_purchasable_lots": 1
+        },
+        "vary": [
+          {
+            "name": "slots",
+            "patches": {
+              "slots": {
+                "max_positions": 10
+              }
+            }
+          }
+        ],
+        "commission_rate": 0,
+        "slippage_bps": 0
+      },
+      "read": "groups[0].metrics.total_return has the median, p05 and p95 over the windows, and metrics.beats the share of windows above mkt_capw and budget_capw. select: [\"rows\"] adds one line per window. Add \"step_sessions\": 5 to windows for windows starting every 5 sessions (heavier); they overlap, so they are not independent tests. sessions count trading sessions: 245 is about one year."
+    },
+    {
+      "name": "instruments_comparison_table",
+      "kind": "instruments",
+      "history_days": 380,
+      "purpose": "One row of numbers to set strategies side by side: the per-day return beside the expectation of buying at random on the same days over the whole period, the years in which it is above the expectation (and the worst year), the 5th percentile and the share of trades at -10% or worse, the number of independent samples (buy months, instruments) and the holding days and trade count. Run it once per strategy and set the rows beside each other; it ranks nothing and labels nothing.",
+      "query": {
+        "kind": "instruments",
+        "strategy": {
+          "definition": {
+            "script": "import primary jquants.equity.daily as s\n\nentry(s.adj_close / rolling_max(s.adj_close, 250) >= 0.95, score = rank(pct_change(s.adj_close, 20)), threshold = 0.8)\nexit_held(position.bars_held >= 20, s.close < position.entry_price * 0.93)\n"
+          }
+        },
+        "parameters": {},
+        "period": {
+          "from": "2022-11-01",
+          "to": "2026-09-24"
+        },
+        "commission_rate": 0,
+        "slippage_bps": 0,
+        "expected": true,
+        "trade_stats": {
+          "group_by": [
+            "buy_year"
+          ],
+          "agg": {
+            "n": "count",
+            "pd": "per_day",
+            "p05": "quantile(return, 0.05)",
+            "lost10": "share(return <= -0.1)",
+            "months": "distinct(buy_month)",
+            "names": "distinct(instrument_id)",
+            "days": "mean(sessions)"
+          },
+          "across": {
+            "years_above": "positive(pd)",
+            "years_below": "negative(pd)",
+            "worst_year": "min(pd)",
+            "years": "known(pd)"
+          }
+        }
+      },
+      "read": "Read the table of years for the figures per year, `trade_stats.across` for the figures over the years of the strategy (`years_above`: years with a per-day return above 0, `worst_year`: the lowest), and `trade_stats.vs_expected.across` for the same over the years' `difference` from the expectation (`value`; `groups` is the number of years that have a difference, `unknown` the others). The expectation is the mean over all the ways to pick the same number of candidates on each day the strategy bought (every candidate, weighted), with the same Exit: it has no draw and no seed, so the same query gives the same numbers, and it carries the period's own tailwind. `months` and `names` are the numbers of different buy months and instruments in a year: the fewer, the fewer independent samples the year's figures rest on. `expected` (the whole period) is in `expected.summary`. No label or threshold is given."
+    },
+    {
+      "name": "portfolio_compare_conditions",
+      "kind": "portfolio",
+      "history_days": 60,
+      "purpose": "Does a condition improve a Strategy? Compares the Strategy with the condition added at several values, each averaged over random seeds of the buying order, against the base, by part of the period and by the year a window starts, all in one query. Pass explain: true first to see the plan.",
+      "query": {
+        "kind": "portfolio",
+        "strategy": {
+          "definition": {
+            "script": "$seed:1\nimport primary jquants.equity.daily as s\n\nentry(s.adj_close > rolling_max(s.adj_close, 20) * 0.98, score = random($seed), threshold = 0)\nexit(s.adj_close < lag(rolling_min(s.adj_close, 10), 1))\n"
+          }
+        },
+        "parameters": {
+          "seed": 1
+        },
+        "period": {
+          "from": "2023-01-04",
+          "to": "2026-09-24"
+        },
+        "windows": {
+          "sessions": 245,
+          "step_sessions": 10
+        },
+        "initial_cash": 1000000,
+        "settings": {
+          "target_gross_budget_jpy": 1000000,
+          "minimum_purchasable_lots": 1
+        },
+        "commission_rate": 0.0,
+        "slippage_bps": 10,
+        "split": {
+          "at": "2025-07-01"
+        },
+        "vary": [
+          {
+            "name": "band",
+            "patches": {
+              "none": {},
+              "top20": {
+                "entry_add": [
+                  "rank(s.market_cap) >= 0.8"
+                ]
+              },
+              "top30": {
+                "entry_add": [
+                  "rank(s.market_cap) >= 0.7"
+                ]
+              }
+            }
+          },
+          {
+            "name": "seed",
+            "parameter": "seed",
+            "values": [
+              1,
+              2,
+              3,
+              4,
+              5
+            ]
+          },
+          {
+            "name": "slots",
+            "patches": {
+              "slots": {
+                "max_positions": 10
+              }
+            }
+          }
+        ],
+        "average": [
+          "seed"
+        ],
+        "baseline": {
+          "band": "none",
+          "slots": "slots"
+        },
+        "by": [
+          "part",
+          "start_year"
+        ],
+        "select": [
+          "total_return.median",
+          "total_return.p05",
+          "beats.mkt_capw_return"
+        ]
+      },
+      "read": "One group per band. metrics has the means over the seeds, total_return.median_range the seeds' lowest and highest median, and diff the difference from the baseline: median_of_differences (window by window), difference_of_medians, beats_baseline. by.part and by.start_year have the same per part and per year a window starts. A group with a refused run has refused with the reason and null metrics."
+    },
+    {
+      "name": "portfolio_grid_split",
+      "kind": "portfolio",
+      "history_days": 380,
+      "purpose": "Is a parameter value fitted to the past? Varies the parameter n and compares the windows before and after a split date. The Strategy is written in the query (an unsaved definition with the parameter `n`); to run a saved one, give {\"id\", \"version\"} from strategy_list and its own parameter names.",
+      "query": {
+        "kind": "portfolio",
+        "strategy": {
+          "definition": {
+            "script": "$n:20\nimport primary jquants.equity.daily as s\n\nentry(s.adj_close / rolling_max(s.adj_close, 250) >= 0.95, score = rank(pct_change(s.adj_close, $n)), threshold = 0.8)\nexit_held(position.bars_held >= $n, s.close < position.entry_price * 0.93)\n"
+          }
+        },
+        "parameters": {
+          "n": 20
+        },
+        "period": {
+          "from": "2022-11-01",
+          "to": "2026-09-24"
+        },
+        "windows": {
+          "sessions": 245,
+          "step_sessions": 5
+        },
+        "initial_cash": 1000000,
+        "settings": {
+          "target_gross_budget_jpy": 1000000,
+          "minimum_purchasable_lots": 1
+        },
+        "commission_rate": 0,
+        "slippage_bps": 0,
+        "split": {
+          "at": "2025-07-01"
+        },
+        "vary": [
+          {
+            "name": "n",
+            "parameter": "n",
+            "values": [
+              10,
+              15,
+              20,
+              30,
+              40
+            ]
+          },
+          {
+            "name": "slots",
+            "patches": {
+              "slots": {
+                "max_positions": 10
+              }
+            }
+          }
+        ],
+        "baseline": {
+          "n": 20,
+          "slots": "slots"
+        },
+        "by": [
+          "part"
+        ],
+        "select": [
+          "total_return.median",
+          "total_return.p05",
+          "split"
+        ]
+      },
+      "read": "split.rank_corr_medians is the Spearman between the runs' medians before and after the split (near 1 = stable). split.best_in_learn.test_place is where the best earlier value ranks later (null when it has no result in the later part). groups[].by.part has each part's metrics and diff against the baseline. A good value sits on a plateau with its neighbours, not on a lone peak."
+    },
+    {
+      "name": "portfolio_sell_reasons_axes",
+      "kind": "portfolio",
+      "history_days": 380,
+      "purpose": "Why does a Strategy sell, and how do the minimum lots and the position limit change the result? Gives the sell reasons with the Settings and the limit as axes of one query. The Strategy is written in the query (an unsaved definition with the parameter `n`); to run a saved one, give {\"id\", \"version\"} from strategy_list and its own parameter names.",
+      "query": {
+        "kind": "portfolio",
+        "strategy": {
+          "definition": {
+            "script": "$n:20\nimport primary jquants.equity.daily as s\n\nentry(s.adj_close / rolling_max(s.adj_close, 250) >= 0.95, score = rank(pct_change(s.adj_close, $n)), threshold = 0.8)\nexit_held(position.bars_held >= $n, s.close < position.entry_price * 0.93)\n"
+          }
+        },
+        "parameters": {
+          "n": 20
+        },
+        "period": {
+          "from": "2022-11-01",
+          "to": "2026-09-24"
+        },
+        "windows": {
+          "sessions": 245
+        },
+        "initial_cash": 1000000,
+        "commission_rate": 0,
+        "slippage_bps": 0,
+        "vary": [
+          {
+            "name": "lots",
+            "patches": {
+              "lots3": {
+                "settings": {
+                  "target_gross_budget_jpy": 1000000,
+                  "minimum_purchasable_lots": 3
+                }
+              },
+              "lots5": {
+                "settings": {
+                  "target_gross_budget_jpy": 1000000,
+                  "minimum_purchasable_lots": 5
+                }
+              }
+            }
+          },
+          {
+            "name": "limit",
+            "patches": {
+              "limit08": {
+                "max_positions": 8
+              },
+              "limit10": {
+                "max_positions": 10
+              }
+            }
+          }
+        ],
+        "select": [
+          "total_return.median",
+          "runs"
+        ]
+      },
+      "read": "One run per Settings x limit. runs[].sell_reasons has, per reason (each top-level | operand of the Exit, and exit1), the sells, trade_win_rate and mean_trade_return."
+    },
+    {
+      "name": "portfolio_inline_definition",
+      "kind": "portfolio",
+      "history_days": 380,
+      "purpose": "Tries an unsaved Strategy: the definition as strategy_check takes it.",
+      "query": {
+        "kind": "portfolio",
+        "strategy": {
+          "definition": {
+            "script": "$n:20\nimport primary jquants.equity.daily as s\n\nentry(s.adj_close / rolling_max(s.adj_close, 250) >= 0.95, score = rank(pct_change(s.adj_close, $n)), threshold = 0.8)\nexit_held(position.bars_held >= $n, s.close < position.entry_price * 0.93)\n"
+          }
+        },
+        "parameters": {
+          "n": 20
+        },
+        "period": {
+          "from": "2022-11-01",
+          "to": "2026-09-24"
+        },
+        "windows": {
+          "sessions": 245
+        },
+        "initial_cash": 1000000,
+        "settings": {
+          "target_gross_budget_jpy": 1000000,
+          "minimum_purchasable_lots": 1
+        },
+        "vary": [
+          {
+            "name": "slots",
+            "patches": {
+              "slots": {
+                "max_positions": 10
+              }
+            }
+          }
+        ],
+        "commission_rate": 0,
+        "slippage_bps": 0
+      },
+      "read": "Check the definition with strategy_check first. Save it with strategy_save, after the user approves, once it is worth keeping."
+    },
+    {
+      "name": "portfolio_exit_fixed_stop",
+      "kind": "portfolio",
+      "history_days": 380,
+      "purpose": "Exit with a stop line fixed at the low of the buy-decision day (a snapshot) and a 20-session time limit.",
+      "query": {
+        "kind": "portfolio",
+        "strategy": {
+          "definition": {
+            "script": "import primary jquants.equity.daily as s\nsnapshot stop = s.low\n\nentry(s.adj_close / rolling_max(s.adj_close, 250) >= 0.95, score = rank(pct_change(s.adj_close, 20)), threshold = 0.8)\nexit_held(s.close < position.snap.stop, position.bars_held >= 20)\n"
+          }
+        },
+        "parameters": {},
+        "period": {
+          "from": "2022-11-01",
+          "to": "2026-09-24"
+        },
+        "windows": {
+          "sessions": 245
+        },
+        "initial_cash": 1000000,
+        "settings": {
+          "target_gross_budget_jpy": 1000000,
+          "minimum_purchasable_lots": 1
+        },
+        "vary": [
+          {
+            "name": "slots",
+            "patches": {
+              "slots": {
+                "max_positions": 10
+              }
+            }
+          }
+        ],
+        "commission_rate": 0,
+        "slippage_bps": 0,
+        "select": [
+          "total_return.median",
+          "runs"
+        ]
+      },
+      "read": "`snapshot stop = s.low` takes the decision day D's intraday low once (the fill is D+1's open) and keeps it as position.snap.stop for the whole holding. The Exit compares each day's CLOSE with it; an intraday dip below the line that closes above it does not sell. A close below it sells at the next open."
+    },
+    {
+      "name": "portfolio_exit_breakeven_stop",
+      "kind": "portfolio",
+      "history_days": 380,
+      "purpose": "Exit that remembers a breakout and then moves the stop to the entry price (a break-even stop).",
+      "query": {
+        "kind": "portfolio",
+        "strategy": {
+          "definition": {
+            "script": "import primary jquants.equity.daily as s\nsnapshot line = rolling_max(s.high, 10)\nsnapshot stop = s.low\n\nentry(s.adj_close / rolling_max(s.adj_close, 250) >= 0.95, score = rank(pct_change(s.adj_close, 20)), threshold = 0.8)\nexit_held(s.close < position.snap.stop, (position.high_since_entry > position.snap.line & s.close <= position.entry_price), position.bars_held >= 40)\n"
+          }
+        },
+        "parameters": {},
+        "period": {
+          "from": "2022-11-01",
+          "to": "2026-09-24"
+        },
+        "windows": {
+          "sessions": 245
+        },
+        "initial_cash": 1000000,
+        "settings": {
+          "target_gross_budget_jpy": 1000000,
+          "minimum_purchasable_lots": 1
+        },
+        "vary": [
+          {
+            "name": "slots",
+            "patches": {
+              "slots": {
+                "max_positions": 10
+              }
+            }
+          }
+        ],
+        "commission_rate": 0,
+        "slippage_bps": 0,
+        "select": [
+          "total_return.median",
+          "runs"
+        ]
+      },
+      "read": "The breakout is remembered by `position.high_since_entry > position.snap.line`: line is the 10-session intraday high on the decision day D, high_since_entry the highest INTRADAY high from the fill day to today, so one intraday poke above the line arms the break-even stop even if no close was above it (a close-based memory needs a different feature). Before the breakout the snapshot stop applies; after it, a close at or below entry_price (the fill price, slippage included) sells at the next open. sell_reasons splits the sells by the three `|` terms."
+    },
+    {
+      "name": "portfolio_exit_trailing_from_high",
+      "kind": "portfolio",
+      "history_days": 380,
+      "purpose": "Exit that sells when the close falls 10% below the highest intraday high since the entry (a line that never goes down).",
+      "query": {
+        "kind": "portfolio",
+        "strategy": {
+          "definition": {
+            "script": "import primary jquants.equity.daily as s\n\nentry(s.adj_close / rolling_max(s.adj_close, 250) >= 0.95, score = rank(pct_change(s.adj_close, 20)), threshold = 0.8)\nexit_held(s.close <= position.high_since_entry * 0.9, position.bars_held >= 60)\n"
+          }
+        },
+        "parameters": {},
+        "period": {
+          "from": "2022-11-01",
+          "to": "2026-09-24"
+        },
+        "windows": {
+          "sessions": 245
+        },
+        "initial_cash": 1000000,
+        "settings": {
+          "target_gross_budget_jpy": 1000000,
+          "minimum_purchasable_lots": 1
+        },
+        "vary": [
+          {
+            "name": "slots",
+            "patches": {
+              "slots": {
+                "max_positions": 10
+              }
+            }
+          }
+        ],
+        "commission_rate": 0,
+        "slippage_bps": 0,
+        "select": [
+          "total_return.median",
+          "runs"
+        ]
+      },
+      "read": "position.high_since_entry only rises, so the line high_since_entry * 0.9 never falls. It uses the intraday high, not the highest close; the sale is judged on today's close and fills at the next open."
+    },
+    {
+      "name": "portfolio_exit_ratchet_floor",
+      "kind": "portfolio",
+      "history_days": 380,
+      "purpose": "Exit that, once a close has broken the buy-decision day's 10-session high, raises a stop line to the highest 10-session low seen since and never lowers it (a `track`).",
+      "query": {
+        "kind": "portfolio",
+        "strategy": {
+          "definition": {
+            "script": "import primary jquants.equity.daily as s\nsnapshot line = rolling_max(s.high, 10)\nsnapshot stop = s.low\ntrack floor = max(rolling_min(s.low, 10)) when position.close_high_since_entry > position.snap.line\n\nentry(s.adj_close / rolling_max(s.adj_close, 250) >= 0.95, score = rank(pct_change(s.adj_close, 20)), threshold = 0.8)\nexit_held(s.close < position.snap.stop, (is_known(position.track.floor) & s.close < position.track.floor), position.bars_held >= 60)\n"
+          }
+        },
+        "parameters": {},
+        "period": {
+          "from": "2022-11-01",
+          "to": "2026-09-24"
+        },
+        "windows": {
+          "sessions": 245
+        },
+        "initial_cash": 1000000,
+        "settings": {
+          "target_gross_budget_jpy": 1000000,
+          "minimum_purchasable_lots": 1
+        },
+        "vary": [
+          {
+            "name": "slots",
+            "patches": {
+              "slots": {
+                "max_positions": 10
+              }
+            }
+          }
+        ],
+        "commission_rate": 0,
+        "slippage_bps": 0,
+        "select": [
+          "total_return.median",
+          "runs"
+        ]
+      },
+      "read": "`close_high_since_entry` (the highest CLOSE since the fill, today included) remembers the breakout of `position.snap.line` (the 10-session intraday high on the decision day D). `track floor = max(X) when C` is updated every held day after the fill: when C is true (and X known) the kept value becomes max(kept, X); otherwise it stays. It is unknown (`is_known` false) until the first update, hence the `is_known(..) &` guard: an unknown Exit term would otherwise count as an unknown cell. Before the breakout the snapshot stop (the low of D) applies. The track is read like a snapshot (`position.track.floor`) and restated by splits when it is a price."
+    },
+    {
+      "name": "portfolio_random_entry_seeds",
+      "kind": "portfolio",
+      "purpose": "How good is an entry compared with a random one? Runs the same exit with a random entry for several seeds (`random($seed)` is a fixed value of the seed, the instrument and the day, in [0, 1); the threshold 0.98 takes about 2% of the candidates a day), as the axis `seed` of vary, averaged. Run your own Strategy over the same period and windows, then place its window results in the random runs'. Windows × seeds must stay within 1000 runs: on the period as written (nearly four years), windows every 10 sessions give 71 windows × 8 seeds = 568 (every 5 sessions would give 142 × 8 = 1136, over the limit).",
+      "query": {
+        "kind": "portfolio",
+        "strategy": {
+          "definition": {
+            "script": "$seed:1\nimport primary jquants.equity.daily as s\n\nentry(score = random($seed), threshold = 0.98)\nexit_held(position.bars_held >= 20, s.close < position.entry_price * 0.93)\n"
+          }
+        },
+        "parameters": {
+          "seed": 1
+        },
+        "period": {
+          "from": "2022-11-01",
+          "to": "2026-09-24"
+        },
+        "windows": {
+          "sessions": 245,
+          "step_sessions": 10
+        },
+        "initial_cash": 1000000,
+        "settings": {
+          "target_gross_budget_jpy": 1000000,
+          "minimum_purchasable_lots": 1
+        },
+        "commission_rate": 0,
+        "slippage_bps": 0,
+        "vary": [
+          {
+            "name": "seed",
+            "parameter": "seed",
+            "values": [
+              1,
+              2,
+              3,
+              4,
+              5,
+              6,
+              7,
+              8
+            ]
+          },
+          {
+            "name": "slots",
+            "patches": {
+              "slots": {
+                "max_positions": 10
+              }
+            }
+          }
+        ],
+        "average": [
+          "seed"
+        ],
+        "select": [
+          "total_return.median",
+          "total_return.p05",
+          "rows"
+        ]
+      },
+      "read": "Per window, the random runs (one per seed) are a distribution of the return; the percentile of your Strategy's return in it tells how much of it a random entry also gives. 8 seeds give a coarse percentile (vary takes up to 64). groups[0].metrics.total_return.median_range is the seeds' lowest and highest median: a difference smaller than that is not a finding. (the seeds give different entries)."
+    },
+    {
+      "name": "fx_search_breakout_forward",
+      "kind": "fx_search",
+      "purpose": "FX, before writing a rule: on the 1-hour bars that close above the highest high of the 20 bars before, what is the move of the next 24 bars for a long, bought at the ASK and sold at the BID? Per year.",
+      "query": {
+        "kind": "fx_search",
+        "asset": "gmo.fx.usdjpy.m1",
+        "frame": "h1",
+        "from": "2023-11-06",
+        "to": "2026-11-28",
+        "let": {
+          "hh": "lag(rolling_max(m.high, 20), 1)"
+        },
+        "where": "m.close > hh & (m.minute_of_day >= 540 | m.minute_of_day < 285)",
+        "measure": {
+          "f": "fwd_return(24, long)"
+        },
+        "group_by": [
+          "year(date)"
+        ],
+        "agg": {
+          "n": "count()",
+          "f": "mean(f)"
+        }
+      },
+      "read": "Rows = years. n is the number of bars the condition held on, f the mean forward return of a long: fwd_return(h, long) buys at the open ASK of the next bar and sells at the close BID of bar t+h, so the spread is paid; slippage and a commission are not (fwd_return(h) without a side is the mid price, no costs). A first look only: a rule worth a trial keeps its sign across the years; then write it as an fx_trial, which has the exits, the slippage and the commission."
+    },
+    {
+      "name": "fx_trial_rsi_pullback",
+      "kind": "fx_trial",
+      "purpose": "FX: one rule on one pair, with costs. An RSI pullback in the direction of the 200-bar EMA on 4-hour bars, entered only 9:00-4:45 JST while the spread is narrow, with an ATR stop.",
+      "query": {
+        "kind": "fx_trial",
+        "asset": "gmo.fx.usdjpy.m1",
+        "frame": "h4",
+        "from": "2023-11-06",
+        "to": "2026-11-28",
+        "let": {
+          "up": "max(m.close - lag(m.close, 1), 0)",
+          "dn": "max(lag(m.close, 1) - m.close, 0)",
+          "au": "wilder_mean(up, 4, start=first)",
+          "ad": "wilder_mean(dn, 4, start=first)",
+          "rsi": "100 * au / (au + ad)",
+          "e200": "ema(m.close, 200, start=first)",
+          "tr": "max(max(m.high - m.low, abs(m.high - lag(m.close, 1))), abs(m.low - lag(m.close, 1)))",
+          "atr": "wilder_mean(tr, 14, start=first)",
+          "ok": "m.spread <= 0.00015 * m.close",
+          "day": "(m.minute_of_day >= 540 | m.minute_of_day < 285)"
+        },
+        "long": {
+          "entry": "m.close > e200 & rsi < 30 & ok & day",
+          "exit": "rsi > 50",
+          "stop_loss": "3 * atr / m.close"
+        },
+        "short": {
+          "entry": "m.close < e200 & rsi > 100 - 30 & ok & day",
+          "exit": "rsi < 50",
+          "stop_loss": "3 * atr / m.close"
+        },
+        "slippage_bps": 0.3
+      },
+      "read": "A rule is judged on a bar's close and filled at the next bar's open, on BID and ASK bars (the spread is paid), plus slippage_bps. Read the number of trades first: with few trades the sums say little. Then the mean per trade and the yearly rows. One pair is one sample: run the same rule over the pairs with fx_trial_pairs."
+    },
+    {
+      "name": "fx_trial_of_a_script",
+      "kind": "fx_trial",
+      "purpose": "FX: try a Strategy's script as it is written, before saving it (an edited script, or a new one). The pair, the frame and the rules are the script's.",
+      "query": {
+        "kind": "fx_trial",
+        "strategy": {
+          "definition": {
+            "script": "market(fx, asset = gmo.fx.usdjpy.m1, frame = m5)\n\n@comment \"the fast average's bars\"\n$fast_n: 12\n@comment \"the slow average's bars\"\n$slow_n: 26\n\nfast = ema(m.close, $fast_n, start=first)\nslow = ema(m.close, $slow_n, start=first)\n\nentry(fast > slow & m.hour == 9)\nexit(fast < slow)\nstop_loss(0.002)\ntake_profit(0.004)\nmax_bars(48)\n\nentry(fast < slow & m.hour == 9, side = short)\nstop_loss(0.002, side = short)\ntake_profit(0.004, side = short)\n"
+          }
+        },
+        "from": "2026-06-01",
+        "to": "2026-11-28",
+        "slippage_bps": 0.3
+      },
+      "read": "The same result as the rules written out in `let`, `long` and `short`. A saved version is named instead as `\"strategy\": {\"id\": \"s12\", \"version\": 3}` (the latest when `version` is left out), so the version before a change and the changed script can be run with the same `from`, `to` and `slippage_bps` and compared. To vary a saved Strategy's `$name` values, run kind fx_trial_vary with the same `strategy` and `\"auto\": {}`."
+    },
+    {
+      "name": "fx_trial_pairs_same_rule",
+      "kind": "fx_trial_pairs",
+      "purpose": "FX: the same rule over several pairs in one query, with each pair's figures and the total (here 4 pairs; up to 16).",
+      "query": {
+        "kind": "fx_trial_pairs",
+        "assets": [
+          "gmo.fx.usdjpy.m1",
+          "gmo.fx.eurjpy.m1",
+          "gmo.fx.eurusd.m1",
+          "gmo.fx.audusd.m1"
+        ],
+        "frame": "h4",
+        "from": "2023-11-06",
+        "to": "2026-11-28",
+        "let": {
+          "up": "max(m.close - lag(m.close, 1), 0)",
+          "dn": "max(lag(m.close, 1) - m.close, 0)",
+          "au": "wilder_mean(up, 4, start=first)",
+          "ad": "wilder_mean(dn, 4, start=first)",
+          "rsi": "100 * au / (au + ad)",
+          "e200": "ema(m.close, 200, start=first)",
+          "tr": "max(max(m.high - m.low, abs(m.high - lag(m.close, 1))), abs(m.low - lag(m.close, 1)))",
+          "atr": "wilder_mean(tr, 14, start=first)",
+          "ok": "m.spread <= 0.00015 * m.close",
+          "day": "(m.minute_of_day >= 540 | m.minute_of_day < 285)"
+        },
+        "long": {
+          "entry": "m.close > e200 & rsi < 30 & ok & day",
+          "exit": "rsi > 50",
+          "stop_loss": "3 * atr / m.close"
+        },
+        "short": {
+          "entry": "m.close < e200 & rsi > 100 - 30 & ok & day",
+          "exit": "rsi < 50",
+          "stop_loss": "3 * atr / m.close"
+        },
+        "slippage_bps": 0.3
+      },
+      "read": "One row per pair and the total. A rule that is positive on one pair only is likely chance: read how many pairs are positive and whether the total leans on one of them. A saved Strategy runs the same way with `strategy: {id, version}` instead of the rules. The trades and tables of a pair come from that pair's fx_trial."
+    },
+    {
+      "name": "fx_trial_vary_grid",
+      "kind": "fx_trial_vary",
+      "purpose": "FX: vary the values of a rule (RSI length, level, stop width: 3 x 3 x 2 = 18 runs) on one pair in one query, to read the whole grid instead of its best point.",
+      "query": {
+        "kind": "fx_trial_vary",
+        "asset": "gmo.fx.usdjpy.m1",
+        "frame": "h4",
+        "from": "2023-11-06",
+        "to": "2026-11-28",
+        "let": {
+          "up": "max(m.close - lag(m.close, 1), 0)",
+          "dn": "max(lag(m.close, 1) - m.close, 0)",
+          "au": "wilder_mean(up, p, start=first)",
+          "ad": "wilder_mean(dn, p, start=first)",
+          "rsi": "100 * au / (au + ad)",
+          "e200": "ema(m.close, 200, start=first)",
+          "tr": "max(max(m.high - m.low, abs(m.high - lag(m.close, 1))), abs(m.low - lag(m.close, 1)))",
+          "atr": "wilder_mean(tr, 14, start=first)",
+          "ok": "m.spread <= 0.00015 * m.close",
+          "day": "(m.minute_of_day >= 540 | m.minute_of_day < 285)"
+        },
+        "long": {
+          "entry": "m.close > e200 & rsi < th & ok & day",
+          "exit": "rsi > 50",
+          "stop_loss": "s * atr / m.close"
+        },
+        "short": {
+          "entry": "m.close < e200 & rsi > 100 - th & ok & day",
+          "exit": "rsi < 50",
+          "stop_loss": "s * atr / m.close"
+        },
+        "slippage_bps": 0.3,
+        "vary": [
+          {
+            "name": "p",
+            "values": [
+              2,
+              4,
+              7
+            ]
+          },
+          {
+            "name": "th",
+            "values": [
+              10,
+              20,
+              30
+            ]
+          },
+          {
+            "name": "s",
+            "values": [
+              3,
+              5
+            ]
+          }
+        ]
+      },
+      "read": "Rows = the runs. Read the distribution over the grid (how many runs are positive, the median) and whether the good runs are neighbours; the best run alone is the luck of the choice among the runs, and every run counts as a try. `refine` adds runs around the good ones after seeing the results: count them as tries too, and read the distribution from the first grid only."
+    }
+  ],
+  "fx_notes": "FX queries (kinds fx_search, fx_trial, fx_trial_pairs, fx_trial_vary) read the 1-minute BID/ASK bars of a pair (`asset`, e.g. gmo.fx.usdjpy.m1) on the bars of `frame` (m1, m5, h1, h4, ...). A trial judges on a bar's close and fills at the next bar's open (or, with a side's entry_limit {from?: bid|ask|mid, offset?, bars?, beyond?}, waits `bars` bars with a limit order put `offset` away from that quote's close and fills at the order's price in the bar whose ASK for a buy, BID for a sell, came to it; unfilled orders are counted in limit_unfilled; trials only, not the calls); an expression that reads a later bar is refused. In a saved Strategy's script `entry(a, b)` is a AND b and `exit(a, b)` is a OR b (write `exit(a & b)` to leave on both). Higher frames are read by name (`h1.close`, `h4.high`, `d1.close`), another pair as `eurjpy.close`, a pair by its currencies' roles as `rate(base, jpy)`. There is no `floor`; `max` and `min` take two values. A trial reads a Strategy's script instead of `frame`, `let`, `long` and `short` with `strategy`: `{\"id\", \"version\"?}` for a saved one, `{\"definition\": {\"script\"}}` for one not saved (an edited script before saving); an fx_trial_vary takes a saved one with `\"auto\": {}`. A Strategy that names no pair is written `market(fx, frame = h4)` without an asset: the trial and the binding of its signals name the pair. The hours to trade can be given from outside the rule with `hours` (`entry_jst`, `flat_jst`). An fx_trial_vary varies up to 6 names (10,000 runs): a name written alone in `stop_loss`, `take_profit`, `max_bars` (whole numbers) or a time of `hours` (the value is minutes since 00:00 JST, 570 = 09:30) is varied too. Instead of a grid, `sample` (`{runs: 500}`) with a range for each name of `vary` (`from`, `to`, `whole: true` for whole numbers, `scale: log` for lengths) runs points spread evenly over all the ranges at once: use it when the product of the values is too many runs. With a sample, `effects: {}` adds what each name does: the runs cut by the name's value, the spread of the parts' medians (`width`), in how many random parts of the runs the best part beat the worst (`agree`), and for each two names what they do together beyond each alone (`pairs.beyond_each`); `effects.all` is the share of runs above 0 and the median over the ranges. `narrow: {}` then adds stages of points around the places that did best (level ground before a lone peak, several places at once, each stage in a box half as wide); `narrow.places` are the places now, `narrow.edges` the names whose range ended inside a place's box (widen that range and run again). An fx_trial_vary takes `assets` (a list) instead of `asset` to try every run on several pairs: a row is the pairs together, in returns only (no pips), with `positive_pairs` and `pairs_traded`; one unit a pair is summed, so a pair that moves more weighs more. Costs: the spread comes from the bars, `slippage_bps` is yours to give; the broker's commission of a fill is taken only when `commission_rate` (a share of the fill's amount; GMO Coin's API orders: 0.00002) is given, at the entry and at the exit."
+}

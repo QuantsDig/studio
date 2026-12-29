@@ -1,0 +1,257 @@
+{
+ "equities/bars/daily": {
+  "data": [
+   {
+    "AdjFactor": null,
+    "C": null,
+    "Code": null,
+    "Date": null,
+    "H": null,
+    "L": null,
+    "O": null,
+    "Va": null,
+    "Vo": null
+   }
+  ]
+ },
+ "equities/investor-types": {
+  "data": [
+   {
+    "BankBal": null,
+    "BankBuy": null,
+    "BankSell": null,
+    "BankTot": null,
+    "BrkBal": null,
+    "BrkBuy": null,
+    "BrkSell": null,
+    "BrkTot": null,
+    "BusCoBal": null,
+    "BusCoBuy": null,
+    "BusCoSell": null,
+    "BusCoTot": null,
+    "EnDate": null,
+    "FrgnBal": null,
+    "FrgnBuy": null,
+    "FrgnSell": null,
+    "FrgnTot": null,
+    "IndBal": null,
+    "IndBuy": null,
+    "IndSell": null,
+    "IndTot": null,
+    "InsCoBal": null,
+    "InsCoBuy": null,
+    "InsCoSell": null,
+    "InsCoTot": null,
+    "InvTrBal": null,
+    "InvTrBuy": null,
+    "InvTrSell": null,
+    "InvTrTot": null,
+    "OthCoBal": null,
+    "OthCoBuy": null,
+    "OthCoSell": null,
+    "OthCoTot": null,
+    "OthFinBal": null,
+    "OthFinBuy": null,
+    "OthFinSell": null,
+    "OthFinTot": null,
+    "PropBal": null,
+    "PropBuy": null,
+    "PropSell": null,
+    "PropTot": null,
+    "PubDate": null,
+    "SecCoBal": null,
+    "SecCoBuy": null,
+    "SecCoSell": null,
+    "SecCoTot": null,
+    "Section": null,
+    "StDate": null,
+    "TotBal": null,
+    "TotBuy": null,
+    "TotSell": null,
+    "TotTot": null,
+    "TrstBnkBal": null,
+    "TrstBnkBuy": null,
+    "TrstBnkSell": null,
+    "TrstBnkTot": null
+   }
+  ]
+ },
+ "equities/master": {
+  "data": [
+   {
+    "CoName": null,
+    "Code": null,
+    "Date": null,
+    "Mkt": null,
+    "Mrgn": null,
+    "ProdCat": null,
+    "S33": null,
+    "S33Nm": null,
+    "ScaleCat": null
+   }
+  ]
+ },
+ "equities/valuation": {
+  "data": [
+   {
+    "Code": null,
+    "Date": null,
+    "MktCap": null
+   }
+  ]
+ },
+ "fins/earnings-date": {
+  "data": [
+   {
+    "Code": null,
+    "FQName": null,
+    "PubDate": null,
+    "SchDate": null
+   }
+  ]
+ },
+ "fins/summary": {
+  "data": [
+   {
+    "BPS": null,
+    "CFF": null,
+    "CFI": null,
+    "CFO": null,
+    "CashEq": null,
+    "Code": null,
+    "CurFYEn": null,
+    "CurPerType": null,
+    "DiscDate": null,
+    "DiscNo": null,
+    "DiscTime": null,
+    "DivAnn": null,
+    "DocType": null,
+    "EPS": null,
+    "FDivAnn": null,
+    "FEPS": null,
+    "FNP": null,
+    "FOP": null,
+    "FSales": null,
+    "NP": null,
+    "NxFDivAnn": null,
+    "NxFEPS": null,
+    "NxFNp": null,
+    "NxFOP": null,
+    "NxFSales": null,
+    "NxtFYEn": null,
+    "OP": null,
+    "Sales": null,
+    "ShEq": null,
+    "TA": null
+   }
+  ]
+ },
+ "indices/bars/daily": {
+  "data": [
+   {
+    "C": null,
+    "Code": null,
+    "Date": null,
+    "H": null,
+    "L": null,
+    "O": null
+   }
+  ]
+ },
+ "indices/bars/daily/topix": {
+  "data": [
+   {
+    "C": null,
+    "Date": null,
+    "H": null,
+    "L": null,
+    "O": null
+   }
+  ]
+ },
+ "markets/calendar": {
+  "data": [
+   {
+    "Date": null,
+    "HolDiv": null
+   }
+  ]
+ },
+ "markets/margin-alert": {
+  "data": [
+   {
+    "AppDate": null,
+    "Code": null,
+    "LongNegOut": null,
+    "LongNegOutChg": null,
+    "LongOut": null,
+    "LongOutChg": null,
+    "LongOutRatio": null,
+    "LongStdOut": null,
+    "LongStdOutChg": null,
+    "PubDate": null,
+    "PubReason": null,
+    "SLRatio": null,
+    "ShrtNegOut": null,
+    "ShrtNegOutChg": null,
+    "ShrtOut": null,
+    "ShrtOutChg": null,
+    "ShrtOutRatio": null,
+    "ShrtStdOut": null,
+    "ShrtStdOutChg": null,
+    "TSEMrgnRegCls": null
+   }
+  ]
+ },
+ "markets/margin-interest": {
+  "data": [
+   {
+    "Code": null,
+    "Date": null,
+    "IssType": null,
+    "LongNegVal": null,
+    "LongNegVol": null,
+    "LongStdVal": null,
+    "LongStdVol": null,
+    "LongVal": null,
+    "LongVol": null,
+    "PubDate": null,
+    "ShrtNegVal": null,
+    "ShrtNegVol": null,
+    "ShrtStdVal": null,
+    "ShrtStdVol": null,
+    "ShrtVal": null,
+    "ShrtVol": null
+   }
+  ]
+ },
+ "markets/short-ratio": {
+  "data": [
+   {
+    "Date": null,
+    "S33": null,
+    "SellExShortVa": null,
+    "ShrtNoResVa": null,
+    "ShrtWithResVa": null
+   }
+  ]
+ },
+ "markets/short-sale-report": {
+  "data": [
+   {
+    "CalcDate": null,
+    "Code": null,
+    "DICName": null,
+    "DiscDate": null,
+    "FundName": null,
+    "Notes": null,
+    "PrevRptDate": null,
+    "PrevRptRatio": null,
+    "SSName": null,
+    "ShrtPosShares": null,
+    "ShrtPosToSO": null,
+    "ShrtPosUnits": null
+   }
+  ]
+ }
+}

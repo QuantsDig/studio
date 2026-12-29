@@ -1,0 +1,6 @@
+{
+  "name": "rci_close",
+  "description": "RCI",
+  "purpose": "買われすぎ・売られすぎ、トレンドの強さ",
+  "source": "$Window:9\ninput primary s: equity_bar\n\nrci(s.adj_close,$Window)"
+}

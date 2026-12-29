@@ -1,0 +1,6 @@
+{
+  "name": "wma_ratio",
+  "description": "短期/長期加重移動平均比(WMA)",
+  "purpose": "短期の加重移動平均が長期の加重移動平均からどれだけ離れているか。短期/長期移動平均比(SMA)と同じ並び。",
+  "source": "$Short:5\n$Long:20\ninput primary s: equity_bar\n\nwma(s.adj_close,$Short)/wma(s.adj_close,$Long)-1\n"
+}

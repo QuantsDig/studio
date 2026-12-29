@@ -1,0 +1,15 @@
+# IBKR のペーパー口座で、為替(IDEALPRO)の気配が届く間隔と遅れを数える計測用の道具(注文はしない)。
+# QRP 本体・ibkr プロバイダーとは別のクレート。provider-ibkr の「相場を取らない」約束はそのまま。
+[package]
+name = "ibkr-fx-probe"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+publish = false
+
+[workspace]
+
+[dependencies]
+ibapi = { version = "5.7", default-features = false, features = ["sync"] }
+serde_json = "1"
+time = { version = "0.3", features = ["formatting"] }

@@ -1,0 +1,6 @@
+{
+  "name": "volatility",
+  "description": "日次リターンの標準偏差",
+  "purpose": "値動きの大きさ（日々の上げ下げのばらつき）",
+  "source": "$Window:20\ninput primary s: equity_bar\n\nrolling_std(pct_change(s.adj_close,1),$Window)"
+}

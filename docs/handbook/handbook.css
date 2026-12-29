@@ -1,0 +1,26 @@
+:root { --bg: #fff; --fg: #1d2330; --muted: #5b6475; --accent: #1f5fbf; --border: #d7dbe3; --code: #f3f5f9; }
+@media (prefers-color-scheme: dark) { :root { --bg: #14171f; --fg: #e4e7ee; --muted: #9aa3b5; --accent: #7fb0ff; --border: #2d3342; --code: #1d222d; } }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--fg); font: 16px/1.8 system-ui, -apple-system, "Hiragino Sans", "Noto Sans JP", sans-serif; }
+header { display: flex; justify-content: space-between; gap: 1rem; padding: .7rem 16px; border-bottom: 1px solid var(--border); font-weight: 600; }
+a { color: var(--accent); }
+main { max-width: 46rem; margin: 0 auto; padding: 1rem 16px 2rem; }
+.version-note { max-width: 46rem; margin: .8rem auto 0; padding: .5rem 16px; color: var(--muted); font-size: .9rem; }
+h1 { font-size: 1.6rem; line-height: 1.4; } h2 { margin-top: 2rem; font-size: 1.25rem; border-bottom: 1px solid var(--border); padding-bottom: .2rem; } h3 { font-size: 1.05rem; }
+code { background: var(--code); padding: .05em .35em; border-radius: 4px; font-size: .92em; }
+pre { background: var(--code); padding: .8rem; border-radius: 6px; overflow-x: auto; } pre code { padding: 0; background: none; }
+table { border-collapse: collapse; display: block; overflow-x: auto; } th, td { border: 1px solid var(--border); padding: .3rem .6rem; text-align: left; }
+img { max-width: 100%; height: auto; border: 1px solid var(--border); border-radius: 6px; }
+.toc { padding-left: 1.4rem; } .toc li { margin: .4rem 0; }
+.pager { display: flex; justify-content: space-between; gap: 1rem; max-width: 46rem; margin: 0 auto; padding: 0 16px; }
+footer { max-width: 46rem; margin: 1.5rem auto 2rem; padding: 0 16px; color: var(--muted); font-size: .85rem; }
+/* The index's guide: what one wants to do, and the chapters to read for it. */
+.guide dt { font-weight: 600; margin-top: .6rem; }
+.guide dd { margin: .15rem 0 0 1rem; }
+
+/* Links a finger presses on a phone: 44px tall (the index's links were 18px). */
+@media (max-width: 640px) {
+  .toc a, .guide a, header a { display: inline-block; min-height: 44px; line-height: 44px; }
+}
+/* The first column of a table names its row: kept wide enough to read on a phone (82px in 「AI に頼む」). */
+td:first-child { min-width: 7em; }

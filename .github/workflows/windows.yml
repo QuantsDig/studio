@@ -1,0 +1,113 @@
+name: windows
+
+# The toolchain gate (verification.md §1) runs locally, not here (user decision 2026-10-27).
+# Only Windows runs on GitHub, and only by hand (user decision 2026-10-28). Run it before
+# merging a change to code that is Windows-only (cfg(windows)) or that builds the Windows dist.
+# It runs on GitHub's Windows runner (windows-latest).
+on:
+  workflow_dispatch:
+
+# The token of this workflow only reads the repository (it checks out and builds; the artifacts it keeps need no
+# permission). Without this line the token has the repository's default, which may be read and write.
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    # Builds on Windows: clippy and the tests' build, the tests of the Windows parts, and the tests that
+    # start a Python. The whole test suite on Windows is the next step.
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      # Which Python this runner has (the tests that start a Python look for `python`, then `py -3`,
+      # and need 3.9 or later: docs/spec/verification.md 1.3). It only prints.
+      - name: Which Python
+        run: |
+          $ErrorActionPreference = 'Continue'
+          where.exe python
+          python --version
+          py -3 --version
+          $global:LASTEXITCODE = 0
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - name: Install the pinned toolchain
+        run: rustup toolchain install
+      - name: cargo clippy
+        run: cargo clippy --all-targets --all-features -- -D warnings
+      - name: build the tests
+        run: cargo test --no-run
+      - name: run the tests of the Windows parts
+        # The key files' DACL (private.rs) and what writes and reads them, the free disk, the
+        # peak working set and positional files and their identity, and the replacing of a saved
+        # version by a format upgrade (`rename` over an existing file).
+        run: |
+          cargo test -p qrp-cli --bin quantsdig -- private:: setup:: home:: agent:: derived:: bench_fx:: bench_tick:: demo::tests::the_free_disk
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p qrp-data --lib -- peak_rss fsys versions_rewrite
+      - name: find a Python 3.9 or later
+        # The tests that start a Python need 3.9 or later (the provider guide's floor). On this runner
+        # the service's `python` can be older (3.8.3) while a newer one is installed for the user
+        # only (C:\Python314, PATH not changed), so `python` and `py -3` are tried first, then fixed
+        # places in this order. The first that is 3.9 or later has its folder put first on PATH for the
+        # steps after this one. If none is, this step fails: the tests are not skipped.
+        run: |
+          $need = "import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)"
+          $places = @()
+          foreach ($v in "314", "313", "312", "311", "310", "39") {
+            $places += "C:\Python$v\python.exe"
+            $places += "$env:LOCALAPPDATA\Programs\Python\Python$v\python.exe"
+            $places += "C:\Program Files\Python$v\python.exe"
+          }
+          $found = $null
+          $said = @()
+          $tries = @(@{ cmd = "python"; pre = @() }, @{ cmd = "py"; pre = @("-3") })
+          foreach ($path in $places) { if (Test-Path -LiteralPath $path) { $tries += @{ cmd = $path; pre = @() } } }
+          foreach ($t in $tries) {
+            try {
+              $exe = & $t.cmd @($t.pre + @("-c", "import sys; print(sys.executable)")) 2>$null
+              if ($LASTEXITCODE -ne 0 -or -not $exe) { $said += "$($t.cmd) did not answer"; continue }
+              $exe = ($exe | Select-Object -First 1).Trim()
+              & $exe -c $need 2>$null
+              if ($LASTEXITCODE -eq 0) { $found = $exe; break }
+              $said += "$exe is older than 3.9"
+            } catch { $said += "$($t.cmd) could not start" }
+          }
+          if (-not $found) {
+            Write-Output ("no Python 3.9 or later was found (" + ($said -join "; ") + ")")
+            exit 1
+          }
+          Write-Output "using $found"
+          Add-Content -Path $env:GITHUB_PATH -Value (Split-Path -Parent $found)
+      - name: run the tests that start a Python
+        # The provider kit's tools and the sample providers (mock, template, series, a fake provider)
+        # as child processes, over standard input and output: the host side of the kit, with
+        # no socket. Python 3.9 or later is looked for as `python`, then `py -3` (tests/python_tools);
+        # the step before this one puts a 3.9 or later first on PATH.
+        run: |
+          cargo test -p qrp-provider --test session_stdio
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p qrp-cli --test kit_tools --test pit_check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p qrp-cli --bin quantsdig -- fx_live::through_test provider_data::story
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020  # v4.4.0
+        with:
+          node-version: 24
+      - name: make a dist and start and stop it
+        # The Windows dist (scripts/make-dist.ps1), installed into a temporary home; the Service
+        # is started detached and stopped with taskkill, and a second start finds the lock free.
+        env:
+          QUANTSDIG_HOME: ${{ runner.temp }}\qrp-home
+          QUANTSDIG_PORT: "18000"
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dist = Join-Path $env:RUNNER_TEMP 'qrp-dist'
+          ./scripts/make-dist.ps1 $dist
+          if ($LASTEXITCODE -ne 0) { throw "make-dist failed ($LASTEXITCODE)" }
+          foreach ($op in @('install', 'start', 'status', 'stop', 'start', 'stop')) {
+            if ($op -eq 'install') { & "$dist\quantsdig.exe" $op $dist } else { & "$dist\quantsdig.exe" $op }
+            if ($LASTEXITCODE -ne 0) { throw "quantsdig $op failed ($LASTEXITCODE)" }
+          }
+          # The command's old name, from the installed release: it runs quantsdig.exe beside it.
+          $old = Join-Path $env:QUANTSDIG_HOME "releases\$(Get-Content (Join-Path $env:QUANTSDIG_HOME 'current'))\qrp.exe"
+          $status = & $old status
+          if ($LASTEXITCODE -ne 0) { throw "qrp status failed ($LASTEXITCODE)" }
+          if (-not ($status -match 'service: stopped')) { throw "qrp status did not answer as quantsdig does: $status" }

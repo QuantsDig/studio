@@ -1,0 +1,6 @@
+{
+  "name": "parkinson",
+  "description": "Parkinsonボラティリティ",
+  "purpose": "値動きの大きさ（高値と安値から測る）",
+  "source": "$Window:20\ninput primary s: equity_bar\n\nsqrt(rolling_mean(log(s.adj_high/s.adj_low)*log(s.adj_high/s.adj_low),$Window)/2.772588722239781)"
+}

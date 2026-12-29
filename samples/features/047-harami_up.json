@@ -1,0 +1,6 @@
+{
+  "name": "harami_up",
+  "description": "陽のはらみ足: 前日が陰線で、当日の陽線の実体が前日の実体の中に収まる（分割調整済みの値で比べる）",
+  "purpose": "ローソク足の形の定義。ほかの条件と組み合わせて使う部品",
+  "source": "input primary c: equity_bar\nlag(c.adj_close,1) < lag(c.adj_open,1) & c.adj_close > c.adj_open & c.adj_open >= lag(c.adj_close,1) & c.adj_close <= lag(c.adj_open,1)"
+}

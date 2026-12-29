@@ -1,0 +1,3 @@
+{"instrument_id": "JP_1301", "code": "13010", "effective_from": "2024-06-03", "name": "fixture 13010", "sector33_code": "0050", "sector33_name": "fixture", "market_code": "0111", "product_category": "011"}
+{"instrument_id": "JP_1302", "code": "13020", "effective_from": "2024-06-03", "name": "fixture 13020", "sector33_code": "0050", "sector33_name": "fixture", "market_code": "0111", "product_category": "011"}
+{"instrument_id": "JP_1303", "code": "13030", "effective_from": "2024-06-03", "name": "fixture 13030", "sector33_code": "0050", "sector33_name": "fixture", "market_code": "0113", "product_category": "011"}

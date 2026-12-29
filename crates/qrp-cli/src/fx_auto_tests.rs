@@ -1,0 +1,1454 @@
+//! The orders sent for the signals of a marked binding, against the broker in memory. Every
+//! rate here is made up; no order leaves the test.
+
+use super::super::auto::{Auto, Signal, awake, called, ledger, look, nudge, tick};
+use super::*;
+
+const BAR: i64 = 900_000;
+
+fn mark() -> Auto {
+    Auto {
+        account: "a9".to_owned(),
+        size: "100".to_owned(),
+        cross_pips: "0.3".to_owned(),
+        spread_pips_most: None,
+        rate_age_ms_most: None,
+        enter_within_s: None,
+        guard_stop_pips: None,
+        origin: None,
+        marked_at: T0,
+    }
+}
+
+fn signal(entry: bool, decided: i64) -> Signal {
+    Signal {
+        pair: "USD_JPY".to_owned(),
+        strategy: ("s47".to_owned(), 4),
+        entry,
+        side: "long".to_owned(),
+        decided,
+        bar_ms: BAR,
+        stop: entry.then_some(0.002),
+        take: entry.then_some(0.004),
+        waiting: entry,
+        qty: None,
+        reason: None,
+    }
+}
+
+/// A desk whose signals are ordered for: the record of the Strategy's calls (its last call)
+/// and the lines of the currency log.
+struct Marked {
+    desk: Desk,
+    record: Cell<Option<(bool, i64)>>,
+    log: RefCell<Vec<Value>>,
+}
+
+impl Marked {
+    fn new() -> Marked {
+        Marked {
+            desk: Desk::new(),
+            record: Cell::new(None),
+            log: RefCell::default(),
+        }
+    }
+
+    /// The binding of the Strategy as the bindings' file has it, with the mark or without.
+    fn bind(&self, auto: Option<&Auto>) {
+        let binding = crate::fx_watch::Binding {
+            strategy: crate::fx_watch::Named {
+                id: "s47".to_owned(),
+                version: 4,
+            },
+            signal: true,
+            since: Some(T0),
+            changed: T0,
+            auto: auto.cloned(),
+        };
+        let pairs = [("USD_JPY".to_owned(), vec![binding])].into();
+        crate::fx_watch::set_watch(self.desk.dir.path(), &crate::fx_watch::Watch { pairs });
+    }
+
+    /// A call is written down (it is then the last of the record) and handed over.
+    fn call(&self, auto: &Auto, signal: &Signal) {
+        self.bind(Some(auto));
+        self.record.set(Some((signal.entry, signal.decided)));
+        called(
+            self.desk.dir.path(),
+            &self.desk.account,
+            &self.desk.fake,
+            auto,
+            signal,
+            &|_, _| self.record.get(),
+            &|line| self.log.borrow_mut().push(line),
+        )
+        .unwrap_or_else(|_| panic!("the call failed"));
+    }
+
+    /// A lot added or a part closed is written down: the record's last call is still the
+    /// trade's entry (or the close that ended the last), and the call is handed over.
+    fn lot(&self, auto: &Auto, signal: &Signal) {
+        self.bind(Some(auto));
+        called(
+            self.desk.dir.path(),
+            &self.desk.account,
+            &self.desk.fake,
+            auto,
+            signal,
+            &|_, _| self.record.get(),
+            &|line| self.log.borrow_mut().push(line),
+        )
+        .unwrap_or_else(|_| panic!("the call failed"));
+    }
+
+    fn look(&self) -> bool {
+        tick(
+            self.desk.dir.path(),
+            &self.desk.account,
+            &self.desk.fake,
+            &|_, _| self.record.get(),
+            &|line| self.log.borrow_mut().push(line),
+        )
+        .unwrap_or_else(|_| panic!("the look failed"))
+    }
+
+    fn lines(&self, kind: &str) -> Vec<Value> {
+        ledger(self.desk.dir.path(), "a9")
+            .lines()
+            .iter()
+            .filter(|l| l["kind"] == kind)
+            .cloned()
+            .collect()
+    }
+
+    fn events(&self, event: &str) -> usize {
+        self.log
+            .borrow()
+            .iter()
+            .filter(|l| l["event"] == event)
+            .count()
+    }
+
+    fn methods(&self, method: &str) -> usize {
+        self.desk
+            .fake
+            .calls
+            .borrow()
+            .iter()
+            .filter(|(m, _)| m == method)
+            .count()
+    }
+}
+
+#[test]
+fn an_entry_is_one_limit_across_the_rate_with_the_stop_and_the_take_of_its_rules() {
+    let _one = super::super::auto::one_worker();
+    let m = Marked::new();
+    m.call(&mark(), &signal(true, T0));
+    let placed = m.desk.fake.placed();
+    assert_eq!(placed.len(), 1, "{placed:?}");
+    // A buy 0.3 pips above the ASK (150.004); the levels by the rules' distances from it.
+    assert_eq!(
+        placed[0]["order_type"],
+        json!({"kind": "LIMIT", "price": "150.007"})
+    );
+    assert_eq!(placed[0]["protect"]["kind"], "OCO");
+    assert_eq!(placed[0]["protect"]["stop_price"], "149.707");
+    assert_eq!(placed[0]["protect"]["limit_price"], "150.607");
+    assert_eq!(
+        (placed[0]["side"].clone(), placed[0]["quantity"].clone()),
+        (json!("BUY"), json!("100"))
+    );
+    // Its own order: the `client_id` begins `a`, and the ledger of the orders pressed for by
+    // hand is not written.
+    assert!(placed[0]["client_id"].as_str().unwrap().starts_with('a'));
+    assert!(m.desk.ledger().is_empty());
+    // The signal is in the ledger before its plan, with what the Service held when it sent.
+    let plan = &m.lines("plan")[0];
+    assert_eq!(m.lines("signal").len(), 1);
+    assert_eq!(plan["auto"]["role"], "entry");
+    assert_eq!(plan["auto"]["strategy"], json!({"id": "s47", "version": 4}));
+    assert_eq!(plan["at_send"]["spread_pips"], "0.4");
+    assert_eq!(plan["at_send"]["rate_age_ms"], 0);
+    // The same call again (the worker and a restart both look): nothing more is sent.
+    m.call(&mark(), &signal(true, T0));
+    assert_eq!(m.desk.fake.placed().len(), 1);
+    assert_eq!(m.lines("signal").len(), 1);
+    // No price in the currency log.
+    let log = json!(*m.log.borrow()).to_string();
+    assert!(!log.contains("150.") && !log.contains("149."), "{log}");
+    assert_eq!(m.events("fx_auto_plan"), 1);
+}
+
+#[test]
+fn an_exit_takes_the_resting_stop_off_and_closes_only_the_position_of_its_entry() {
+    let _one = super::super::auto::one_worker();
+    let m = Marked::new();
+    // A position opened by hand, of the same pair and side: not QRP's signals' to touch.
+    m.desk
+        .fake
+        .holds("hand", "USD_JPY", "BUY", "100", "149.900");
+    m.call(&mark(), &signal(true, T0));
+    assert_eq!(m.desk.fake.positions.borrow().len(), 2);
+    assert!(m.look(), "a position is held");
+    m.desk.later(2 * BAR);
+    m.call(&mark(), &signal(false, T0 + 2 * BAR));
+    // The stop that rested with the entry is taken off, then the position is closed.
+    assert_eq!(m.methods("orders.cancel"), 1);
+    let placed = m.desk.fake.placed();
+    assert_eq!(placed.len(), 2, "{placed:?}");
+    assert_eq!(placed[1]["order_type"]["kind"], "MARKET");
+    assert_eq!(placed[1]["position_effect"], "CLOSE");
+    assert_eq!(placed[1]["close"]["positions"][0]["id"], "p0");
+    let left = m.desk.fake.positions.borrow().clone();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0]["position_id"], "hand");
+    // Nothing is open any more, and a look sends nothing.
+    assert!(!m.look());
+    assert_eq!(m.desk.fake.placed().len(), 2);
+    assert_eq!(m.events("fx_auto_exit_failed"), 0);
+    // The two fills are in the currency log with the rates they are measured against: the
+    // one held when the order was sent and, for the entry, the one held when the signal was
+    // written down (their times, and the pips; no price).
+    let log = m.log.borrow().clone();
+    let fills: Vec<&Value> = log.iter().filter(|l| l["event"] == "fx_order").collect();
+    assert_eq!(fills.len(), 2, "{log:?}");
+    let (entry, exit) = (fills[0], fills[1]);
+    assert_eq!(
+        (&entry["origin"], &entry["strategy"], &entry["role"]),
+        (&json!("auto"), &json!("s47"), &json!("entry"))
+    );
+    assert_eq!(entry["bar_decided"], T0);
+    assert_eq!(entry["at_send"]["tick_received"], T0);
+    assert_eq!(entry["at_send"]["tick_source_t"], T0 - 20);
+    assert_eq!(entry["at_decided"]["tick_source_t"], T0 - 20);
+    assert!(
+        entry["at_decided"]["tick_to_fill_seen_ms"].is_i64(),
+        "{entry}"
+    );
+    assert!(
+        entry["slip_pips"].is_string() && entry["slip_decided_pips"].is_string(),
+        "{entry}"
+    );
+    assert_eq!(m.lines("signal")[0]["quote_decided"]["source_t"], T0 - 20);
+    assert_eq!(
+        m.lines("plan")[0]["quote_decided"],
+        m.lines("signal")[0]["quote_decided"]
+    );
+    // A close has its slip too (against the rate when it was sent), and no rate of a decision.
+    assert_eq!(
+        (&exit["position_effect"], &exit["role"]),
+        (&json!("CLOSE"), &json!("exit"))
+    );
+    assert!(exit["slip_pips"].is_string(), "{exit}");
+    assert_eq!(exit["at_decided"], Value::Null);
+    assert_eq!(exit["slip_decided_pips"], Value::Null);
+    let written = json!(log).to_string();
+    assert!(
+        !written.contains("150.") && !written.contains("149."),
+        "{written}"
+    );
+}
+
+#[test]
+fn an_entry_waits_while_the_spread_is_wide_and_is_written_off_when_its_time_ends() {
+    let _one = super::super::auto::one_worker();
+    let narrow = Auto {
+        spread_pips_most: Some("0.3".to_owned()),
+        ..mark()
+    };
+    // 0.4 pips now: not sent, and not written off yet.
+    let m = Marked::new();
+    m.call(&narrow, &signal(true, T0));
+    assert!(m.desk.fake.placed().is_empty());
+    assert!(m.lines("skip").is_empty());
+    assert!(m.look(), "the signal still waits");
+    // The spread comes back within the bar: sent then, late by what it waited.
+    m.desk.later(60_000);
+    m.desk
+        .fake
+        .rate("USD_JPY", "150.000", "150.002", T0 + 60_000);
+    m.look();
+    assert_eq!(m.desk.fake.placed().len(), 1);
+    assert_eq!(m.lines("plan")[0]["at_send"]["late_ms"], 60_000);
+    // It never comes back: written off once the bar after it has ended, with what it
+    // waited for.
+    let m = Marked::new();
+    m.call(&narrow, &signal(true, T0));
+    m.desk.later(BAR + 1);
+    assert!(!m.look());
+    assert!(m.desk.fake.placed().is_empty());
+    let skips = m.lines("skip");
+    assert_eq!(skips.len(), 1);
+    assert_eq!(skips[0]["reason"], "SPREAD_WIDE");
+    assert_eq!(skips[0]["at_send"]["spread_pips"], "0.4");
+}
+
+#[test]
+fn an_entry_that_waited_is_not_sent_once_its_mark_is_off_or_on_another_account() {
+    let _one = super::super::auto::one_worker();
+    let narrow = Auto {
+        spread_pips_most: Some("0.3".to_owned()),
+        ..mark()
+    };
+    for now in [
+        None,
+        Some(Auto {
+            account: "a8".to_owned(),
+            ..narrow.clone()
+        }),
+    ] {
+        let m = Marked::new();
+        m.call(&narrow, &signal(true, T0));
+        assert!(m.lines("skip").is_empty(), "it waits");
+        m.bind(now.as_ref());
+        // The spread comes back within the bar, after the mark went.
+        m.desk.later(60_000);
+        m.desk
+            .fake
+            .rate("USD_JPY", "150.000", "150.002", T0 + 60_000);
+        assert!(!m.look());
+        assert!(m.desk.fake.placed().is_empty());
+        assert_eq!(m.lines("skip")[0]["reason"], "UNMARKED");
+    }
+}
+
+#[test]
+fn an_entry_whose_stop_the_rate_has_reached_or_whose_take_is_its_limit_is_not_sent() {
+    let _one = super::super::auto::one_worker();
+    // The limit is 150.007 (ASK 150.004 + 0.3 pips) and the BID 150.000: a stop nearer the
+    // limit than the spread and the crossing is at or above the BID.
+    for (stop, take, reason) in [
+        (Some(0.00004), Some(0.004), "STOP_TOO_CLOSE"),
+        (Some(0.002), Some(0.000001), "TAKE_TOO_CLOSE"),
+    ] {
+        let m = Marked::new();
+        let close = Signal {
+            stop,
+            take,
+            ..signal(true, T0)
+        };
+        m.call(&mark(), &close);
+        assert!(m.desk.fake.placed().is_empty());
+        assert_eq!(m.lines("skip")[0]["reason"], reason);
+        assert!(!super::super::auto::holds(
+            m.desk.dir.path(),
+            "USD_JPY",
+            "s47"
+        ));
+    }
+    // One just beyond the BID is sent, and the binding then holds something.
+    let m = Marked::new();
+    let beyond = Signal {
+        stop: Some(0.00006),
+        ..signal(true, T0)
+    };
+    m.call(&mark(), &beyond);
+    assert_eq!(m.desk.fake.placed()[0]["protect"]["stop_price"], "149.998");
+    assert!(super::super::auto::holds(
+        m.desk.dir.path(),
+        "USD_JPY",
+        "s47"
+    ));
+    assert!(!super::super::auto::holds(
+        m.desk.dir.path(),
+        "EUR_USD",
+        "s47"
+    ));
+    // Closed by its exit: nothing is held any more.
+    m.desk.later(2 * BAR);
+    m.call(&mark(), &signal(false, T0 + 2 * BAR));
+    assert!(!super::super::auto::holds(
+        m.desk.dir.path(),
+        "USD_JPY",
+        "s47"
+    ));
+}
+
+#[test]
+fn the_stop_of_the_mark_is_left_only_with_entries_whose_rules_give_none() {
+    let _one = super::super::auto::one_worker();
+    let guarded = Auto {
+        guard_stop_pips: Some("20".to_owned()),
+        ..mark()
+    };
+    // Rules with no stop and no take-profit: the limit goes with the mark's stop, 20 pips
+    // below it (150.007), and the ledger says whose stop it is.
+    let m = Marked::new();
+    let bare = Signal {
+        stop: None,
+        take: None,
+        ..signal(true, T0)
+    };
+    m.call(&guarded, &bare);
+    let placed = m.desk.fake.placed();
+    assert_eq!(
+        placed[0]["protect"],
+        json!({"kind": "STOP", "stop_price": "149.807"})
+    );
+    assert_eq!(m.lines("plan")[0]["steps"][0]["stop_from"], "GUARD");
+    // Rules with a stop keep theirs.
+    let m = Marked::new();
+    m.call(&guarded, &signal(true, T0));
+    assert_eq!(m.desk.fake.placed()[0]["protect"]["stop_price"], "149.707");
+    assert!(m.lines("plan")[0]["steps"][0]["stop_from"].is_null());
+    // No stop anywhere: the limit alone, as the rules say.
+    let m = Marked::new();
+    m.call(&mark(), &bare);
+    assert!(m.desk.fake.placed()[0]["protect"].is_null());
+    // One nearer than the spread and the crossing is not sent.
+    let m = Marked::new();
+    let near = Auto {
+        guard_stop_pips: Some("0.5".to_owned()),
+        ..mark()
+    };
+    m.call(&near, &bare);
+    assert!(m.desk.fake.placed().is_empty());
+    assert_eq!(m.lines("skip")[0]["reason"], "STOP_TOO_CLOSE");
+}
+
+#[test]
+fn a_position_opened_for_a_signal_is_shown_as_such_and_closed_by_hand_whole_only() {
+    let _one = super::super::auto::one_worker();
+    let m = Marked::new();
+    m.call(&mark(), &signal(true, T0));
+    assert!(m.look());
+    // The screen's list says whose it is, with the stop its entry left.
+    let held = m.desk.held();
+    let row = &held["positions"][0];
+    assert_eq!(row["origin"], "auto");
+    assert_eq!(row["strategy"], json!({"id": "s47", "version": 4}));
+    assert_eq!(row["protect"]["stop_price"], "149.707");
+    let orders = m.desk.orders();
+    assert_eq!(orders["outside"][0]["origin"], "auto");
+    assert_eq!(orders["outside"][0]["strategy"]["id"], "s47");
+    // A half, or a guard put by hand, is refused: the signals' ledger would not know of it.
+    let close =
+        |size: &str| json!({"pair": "USD_JPY", "action": "close", "position": "p0", "size": size});
+    for asked in [
+        close("50"),
+        json!({"pair": "USD_JPY", "action": "protect", "position": "p0", "stop_pips": "30"}),
+    ] {
+        let (status, refused) = m.desk.arm(asked);
+        assert_eq!(
+            (status, &refused["error"]["code"]),
+            (409, &json!("FX_AUTO_POSITION"))
+        );
+    }
+    // Whole: the stop of the entry is taken off, then the position is closed.
+    m.desk.later(1_000);
+    let (status, plan) = m.desk.arm(close("100"));
+    assert_eq!(status, 200, "{plan}");
+    let kinds: Vec<&str> = plan["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, ["CANCEL", "MARKET"]);
+    let (_, pressed) = m.desk.press(&plan);
+    assert_eq!(pressed["state"], "DONE", "{pressed}");
+    assert!(m.desk.fake.positions.borrow().is_empty());
+    // The record moves on: the signals find the position gone and send nothing.
+    let sent = m.desk.fake.placed().len();
+    m.desk.later(2 * BAR);
+    m.call(&mark(), &signal(false, T0 + 2 * BAR));
+    assert_eq!(m.desk.fake.placed().len(), sent);
+    assert_eq!(m.lines("gone").len(), 1);
+    assert!(!m.look());
+}
+
+#[test]
+fn an_account_that_does_not_hedge_sends_no_entry_against_one_of_another_strategy() {
+    let _one = super::super::auto::one_worker();
+    // Decided at the same bar (the record of this desk is one for both Strategies).
+    let other = |side: &str| Signal {
+        strategy: ("s46".to_owned(), 6),
+        side: side.to_owned(),
+        ..signal(true, T0)
+    };
+    // The other way of what s47 holds: not sent, and written off with the reason.
+    let m = Marked::new();
+    m.call(&mark(), &signal(true, T0));
+    m.call(&mark(), &other("short"));
+    assert_eq!(m.desk.fake.placed().len(), 1);
+    assert_eq!(m.lines("skip")[0]["reason"], "HEDGE");
+    // The same way is a second position of its own.
+    let m = Marked::new();
+    m.call(&mark(), &signal(true, T0));
+    m.call(&mark(), &other("long"));
+    assert_eq!(m.desk.fake.placed().len(), 2);
+    // An account that hedges sends both ways.
+    let mut m = Marked::new();
+    m.desk.account.hedging = true;
+    m.call(&mark(), &signal(true, T0));
+    m.call(&mark(), &other("short"));
+    assert_eq!(m.desk.fake.placed().len(), 2);
+    assert!(m.lines("skip").is_empty());
+}
+
+#[test]
+fn an_entry_while_a_position_is_held_or_seen_after_its_bar_is_written_off() {
+    let _one = super::super::auto::one_worker();
+    let m = Marked::new();
+    m.call(&mark(), &signal(true, T0));
+    // The record says a new entry while the first is held (it should not, one position a
+    // Strategy): the position goes with the record that moved on, and no second is opened.
+    m.desk.later(BAR);
+    let late = Signal {
+        waiting: false,
+        stop: None,
+        take: None,
+        ..signal(true, T0 + BAR)
+    };
+    m.call(&mark(), &late);
+    let skips = m.lines("skip");
+    assert_eq!(skips.len(), 1, "{skips:?}");
+    assert_eq!(skips[0]["reason"], "SEEN_LATE");
+    let opened = m
+        .desk
+        .fake
+        .placed()
+        .iter()
+        .filter(|o| o["position_effect"] == "OPEN")
+        .count();
+    assert_eq!(opened, 1);
+}
+
+#[test]
+fn a_limit_that_rests_is_taken_off_when_its_time_ends_and_kept_when_it_was_filled() {
+    let _one = super::super::auto::one_worker();
+    let m = Marked::new();
+    m.desk.fake.rest_entries.set(1);
+    m.call(&mark(), &signal(true, T0));
+    assert_eq!(m.desk.fake.orders.borrow()[0]["state"], "PENDING");
+    // Within its time it rests.
+    m.desk.later(6_000);
+    assert!(m.look());
+    assert_eq!(m.methods("orders.cancel"), 0);
+    // The bar after it has ended: taken off, and nothing is open.
+    m.desk.later(BAR);
+    m.look();
+    assert_eq!(m.methods("orders.cancel"), 1);
+    assert_eq!(m.desk.fake.orders.borrow()[0]["state"], "CANCELLED");
+    assert!(!m.look());
+    assert_eq!(m.methods("orders.cancel"), 1);
+
+    // Filled at the broker while it rested: held with its stop, not taken off.
+    let m = Marked::new();
+    m.desk.fake.rest_entries.set(1);
+    m.call(&mark(), &signal(true, T0));
+    m.desk.later(6_000);
+    m.look();
+    {
+        let mut orders = m.desk.fake.orders.borrow_mut();
+        orders[0]["state"] = json!("FILLED");
+        orders[0]["filled_quantity"] = json!("100");
+        orders[0]["x-legs"] = json!([{"role": "entry", "status": "EXECUTED"},
+            {"role": "take_profit", "status": "ORDERED"},
+            {"role": "stop_loss", "status": "ORDERED"}]);
+        orders[0]["x-fills"] = json!([{"fill_id": "f9", "position_id": "p9",
+            "client_id": orders[0]["client_id"], "price": "150.007", "quantity": "100"}]);
+    }
+    m.desk.fake.holds("p9", "USD_JPY", "BUY", "100", "150.007");
+    m.desk.later(BAR);
+    assert!(m.look(), "held");
+    assert_eq!(m.methods("orders.cancel"), 0);
+    // And its exit closes that position.
+    m.call(&mark(), &signal(false, T0 + 2 * BAR));
+    assert!(m.desk.fake.positions.borrow().is_empty());
+}
+
+#[test]
+fn what_was_open_when_the_service_stopped_is_taken_up_from_the_ledger_and_the_broker() {
+    let _one = super::super::auto::one_worker();
+    // The answer of the entry was lost (the Service stopped, say): nothing is kept in memory,
+    // so the next look is the look after a start. It asks for the order and never sends again.
+    let m = Marked::new();
+    m.desk.fake.lose_answer.set(true);
+    m.call(&mark(), &signal(true, T0));
+    assert_eq!(m.lines("plan")[0]["steps"][0]["state"], "PLANNED");
+    m.desk.later(1_000);
+    assert!(m.look());
+    assert_eq!(m.desk.fake.placed().len(), 1, "never sent again");
+    // Held: its exit, decided while nobody looked, closes it at the next look.
+    m.desk.later(BAR);
+    m.record.set(Some((false, T0 + BAR)));
+    m.look();
+    assert!(
+        m.desk.fake.positions.borrow().is_empty(),
+        "{:#?} {:#?}",
+        ledger(m.desk.dir.path(), "a9").lines(),
+        m.log.borrow()
+    );
+    assert!(!m.look());
+
+    // An order whose record shows only long after: written off as not delivered, and taken
+    // up as it stands when the record is there.
+    let m = Marked::new();
+    m.desk.fake.hide_record.set(true);
+    m.call(&mark(), &signal(true, T0));
+    m.desk.later(16_000);
+    m.look();
+    assert_eq!(m.events("fx_plan_stopped"), 1);
+    m.desk.fake.orders.borrow_mut()[0]["x-hidden"] = Value::Null;
+    m.desk.later(31_000);
+    m.look();
+    // The position the order opened after all is the binding's again: its exit closes it.
+    m.record.set(Some((false, T0 + BAR)));
+    m.desk.later(1_000);
+    m.look();
+    assert!(m.desk.fake.positions.borrow().is_empty());
+    assert_eq!(m.desk.fake.placed().len(), 2);
+}
+
+#[test]
+fn a_position_the_broker_closed_is_not_closed_again() {
+    let _one = super::super::auto::one_worker();
+    // The stop left with the order was filled at the broker.
+    let m = Marked::new();
+    m.call(&mark(), &signal(true, T0));
+    {
+        let mut orders = m.desk.fake.orders.borrow_mut();
+        for leg in orders[0]["x-legs"].as_array_mut().unwrap() {
+            if leg["role"] == "stop_loss" {
+                leg["status"] = json!("EXECUTED");
+            }
+        }
+    }
+    m.desk.fake.positions.borrow_mut().clear();
+    m.desk.later(31_000);
+    assert!(!m.look(), "nothing is held any more");
+    m.call(&mark(), &signal(false, T0 + BAR));
+    assert_eq!(m.desk.fake.placed().len(), 1);
+
+    // Closed at the broker by hand (no leg says so): found gone when the record moves on.
+    let m = Marked::new();
+    m.call(&mark(), &signal(true, T0));
+    m.desk.fake.positions.borrow_mut().clear();
+    m.call(&mark(), &signal(false, T0 + BAR));
+    assert_eq!(m.desk.fake.placed().len(), 1);
+    assert_eq!(m.lines("gone").len(), 1);
+    assert_eq!(m.events("fx_auto_gone"), 1);
+    assert!(!m.look());
+}
+
+#[test]
+fn an_exit_that_does_not_close_is_said_and_tried_again_after_a_while() {
+    let _one = super::super::auto::one_worker();
+    let m = Marked::new();
+    m.call(&mark(), &signal(true, T0));
+    m.desk.fake.refuse_markets.set(1);
+    m.desk.later(BAR);
+    m.call(&mark(), &signal(false, T0 + BAR));
+    assert_eq!(m.desk.fake.positions.borrow().len(), 1);
+    assert_eq!(m.events("fx_auto_exit_failed"), 1);
+    // Not at once (the broker is not asked every second).
+    m.desk.later(1_000);
+    assert!(m.look());
+    assert_eq!(m.lines("plan").len(), 2);
+    m.desk.later(10_000);
+    m.look();
+    assert!(m.desk.fake.positions.borrow().is_empty());
+    assert_eq!(m.events("fx_auto_exit_failed"), 1);
+    assert!(!m.look());
+}
+
+#[test]
+fn rules_with_no_stop_send_the_limit_alone() {
+    let _one = super::super::auto::one_worker();
+    let m = Marked::new();
+    let bare = Signal {
+        stop: None,
+        take: None,
+        side: "short".to_owned(),
+        ..signal(true, T0)
+    };
+    m.call(&mark(), &bare);
+    let placed = m.desk.fake.placed();
+    // A sell 0.3 pips below the BID (150.000), and nothing with it.
+    assert_eq!(
+        placed[0]["order_type"],
+        json!({"kind": "LIMIT", "price": "149.997"})
+    );
+    assert!(placed[0]["protect"].is_null());
+    assert_eq!(placed[0]["side"], "SELL");
+}
+
+#[test]
+fn what_became_of_the_signals_is_counted_by_delay_hour_and_pair_beside_the_assumed_trade() {
+    let _one = super::super::auto::one_worker();
+    let m = Marked::new();
+    let root = m.desk.dir.path();
+    // The record of calls the trial's rules leave: two trades that ended, one still held.
+    let call = |entry: bool, decided: i64, price: f64| crate::fx_watch::Recorded {
+        strategy: crate::fx_watch::Named {
+            id: "s47".to_owned(),
+            version: 4,
+        },
+        entry,
+        side: "long".to_owned(),
+        decided,
+        filled: Some(decided),
+        price: Some(price),
+        reason: None,
+        qty: None,
+        recorded: decided,
+    };
+    crate::fx_watch::set_calls(
+        root,
+        "USD_JPY",
+        "s47",
+        vec![
+            call(true, T0, 150.0),
+            call(false, T0 + 2 * BAR, 150.1),
+            call(true, T0 + 3 * BAR, 150.2),
+            call(false, T0 + 4 * BAR, 150.15),
+            call(true, T0 + 5 * BAR, 150.0),
+        ],
+    );
+    // Filled at once, and closed by its exit two bars later.
+    m.call(&mark(), &signal(true, T0));
+    m.desk.later(2 * BAR);
+    m.call(&mark(), &signal(false, T0 + 2 * BAR));
+    // Not sent: the spread stayed wide until its time ended.
+    m.desk.later(BAR);
+    let narrow = Auto {
+        spread_pips_most: Some("0.3".to_owned()),
+        ..mark()
+    };
+    m.call(&narrow, &signal(true, T0 + 3 * BAR));
+    m.desk.later(BAR + 1);
+    m.look();
+    // Sent at once, never filled: taken off when its time ended.
+    m.desk.later(BAR - 1);
+    m.desk.fake.rest_entries.set(1);
+    m.call(&mark(), &signal(true, T0 + 5 * BAR));
+    m.desk.later(BAR + 1);
+    m.look();
+    m.look();
+    let read = |from: Option<&str>, pair: Option<&str>| {
+        let answer = super::super::auto::outcomes(
+            root,
+            &m.desk.account,
+            (from, None),
+            pair,
+            m.desk.fake.now.get(),
+        );
+        let response = answer.unwrap_or_else(|r| r);
+        serde_json::from_slice::<Value>(&response.body).unwrap()
+    };
+    let all = read(None, None);
+    assert_eq!(all["signals"], 3, "{all}");
+    let row = |outcome: &str, reason: Value, assumed: Value, actual: Value| {
+        json!({"outcome": outcome, "reason": reason, "count": 1,
+            "assumed": assumed, "actual": actual})
+    };
+    let none = json!({"count": 0, "sum_pips": 0.0, "mean_pips": null});
+    let pips = |pips: f64| json!({"count": 1, "sum_pips": pips, "mean_pips": pips});
+    let filled = row("FILLED", Value::Null, pips(10.0), pips(-0.4));
+    let skipped = row("SKIPPED", json!("SPREAD_WIDE"), pips(-5.0), none.clone());
+    let unfilled = row("UNFILLED", json!("TIME_ENDED"), none.clone(), none.clone());
+    assert_eq!(all["outcomes"], json!([filled, skipped, unfilled]), "{all}");
+    // By how long after the rate of the signal the entry was sent or written off.
+    assert_eq!(
+        all["by_delay"][0],
+        json!({"up_to_ms": 500, "outcomes": [filled, unfilled]})
+    );
+    assert_eq!(
+        all["by_delay"][4],
+        json!({"up_to_ms": null, "outcomes": [skipped]})
+    );
+    // The hour in Japan of the end of the bar that decided it.
+    let hours: Vec<&Value> = all["by_hour"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| &h["hour"])
+        .collect();
+    assert_eq!(hours, [&json!(20), &json!(21)]);
+    assert_eq!(all["by_hour"][1]["outcomes"], json!([unfilled]));
+    assert_eq!(all["by_pair"][0]["pair"], "USD_JPY");
+    assert_eq!(all["by_pair"][0]["outcomes"], all["outcomes"]);
+    // A period, a pair; no price in the answer.
+    let later = read(Some(&(T0 + BAR).to_string()), None);
+    assert_eq!(later["signals"], 2);
+    assert_eq!(read(None, Some("EUR_JPY"))["signals"], 0);
+    assert_eq!(read(Some("x"), None)["error"]["code"], "INVALID_RANGE");
+    assert_eq!(
+        read(None, Some("XXX_JPY"))["error"]["code"],
+        "FX_PAIR_NOT_FOUND"
+    );
+    let written = all.to_string();
+    assert!(
+        !written.contains("150.") && !written.contains("149."),
+        "{written}"
+    );
+}
+
+/// The table of the account's positions: one sent for a signal and closed by its rules, one
+/// pressed for and closed by hand, one opened elsewhere, each said whose it is.
+#[test]
+fn the_book_has_every_position_once_with_who_opened_it_and_what_closed_it() {
+    let _one = super::super::auto::one_worker();
+    let m = Marked::new();
+    let book = |pair: Option<&str>, range: (Option<&str>, Option<&str>)| {
+        let answer = super::super::book::read(
+            m.desk.dir.path(),
+            &m.desk.account,
+            range,
+            pair,
+            m.desk.fake.now.get(),
+        );
+        body(answer)
+    };
+    assert_eq!(book(None, (None, None)).1["positions"], json!([]));
+    // For a signal: entered, then closed when the record moved on.
+    m.call(&mark(), &signal(true, T0));
+    assert!(m.look());
+    m.desk.later(2 * BAR);
+    m.call(&mark(), &signal(false, T0 + 2 * BAR));
+    // By hand: opened with a stop, then closed whole.
+    m.desk.later(1_000);
+    let (_, plan) = m.desk.arm(buy(Some("20")));
+    m.desk.press(&plan);
+    m.desk.later(1_000);
+    // Elsewhere: a fill the list of orders notes.
+    m.desk.fake.fills.borrow_mut().push(json!({
+        "fill_id": "x1", "client_id": null, "side": "SELL", "quantity": "100", "price": "150.001",
+        "instrument": {"market": "FX", "symbol": "USD_JPY"}, "at": "2026-11-27T00:00:01Z",
+        "position_id": "p7", "position_effect": "OPEN",
+    }));
+    m.desk.orders();
+    // (The broker in memory stamps its fills with one fixed time, later than the desk's
+    // clock: the range is given to its end.)
+    let all = (Some("0"), Some("9000000000000"));
+    let (status, read) = book(None, all);
+    assert_eq!(status, 200, "{read}");
+    let rows = read["positions"].as_array().unwrap();
+    let of = |origin: &str| {
+        rows.iter()
+            .find(|r| r["origin"] == origin)
+            .unwrap_or_else(|| panic!("{origin}: {read}"))
+    };
+    assert_eq!(rows.len(), 3, "{read}");
+    let auto = of("auto");
+    assert_eq!(auto["strategy"], json!({"id": "s47", "version": 4}));
+    assert_eq!(
+        (
+            &auto["keeper"],
+            &auto["side"],
+            &auto["size"],
+            &auto["closed_by"]
+        ),
+        (
+            &json!("strategy"),
+            &json!("BUY"),
+            &json!("100"),
+            &json!("RULE")
+        )
+    );
+    assert!(
+        auto["closed_at"].is_i64() && auto["pips"].is_string(),
+        "{auto}"
+    );
+    let hand = of("manual");
+    assert_eq!(
+        (&hand["keeper"], &hand["strategy"], &hand["closed_at"]),
+        (&json!("person"), &Value::Null, &Value::Null)
+    );
+    assert_eq!(hand["closes"], json!([]));
+    let outside = of("outside");
+    assert_eq!(
+        (&outside["keeper"], &outside["side"], &outside["closed_by"]),
+        (&Value::Null, &json!("SELL"), &Value::Null)
+    );
+    // The binding as it stands: marked for this account.
+    assert_eq!(read["bindings"][0]["mode"], "auto");
+    assert_eq!(read["bindings"][0]["since"], T0);
+    // The hand's position closed by a press.
+    let position = hand["position"].as_str().unwrap().to_owned();
+    let (_, plan) = m
+        .desk
+        .arm(json!({"pair": "USD_JPY", "action": "close", "position": position, "size": "100"}));
+    let (_, pressed) = m.desk.press(&plan);
+    assert_eq!(pressed["state"], "DONE", "{pressed}");
+    let (_, read) = book(Some("USD_JPY"), all);
+    let closed = read["positions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["origin"] == "manual")
+        .unwrap();
+    assert_eq!(closed["closed_by"], "PERSON", "{closed}");
+    assert_eq!(closed["closed_size"], "100");
+    // Another pair has none; a range that ends before any of them neither; a bad one is said.
+    assert_eq!(
+        book(Some("EUR_JPY"), (Some("0"), None)).1["positions"],
+        json!([])
+    );
+    assert_eq!(
+        book(None, (Some("0"), Some("1000"))).1["positions"],
+        json!([])
+    );
+    assert_eq!(book(None, (Some("5"), Some("1"))).0, 400);
+}
+
+#[test]
+fn a_cancel_the_broker_has_not_finished_is_waited_for_and_the_close_follows() {
+    let _one = super::super::auto::one_worker();
+    let m = Marked::new();
+    m.call(&mark(), &signal(true, T0));
+    m.desk.fake.slow_cancels.set(1);
+    m.desk.later(BAR);
+    m.call(&mark(), &signal(false, T0 + BAR));
+    // The legs read as being cancelled: the plan waits, and nothing is said to have failed.
+    assert_eq!(m.methods("orders.cancel"), 1);
+    assert_eq!(m.desk.fake.placed().len(), 1);
+    assert_eq!(m.events("fx_auto_exit_failed"), 0);
+    m.desk.fake.finish_cancels();
+    m.desk.later(1_000);
+    m.look();
+    assert_eq!(m.desk.fake.placed().len(), 2);
+    assert!(m.desk.fake.positions.borrow().is_empty());
+    assert_eq!(m.methods("orders.cancel"), 1);
+    assert_eq!(m.events("fx_auto_exit_failed"), 0);
+
+    // One that never finishes stops the plan once the time an answer is looked for is over.
+    let m = Marked::new();
+    m.call(&mark(), &signal(true, T0));
+    m.desk.fake.slow_cancels.set(1);
+    m.desk.later(BAR);
+    m.call(&mark(), &signal(false, T0 + BAR));
+    m.desk.later(16_000);
+    m.look();
+    assert_eq!(m.events("fx_auto_exit_failed"), 1);
+}
+
+#[test]
+fn a_take_with_no_stop_is_not_sent_to_a_provider_that_takes_none() {
+    let _one = super::super::auto::one_worker();
+    let m = Marked::new();
+    let take_only = Signal {
+        stop: None,
+        ..signal(true, T0)
+    };
+    m.call(&mark(), &take_only);
+    assert!(m.desk.fake.placed().is_empty());
+    assert_eq!(m.lines("skip")[0]["reason"], "TAKE_WITHOUT_STOP");
+}
+
+#[test]
+fn a_filled_entry_whose_record_came_without_its_fill_is_closed_once_the_fill_is_found() {
+    let _one = super::super::auto::one_worker();
+    let m = Marked::new();
+    let bare = Signal {
+        stop: None,
+        take: None,
+        ..signal(true, T0)
+    };
+    m.call(&mark(), &bare);
+    let id = m.desk.fake.placed()[0]["client_id"].clone();
+    // Filled at the broker, and the record says so without the fill.
+    m.desk.fake.orders.borrow_mut()[0]["state"] = json!("FILLED");
+    m.desk.fake.holds("p0", "USD_JPY", "BUY", "100", "150.007");
+    m.desk.later(BAR);
+    m.call(&mark(), &signal(false, T0 + BAR));
+    m.desk.later(1_000);
+    assert!(m.look());
+    assert_eq!(m.desk.fake.placed().len(), 1, "nothing can be closed yet");
+    assert_eq!(m.events("fx_auto_exit_failed"), 1);
+    m.desk.later(1_000);
+    assert!(m.look());
+    assert_eq!(m.events("fx_auto_exit_failed"), 1, "said once");
+    // The fill shows at the provider: the position is read at the next reading, and closed.
+    m.desk.fake.fills.borrow_mut().push(json!({
+        "fill_id": "f0", "client_id": id, "side": "BUY",
+        "instrument": {"market": "FX", "symbol": "USD_JPY"},
+        "quantity": "100", "price": "150.007", "fee": "0",
+        "at": "2026-11-27T00:00:01.25Z", "position_id": "p0",
+        "position_effect": "OPEN", "realized_pnl": null,
+    }));
+    m.desk.later(31_000);
+    m.look();
+    assert_eq!(m.desk.fake.placed().len(), 2);
+    assert!(m.desk.fake.positions.borrow().is_empty());
+}
+
+/// While the market is closed for the weekend nothing is sent: an exit leaves the stop with
+/// the broker (taking it off for a close that cannot be filled would leave the position
+/// without it), and an entry waits. The first look after the open closes the position.
+#[test]
+fn nothing_is_sent_while_the_market_is_closed_for_the_weekend() {
+    let _one = super::super::auto::one_worker();
+    use crate::fx_live::{closed_for_the_weekend, weekend_opens_at};
+    let m = Marked::new();
+    m.call(&mark(), &signal(true, T0));
+    assert!(m.look(), "a position is held");
+    // The week's last bar ends at the close: its judgement is written down just after.
+    let closed = (1..)
+        .map(|bars| bars * BAR)
+        .find(|after| closed_for_the_weekend(T0 + after))
+        .unwrap();
+    m.desk.later(closed);
+    m.call(&mark(), &signal(false, T0 + closed));
+    assert_eq!(m.methods("orders.cancel"), 0);
+    assert_eq!(m.desk.fake.placed().len(), 1);
+    assert!(m.look(), "the position is still held, with its stop");
+    assert_eq!(m.methods("orders.cancel"), 0);
+    assert_eq!(m.events("fx_auto_exit_failed"), 0);
+    // The market opens: the stop is taken off and the position closed.
+    let opens = weekend_opens_at(T0 + closed).unwrap() - T0;
+    m.desk.later(opens - closed + 1_000);
+    m.look();
+    assert_eq!(m.methods("orders.cancel"), 1);
+    let placed = m.desk.fake.placed();
+    assert_eq!(placed.len(), 2, "{placed:?}");
+    assert_eq!(placed[1]["position_effect"], "CLOSE");
+    // An entry called in the closed hours waits, and is written off when its time ends there.
+    let m = Marked::new();
+    m.desk.later(closed);
+    m.desk
+        .fake
+        .rate("USD_JPY", "150.000", "150.004", T0 + closed);
+    m.call(&mark(), &signal(true, T0 + closed));
+    assert!(m.desk.fake.placed().is_empty());
+    assert!(m.lines("skip").is_empty());
+    m.desk.later(BAR + 1);
+    m.look();
+    assert!(m.desk.fake.placed().is_empty());
+    assert_eq!(m.lines("skip")[0]["reason"], "MARKET_CLOSED");
+}
+
+/// The worker looks at the Service's own data root and at the made-up pair's place, and
+/// sleeps only when neither has anything open: one with nothing open does not put the look
+/// at the other to sleep.
+#[test]
+fn the_worker_sleeps_only_when_no_data_root_has_anything_open() {
+    let _one = super::super::auto::one_worker();
+    use qrp_strategy::live::{AccountStore, BoundDraft};
+    let dir = tempfile::tempdir().unwrap();
+    let (open, idle) = (dir.path().join("open"), dir.path().join("idle"));
+    // An account whose ledger is there and whose provider is not reached: looked at again.
+    let draft = BoundDraft {
+        name: "an account".into(),
+        provider: "nowhere".into(),
+        account: "1".into(),
+        currency: "JPY".into(),
+        label: None,
+        env: Some("PAPER".into()),
+        stage: 2,
+        budget: None,
+        hedging: false,
+        ai_trading: false,
+        consent_at: "2026-12-19T00:00:00Z".into(),
+    };
+    let account = AccountStore::new(&open)
+        .save(None, &draft, "2026-12-19T00:00:00Z")
+        .unwrap();
+    let line = json!({"kind": "plan", "id": "p1", "at": T0, "pair": "USD_JPY",
+        "auto": {"role": "entry", "strategy": {"id": "s1", "version": 1}, "decided": T0,
+            "until": T0 + 60_000},
+        "steps": [{"kind": "MARKET", "side": "BUY", "size": "1"}]});
+    assert!(ledger(&open, account.account_id()).append(T0, line).is_ok());
+    std::fs::create_dir_all(&idle).unwrap();
+    let hub = |root: &Path| crate::provider_hub::Hub::open(root, &root.join("plugins"), "test");
+    let (open_hub, idle_hub) = (hub(&open), hub(&idle));
+    let live = crate::fx_live::FxLive::new(&open);
+    let quiet = |_: &str, _: &str| {};
+    let (open, idle): (Looked<'_>, Looked<'_>) =
+        ((&open, &open_hub, &quiet), (&idle, &idle_hub, &quiet));
+    for desks in [vec![open, idle], vec![idle, open]] {
+        nudge();
+        look(&desks, &live);
+        assert!(awake());
+    }
+    look(&[idle], &live);
+    assert!(!awake());
+}
+
+/// A lot added.
+fn added(decided: i64, qty: f64) -> Signal {
+    Signal {
+        qty: Some(qty),
+        ..signal(true, decided)
+    }
+}
+
+/// A part closed.
+fn parted(decided: i64, qty: f64, reason: &str) -> Signal {
+    Signal {
+        qty: Some(qty),
+        reason: Some(reason.to_owned()),
+        ..signal(false, decided)
+    }
+}
+
+#[test]
+fn a_lot_added_is_a_second_entry_of_the_trade_and_a_part_closed_takes_the_oldest_lot_first() {
+    let _one = super::super::auto::one_worker();
+    let m = Marked::new();
+    m.call(&mark(), &signal(true, T0));
+    assert!(m.look());
+    // A lot of the same size, with its own stop and take-profit (the rules' distances).
+    m.desk.later(BAR);
+    m.lot(&mark(), &added(T0 + BAR, 1.0));
+    let placed = m.desk.fake.placed();
+    assert_eq!(placed.len(), 2, "{placed:?}");
+    assert_eq!(placed[1]["protect"]["kind"], "OCO");
+    assert_eq!(placed[1]["quantity"], "100");
+    assert_eq!(m.desk.fake.positions.borrow().len(), 2);
+    let signals = m.lines("signal");
+    assert_eq!(
+        (signals[1]["call"].clone(), signals[1]["qty"].clone()),
+        (json!("add"), json!(1.0))
+    );
+    let plans = m.lines("plan");
+    assert_eq!(plans[1]["auto"]["role"], "entry");
+    assert_eq!(plans[1]["auto"]["series"], plans[0]["auto"]["series"]);
+    assert_eq!(plans[1]["auto"]["series"], T0);
+    // The same call again (a restart): nothing more is sent.
+    m.lot(&mark(), &added(T0 + BAR, 1.0));
+    assert_eq!(m.desk.fake.placed().len(), 2);
+    // Half the first entry closed: the oldest lot's stop and take-profit are taken off, 50 of
+    // it closed at the market, and the same stop and take put again on the 50 left.
+    m.desk.later(BAR);
+    let cancels = m.methods("orders.cancel");
+    m.lot(&mark(), &parted(T0 + 2 * BAR, 0.5, "SCALE_OUT"));
+    assert_eq!(m.methods("orders.cancel"), cancels + 1);
+    let placed = m.desk.fake.placed();
+    assert_eq!(placed.len(), 4, "{placed:?}");
+    assert_eq!(placed[2]["order_type"]["kind"], "MARKET");
+    assert_eq!(placed[2]["quantity"], "50");
+    assert_eq!(placed[2]["close"]["positions"][0]["id"], "p0");
+    assert_eq!(placed[3]["position_effect"], "CLOSE");
+    assert_eq!(placed[3]["quantity"], "50");
+    let held: Vec<(String, String)> = m
+        .desk
+        .fake
+        .positions
+        .borrow()
+        .iter()
+        .map(|p| {
+            (
+                p["position_id"].as_str().unwrap().to_owned(),
+                p["quantity"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        held,
+        [
+            ("p0".to_owned(), "50".to_owned()),
+            ("p1".to_owned(), "100".to_owned())
+        ]
+    );
+    assert_eq!(m.lines("plan")[2]["auto"]["role"], "part");
+    // A part that the stop left with the broker made is not closed again.
+    m.lot(&mark(), &parted(T0 + 2 * BAR + 1, 1.0, "STOP"));
+    assert_eq!(m.desk.fake.placed().len(), 4);
+    assert_eq!(m.lines("skip").last().unwrap()["reason"], "BROKER_LEVEL");
+    // The close that ends the trade: every lot's stop is taken off and every position closed.
+    m.desk.later(BAR);
+    m.record.set(Some((false, T0 + 3 * BAR)));
+    m.call(&mark(), &signal(false, T0 + 3 * BAR));
+    assert!(m.desk.fake.positions.borrow().is_empty());
+    assert!(!m.look());
+    assert_eq!(m.events("fx_auto_exit_failed"), 0);
+    assert!(!super::super::auto::holds(
+        m.desk.dir.path(),
+        "USD_JPY",
+        "s47"
+    ));
+}
+
+#[test]
+fn a_lot_is_not_added_to_a_trade_that_is_not_held_and_a_size_off_the_unit_is_not_sent() {
+    let _one = super::super::auto::one_worker();
+    // Nothing held: nothing to add to, and nothing to close.
+    let m = Marked::new();
+    m.lot(&mark(), &added(T0, 1.0));
+    assert!(m.desk.fake.placed().is_empty());
+    assert_eq!(m.lines("skip")[0]["reason"], "SERIES_NOT_HELD");
+    m.lot(&mark(), &parted(T0 + BAR, 0.5, "SCALE_OUT"));
+    assert!(m.desk.fake.placed().is_empty());
+    assert_eq!(m.lines("skip")[1]["reason"], "NO_LOT");
+    // A part or a lot whose size is not whole units of the venue is not sent (the unit is 1
+    // here: a size of 1 and half of it).
+    let small = Auto {
+        size: "1".to_owned(),
+        ..mark()
+    };
+    let m = Marked::new();
+    m.call(&small, &signal(true, T0));
+    m.desk.later(BAR);
+    m.lot(&small, &added(T0 + BAR, 0.5));
+    m.lot(&small, &parted(T0 + BAR + 1, 0.5, "SCALE_OUT"));
+    assert_eq!(m.desk.fake.placed().len(), 1);
+    let reasons: Vec<Value> = m
+        .lines("skip")
+        .iter()
+        .map(|l| l["reason"].clone())
+        .collect();
+    assert_eq!(reasons, [json!("UNIT"), json!("UNIT")]);
+}
+
+/// What the made-up venue's restart leaves in the ledger of its account (旧番号 1499): the venue
+/// keeps its orders and positions in the memory of its process, so what the ledger holds open
+/// is not there. These two are the cases of that Issue, with the broker emptied the way a
+/// restart does it.
+#[test]
+fn a_made_up_venue_that_started_again_does_not_leave_a_ghost_that_blocks_the_entries() {
+    let _one = super::super::auto::one_worker();
+    let forgotten = |m: &Marked| {
+        m.desk.fake.positions.borrow_mut().clear();
+        m.desk.fake.orders.borrow_mut().clear();
+    };
+    let write = |m: &Marked| {
+        super::super::auto::forget_what_the_made_up_venue_lost(
+            m.desk.dir.path(),
+            "a9",
+            m.desk.fake.now.get(),
+        )
+    };
+    let holds = |m: &Marked| super::super::auto::holds(m.desk.dir.path(), "USD_JPY", "s47");
+
+    // A resting limit. Before: no look finds it gone, its cancel is never sent and the next
+    // entries are left (HELD) for good. After: it is gone, nothing is sent for it, and the
+    // next entry is sent.
+    let m = Marked::new();
+    m.desk.fake.rest_entries.set(1);
+    m.call(&mark(), &signal(true, T0));
+    assert_eq!(m.desk.fake.orders.borrow()[0]["state"], "PENDING");
+    forgotten(&m);
+    m.desk.later(BAR);
+    m.look();
+    m.desk.later(BAR);
+    m.look();
+    assert_eq!(
+        m.methods("orders.cancel"),
+        0,
+        "a cancel of an order it cannot read"
+    );
+    assert!(holds(&m), "the ghost stands");
+    assert_eq!(write(&m), 1);
+    assert_eq!(m.lines("gone").len(), 1);
+    assert!(!holds(&m), "nothing stands any more");
+    assert_eq!(write(&m), 0, "once");
+    let sent = m.desk.fake.placed().len();
+    m.desk.later(BAR);
+    assert!(!m.look(), "nothing is open");
+    assert_eq!(m.methods("orders.cancel"), 0, "nothing is cancelled for it");
+    m.call(&mark(), &signal(true, T0 + 3 * BAR));
+    assert_eq!(
+        m.desk.fake.placed().len(),
+        sent + 1,
+        "the next entry comes back"
+    );
+
+    // A position that was held with its stop: it is not closed (it is not there), and the next
+    // entry is sent at once, not after the exit of the one that is gone.
+    let m = Marked::new();
+    m.call(&mark(), &signal(true, T0));
+    assert_eq!(m.desk.fake.positions.borrow().len(), 1);
+    forgotten(&m);
+    assert!(holds(&m));
+    assert_eq!(write(&m), 1);
+    assert!(!holds(&m));
+    m.desk.later(BAR);
+    m.call(&mark(), &signal(true, T0 + BAR));
+    assert_eq!(m.desk.fake.placed().len(), 2);
+    assert_eq!(
+        m.desk.fake.positions.borrow().len(),
+        1,
+        "one position, not two"
+    );
+    // The exit of the first, if its record moves on, sends nothing for the one that is gone.
+    assert_eq!(m.methods("orders.cancel"), 0);
+}
+
+/// The lines are written for the made-up place's account alone: the ledger of any other
+/// account, whose broker does not show a record, is not a record the broker lost.
+#[test]
+fn nothing_is_written_for_an_account_that_is_not_the_made_up_venues() {
+    let _one = super::super::auto::one_worker();
+    let m = Marked::new();
+    m.desk.fake.rest_entries.set(1);
+    m.call(&mark(), &signal(true, T0));
+    let tree = |root: &std::path::Path| {
+        let mut files = Vec::new();
+        let mut stack = vec![root.join("fx")];
+        while let Some(at) = stack.pop() {
+            for entry in std::fs::read_dir(&at).into_iter().flatten().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else {
+                    files.push((path.clone(), std::fs::read(&path).unwrap()));
+                }
+            }
+        }
+        files.sort();
+        files
+    };
+    // The data root has the account a9 (the entry rests there). The made-up place is another
+    // directory with an account of its own.
+    let root = m.desk.dir.path();
+    let place = root.join("synth-fx");
+    std::fs::create_dir_all(place.join("fx/auto")).unwrap();
+    crate::home::copy_dir(&root.join("fx/auto/a9"), &place.join("fx/auto/x1")).unwrap();
+    let before = tree(root);
+    let place_before = tree(&place);
+    assert_eq!(
+        super::super::auto::forget_what_the_made_up_venue_lost(&place, "x1", m.desk.fake.now.get()),
+        1
+    );
+    let after = tree(root);
+    let changed: Vec<_> = after
+        .iter()
+        .filter(|file| !file.0.starts_with(&place))
+        .collect();
+    let untouched: Vec<_> = before
+        .iter()
+        .filter(|file| !file.0.starts_with(&place))
+        .collect();
+    assert_eq!(
+        changed, untouched,
+        "the data root's accounts are as they were"
+    );
+    assert_ne!(tree(&place), place_before, "the place's own is written");
+    // And the entry of a9 is still taken off as before when its time ends.
+    m.desk.later(6_000);
+    m.look();
+    m.desk.later(BAR);
+    m.look();
+    assert_eq!(m.methods("orders.cancel"), 1);
+}
+
+/// The place of the made-up pair, opened again (the Service started again), writes the line for
+/// what its account's ledger holds open; the account is the place's own (its id is not a real
+/// account's).
+#[test]
+fn opening_the_made_up_place_writes_the_gone_lines_of_its_own_account() {
+    let _one = super::super::auto::one_worker();
+    let m = Marked::new();
+    m.desk.fake.rest_entries.set(1);
+    m.call(&mark(), &signal(true, T0));
+    let root = m.desk.dir.path();
+    crate::fx_synthetic::turn_on(root).unwrap();
+    let place = crate::fx_synthetic::dir(root);
+    let own = crate::fx_synthetic::account(&place).unwrap().account_id;
+    std::fs::create_dir_all(place.join("fx/auto")).unwrap();
+    crate::home::copy_dir(&root.join("fx/auto/a9"), &place.join("fx/auto").join(&own)).unwrap();
+    let gone = |id: &str| {
+        ledger(&place, id)
+            .lines()
+            .iter()
+            .filter(|l| l["kind"] == "gone")
+            .count()
+    };
+    assert_eq!(gone(&own), 0);
+    let live = crate::fx_live::FxLive::new(root);
+    let _synth = crate::fx_synthetic::open(root, "test", &live).unwrap();
+    assert_eq!(gone(&own), 1, "the resting entry of the place's account");
+    assert_eq!(
+        m.lines("gone").len(),
+        0,
+        "a9 of the data root is not written"
+    );
+}
+
+impl Marked {
+    /// A call that came late is handed over while the record's last call is another (one decided
+    /// after it): the record stays as it is.
+    fn late_call(&self, auto: &Auto, signal: &Signal) {
+        self.bind(Some(auto));
+        called(
+            self.desk.dir.path(),
+            &self.desk.account,
+            &self.desk.fake,
+            auto,
+            signal,
+            &|_, _| self.record.get(),
+            &|line| self.log.borrow_mut().push(line),
+        )
+        .unwrap_or_else(|_| panic!("the call failed"));
+    }
+}
+
+/// Calls decided before the entry of the position held (the bars were judged again and the
+/// calls of the past written down, or handed over late) do not close it: the position is the
+/// entry's, and an exit of the past is not its exit. The exit of the position that is decided
+/// after its entry closes it, late or not, once.
+#[test]
+fn a_call_of_the_past_does_not_close_the_position_of_a_later_entry_and_a_late_exit_closes_it_once()
+{
+    let _one = super::super::auto::one_worker();
+    let m = Marked::new();
+    // The entry of the position held is decided at T0 + 10 bars.
+    let entered = T0 + 10 * BAR;
+    m.call(&mark(), &signal(true, entered));
+    assert!(m.look(), "a position is held");
+    let sent = m.desk.fake.placed().len();
+    assert_eq!(sent, 1);
+    // Sixteen exits and entries of the past (decided before the entry) are handed over, the
+    // record's last is the entry.
+    m.desk.later(12 * BAR);
+    for k in 0..8 {
+        let before = T0 + k * BAR;
+        m.late_call(&mark(), &signal(false, before));
+        let seen_late = Signal {
+            waiting: false,
+            stop: None,
+            take: None,
+            ..signal(true, before)
+        };
+        m.late_call(&mark(), &seen_late);
+    }
+    assert_eq!(
+        m.desk.fake.placed().len(),
+        sent,
+        "{:?}",
+        m.desk.fake.placed()
+    );
+    assert_eq!(m.desk.fake.positions.borrow().len(), 1);
+    // An exit decided after the entry, handed late (the record's last is that exit): closes
+    // the position, and only once.
+    let exit = entered + 3 * BAR;
+    m.record.set(Some((false, exit)));
+    m.late_call(&mark(), &signal(false, exit));
+    m.late_call(&mark(), &signal(false, exit));
+    let closes = m
+        .desk
+        .fake
+        .placed()
+        .iter()
+        .filter(|o| o["position_effect"] == "CLOSE")
+        .count();
+    assert_eq!(closes, 1);
+    assert!(m.desk.fake.positions.borrow().is_empty());
+}
+
+/// A bar that turns a position over decides an exit and an entry at the same time (the record
+/// puts the exit first): the entry is handed over and its position held, and then the exit of
+/// the same time is handed over late: it does not close the position of the entry that follows
+/// it in the record (旧番号 1911).
+#[test]
+fn an_exit_of_the_time_of_an_entry_that_follows_it_does_not_close_that_entrys_position() {
+    let _one = super::super::auto::one_worker();
+    let m = Marked::new();
+    let turned = T0 + 5 * BAR;
+    // The entry comes first (the position it leaves is closed already), the record's last is it.
+    m.call(&mark(), &signal(true, turned));
+    assert!(m.look(), "a position is held");
+    let sent = m.desk.fake.placed().len();
+    m.desk.later(BAR);
+    // The exit of the same bar, handed over after it.
+    m.late_call(&mark(), &signal(false, turned));
+    assert_eq!(m.desk.fake.placed().len(), sent);
+    assert_eq!(m.desk.fake.positions.borrow().len(), 1);
+    // The exit that ends that position, decided after the bar, closes it.
+    m.record.set(Some((false, turned + 2 * BAR)));
+    m.late_call(&mark(), &signal(false, turned + 2 * BAR));
+    assert!(m.desk.fake.positions.borrow().is_empty());
+}

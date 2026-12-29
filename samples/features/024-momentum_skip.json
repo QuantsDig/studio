@@ -1,0 +1,6 @@
+{
+  "name": "momentum_skip",
+  "description": "直近を除くモメンタム（12-1型）",
+  "purpose": "中長期の勢い（直近の動きを除いて測る）",
+  "source": "$Skip:20\n$Lookback:250\ninput primary s: equity_bar\n\nlag(s.adj_close,$Skip)/lag(s.adj_close,$Lookback)-1"
+}

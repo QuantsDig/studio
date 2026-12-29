@@ -1,0 +1,6 @@
+{
+  "name": "macd_ratio",
+  "description": "MACD比",
+  "purpose": "短期と長期の指数移動平均の差（トレンドの向きと強さ）。データの先頭から計算する",
+  "source": "$Short:12\n$Long:26\ninput primary s: equity_bar\n\nema(s.adj_close,$Short,start=first)/ema(s.adj_close,$Long,start=first)-1"
+}

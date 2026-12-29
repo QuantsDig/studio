@@ -1,0 +1,6 @@
+{
+  "name": "volatility60_rank",
+  "description": "60日ボラの百分位（日次リターンの直近60観測の標準偏差 の rank）",
+  "purpose": "銘柄を絞る条件の部品（順位・相場の向き）",
+  "source": "input primary c: equity_bar\nrank(rolling_std(pct_change(c.adj_close, 1), 60))"
+}

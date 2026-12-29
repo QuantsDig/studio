@@ -1,0 +1,20 @@
+# GMOコインの暗号資産の公開 API から(キーは要らない)、約定の1分足の履歴と、約定・最新レートの購読を返す Provider Spec 0.2 のプロバイダ。
+# 私用(取った値は GMOコインでの取引のための研究にだけ使い、本人以外に見せない)。README を参照。
+# QRP 本体のワークスペースには入れない(空の [workspace] で切り離す)。Rust 1.98 / edition 2024 は本体と同じ。
+[package]
+name = "qrp-provider-gmo-coin"
+version = "0.4.0"
+edition = "2024"
+rust-version = "1.98"
+publish = false
+description = "Provider Spec 0.2 provider for GMO Coin crypto 1-minute trade bars, from the public API, no API key (self-use)"
+
+[workspace]
+
+[dependencies]
+# HTTPS は rustls(OS の証明書ストアに依らない、ウェブの既定のルート証明書)。
+ureq = { version = "2", default-features = false, features = ["tls"] }
+serde_json = "1"
+time = { version = "0.3", features = ["formatting", "parsing", "macros"] }
+# 公開 WebSocket(約定・最新レート)。provider-gmo-fx と同じ版・同じ TLS(rustls、ウェブの既定のルート証明書)。
+tungstenite = { version = "0.26", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }

@@ -1,0 +1,6 @@
+{
+  "name": "min_return",
+  "description": "期間内最小日次リターン",
+  "purpose": "期間の中でいちばん大きく下がった日の下げ幅",
+  "source": "$Window:20\ninput primary s: equity_bar\n\nrolling_min(pct_change(s.adj_close,1),$Window)"
+}

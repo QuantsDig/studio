@@ -1,0 +1,8 @@
+{
+  "name": "gmo-fx",
+  "version": "0.7.1",
+  "protocol": {"min": "0.2", "max": "0.2"},
+  "command": {"windows": ["qrp-provider-gmo-fx.exe"], "unix": ["qrp-provider-gmo-fx"]},
+  "hosts": ["forex-api.coin.z.com"],
+  "needs": ["API キーは要りません(GMOコインの公開の値だけを取ります。口座・資産・注文には触れません)。履歴(1分足)・最新レート・リアルタイムのレートを読みます", "インターネットに出られること(forex-api.coin.z.com)", "取った値は GMOコインでの取引のための研究にだけ使い、本人以外に見せない", "GMOコインの約款の主な条件(公式の約款の文を読んだもので、紙面の目視は未): 取得した情報を本サービス利用以外の目的で使うことや第三者へ開示すること、API の商業利用・第三者への提供・解析・再配信などが制限されています。口座のない人にこの条件がどう当てはまるかは約款の文から言い切れないので、読んで判断するのは利用者です。この宣言は GMOコインの判断を示すものではありません。条項: 外国為替FX取引約款(https://coin.z.com/corp_imgs/policy/kawasefx-yakkan.pdf)第20条・第21条第3項、サービス基本約款(https://coin.z.com/corp_imgs/policy/kihon-yakkan.pdf)第14条第1項第15号"]
+}

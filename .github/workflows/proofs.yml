@@ -1,0 +1,42 @@
+name: proofs
+
+# The proofs that an expression reads no later bar (proofs/pit/, Lean 4), by hand only
+# (AGENTS.md §6: GitHub's CI is started by hand; not a merge condition). scripts/check-proofs.sh
+# is the check; Lean is the official release named in proofs/pit/lean-toolchain, downloaded
+# from the Lean repository's releases and compared with the SHA-256 written here (no
+# installer script, no third-party action).
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  LEAN_VERSION: "4.26.0"
+  LEAN_ZIP_SHA256: f65a7b99d81435c14316196b07b94aea40fe6ff969a16b975dbde7ee23a6eaf1
+
+jobs:
+  lean:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - name: The version here is the one in proofs/pit/lean-toolchain
+        run: test "$(cat proofs/pit/lean-toolchain)" = "leanprover/lean4:v$LEAN_VERSION"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        id: lean
+        with:
+          path: ~/lean
+          key: lean-${{ env.LEAN_VERSION }}-linux
+      - name: Download Lean
+        if: steps.lean.outputs.cache-hit != 'true'
+        run: |
+          curl -sSfL -o lean.zip "https://github.com/leanprover/lean4/releases/download/v$LEAN_VERSION/lean-$LEAN_VERSION-linux.zip"
+          echo "$LEAN_ZIP_SHA256  lean.zip" | sha256sum -c -
+          mkdir -p ~/lean
+          unzip -q lean.zip -d ~/lean
+          rm lean.zip
+      - name: scripts/check-proofs.sh
+        run: |
+          export PATH="$HOME/lean/lean-$LEAN_VERSION-linux/bin:$PATH"
+          scripts/check-proofs.sh

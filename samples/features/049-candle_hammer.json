@@ -1,0 +1,6 @@
+{
+  "name": "candle_hammer",
+  "description": "ハンマー: 下ヒゲが実体の2倍以上、上ヒゲが実体の0.5倍以下（陽線・陰線とも。実体0の日は除く）",
+  "purpose": "ローソク足の形の定義。ほかの条件と組み合わせて使う部品",
+  "source": "input primary c: equity_bar\n(min(c.open,c.close) - c.low) >= 2 * abs(c.close - c.open) & (c.high - max(c.open,c.close)) <= abs(c.close - c.open) * 0.5 & c.high > c.low & c.close != c.open"
+}

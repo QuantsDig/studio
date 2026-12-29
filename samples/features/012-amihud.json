@@ -1,0 +1,6 @@
+{
+  "name": "amihud",
+  "description": "Amihud非流動性",
+  "purpose": "売買の薄さ（少ない売買代金で値がどれだけ動くか）",
+  "source": "$Window:20\ninput primary s: equity_bar\n\nrolling_mean(abs(pct_change(s.adj_close,1))/s.turnover,$Window)"
+}

@@ -1,0 +1,211 @@
+/* The currency view (design 2026-11-25-minute-view): the list beside the chart on a wide screen, above it on a narrow one. */
+.fx-view-layout { display: grid; grid-template-columns: minmax(0, 36rem) minmax(0, 1fr); gap: 1rem; align-items: start; }
+/* Laid out by the room the page has (the AI column beside it takes some): below 1200px of its own width the two stack, the chart first. */
+.fx-view { container-type: inline-size; }
+@container (max-width: 1200px) { .fx-view-layout { grid-template-columns: minmax(0, 1fr); } .fx-view-layout > .fx-view-chart { order: -1; } }
+.fx-view-list table { font-size: .85rem; }
+.fx-view-list td.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.fx-view-list th button { font-weight: 700; color: var(--text); text-decoration: none; white-space: nowrap; }
+.fx-view-picked td { background: var(--soft); }
+.fx-up { color: var(--c-1f6fb5); }
+.fx-down { color: var(--c-d9731a); }
+.fx-view-note { font-size: .8rem; margin: .35rem 0 0; }
+.fx-view-tools { display: flex; flex-wrap: wrap; gap: .5rem .75rem; align-items: center; margin-bottom: .4rem; }
+.fx-view-segment { display: inline-flex; flex-wrap: wrap; gap: 0; }
+.fx-view-segment button { background: var(--surface); color: var(--text); border-color: var(--control-border); border-radius: 0; margin-left: -1px; padding: .35rem .6rem; font-weight: 600; }
+.fx-view-segment button:first-child { border-radius: 8px 0 0 8px; margin-left: 0; }
+.fx-view-segment button:last-child { border-radius: 0 8px 8px 0; }
+.fx-view-segment button[aria-pressed="true"] { background: var(--primary); color: var(--on-primary); border-color: var(--primary); }
+/* Also under the pointer: the plain button's hover (styles.css, as specific and later) turned it light grey under white text. */
+.fx-view-tools > button.secondary[aria-pressed="true"], .fx-view-tools > button.secondary[aria-pressed="true"]:hover:not(:disabled) { background: var(--primary); color: var(--on-primary); border-color: var(--primary); }
+.fx-view-side { display: inline-flex; align-items: center; gap: .35rem; font-size: .85rem; min-width: 0; max-width: 100%; }
+/* A select is as wide as its longest option: a long Strategy name made the page wider than an iPhone (516px on 390px).
+   It shrinks to the line and cuts its own text instead. */
+.fx-view-side select { width: auto; min-width: 0; flex: 0 1 auto; text-overflow: ellipsis; }
+.fx-view-candles { position: relative; }
+.fx-view-candles canvas { display: block; touch-action: pan-y; cursor: var(--cursor-cross); outline-offset: 2px; user-select: none; -webkit-user-select: none; }
+.fx-view-readout { font-size: .8rem; font-variant-numeric: tabular-nums; margin: 0 0 .25rem; color: var(--muted, #6b7280); min-height: 1.3em; }
+@media (max-width: 700px), (pointer: coarse) {
+  .fx-view-list td button, .fx-view-list th button { display: inline-flex; align-items: center; min-height: 44px; }
+  .fx-view-segment button { min-height: 44px; }
+}
+
+/* 段3: the binding and the signals of the pair. */
+.fx-signal { display: flex; flex-direction: column; gap: 0.35rem; margin: 0.5rem 0; }
+.fx-signal-row { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
+.fx-signal button[aria-pressed="true"] { background: var(--primary); color: var(--on-primary); border-color: transparent; }
+.fx-signal-calls summary { cursor: pointer; }
+.fx-signal-bound tr[aria-current="true"] td:first-child { font-weight: 600; }
+.fx-signal-acts { display: flex; gap: .75rem; white-space: nowrap; }
+@media (pointer: coarse) { .fx-signal button { min-height: 44px; } }
+
+/* 並べる: the large chart, then the small ones in as many columns as fit. */
+.fx-view-layout-pick { margin: 0 0 .6rem; }
+.fx-grid-small { display: grid; grid-template-columns: repeat(auto-fill, minmax(17rem, 1fr)); gap: .75rem; margin-top: .6rem; }
+/* 並べる on a wide window: the large chart and the small cards side by side, the cards in a column that stays in view, so that picking a card and reading the large chart need no scrolling between them (2026-12-28). */
+@media (min-width: 1100px) {
+  .fx-grid { display: grid; grid-template-columns: minmax(0, 1fr) 27rem; column-gap: .9rem; align-items: start; }
+  .fx-grid > * { grid-column: 1; }
+  .fx-grid > .fx-view-pair { grid-row: 1; }
+  .fx-grid > .fx-grid-small { grid-column: 2; grid-row: 1 / span 6; position: sticky; top: .75rem; max-height: calc(100vh - 1.5rem); overflow-y: auto; margin-top: 0; grid-template-columns: repeat(auto-fill, minmax(12rem, 1fr)); }
+}
+.fx-grid-card { border: 1px solid var(--border); border-radius: 8px; padding: .35rem .5rem .4rem; min-width: 0; }
+.fx-grid-name { display: flex; gap: .6rem; align-items: baseline; width: 100%; text-decoration: none; color: var(--text); font-size: .85rem; font-variant-numeric: tabular-nums; }
+.fx-grid-card .fx-view-candles canvas { cursor: default; }
+
+/* The lines laid over the candles. */
+.fx-overlay { margin: 0 0 .4rem; font-size: .85rem; }
+.fx-overlay > details > summary { cursor: pointer; color: var(--accent); font-weight: 600; }
+.fx-overlay-list { display: flex; flex-wrap: wrap; gap: .5rem 1.5rem; margin-top: .4rem; }
+.fx-overlay-list fieldset { border: 1px solid var(--border); border-radius: 8px; padding: .3rem .6rem .5rem; min-width: 0; }
+.fx-overlay-row { display: flex; flex-wrap: wrap; align-items: center; gap: .25rem .6rem; padding: .15rem 0; }
+.fx-overlay-row > label:first-child { min-width: 10rem; display: inline-flex; gap: .3rem; align-items: center; }
+.fx-overlay-param { display: inline-flex; align-items: center; gap: .25rem; color: var(--muted, #6b7280); }
+.fx-overlay-param input { width: 4.5rem; padding: .15rem .3rem; }
+/* One line a row (the labels' own margin and the inputs' full height made each row 80px). */
+.fx-overlay .fx-overlay-row > label { margin: 0; }
+.fx-overlay .fx-overlay-param input:not([type="checkbox"]) { height: 1.9rem; margin: 0; }
+@media (pointer: coarse) { .fx-overlay .fx-overlay-param input:not([type="checkbox"]) { height: 2.5rem; } }
+.fx-overlay-help { flex-basis: 100%; }
+.fx-overlay-help ul { margin: .3rem 0; padding-left: 1.2rem; }
+@media (pointer: coarse) { .fx-overlay-row input[type="checkbox"] { width: 22px; height: 22px; } }
+/* The time axis under the large chart: an upright drag or wheel there zooms (the rest of the chart leaves the upright moves to the page). */
+.fx-view-axis { position: absolute; left: 0; bottom: 0; touch-action: none; cursor: ns-resize; }
+/* The price labels: an upright drag stretches the prices and holds them (fx-view-yauto gives them back). */
+.fx-view-yaxis { position: absolute; touch-action: none; cursor: ns-resize; }
+.fx-view-yaxis:hover { background: color-mix(in srgb, var(--c-315c9b) 6%, transparent); }
+.fx-view-yauto { position: absolute; font-size: .72rem; padding: 1px 6px; opacity: .9; }
+.fx-view-axis:hover { background: color-mix(in srgb, var(--c-315c9b) 6%, transparent); }
+/* 上位足: the longer frames over the main chart, coarsest on the left; two a row on a narrow screen. */
+.fx-upper { display: grid; grid-template-columns: repeat(var(--n, 4), minmax(0, 1fr)); gap: .5rem; margin: .4rem 0 .6rem; }
+.fx-upper-card { border: 1px solid var(--border); border-radius: 8px; padding: .25rem .4rem .3rem; min-width: 0; }
+.fx-upper-card .fx-view-candles canvas { cursor: default; }
+@media (max-width: 720px) { .fx-upper { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+/* 形の候補: a fold under the lines' tools; the list scrolls in its own box so the page does not fill up. */
+.fx-shapes { margin: .25rem 0 .5rem; }
+.fx-shapes > summary { cursor: pointer; color: var(--accent); font-weight: 600; }
+.fx-shapes-body { display: grid; gap: .4rem; margin-top: .4rem; }
+.fx-shapes-tools { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem .75rem; }
+.fx-shapes .fx-shapes-tools input { width: 4.5rem; margin: 0; }
+.fx-shapes .fx-shapes-tools label { display: flex; align-items: center; gap: .4rem; margin: 0; font-size: .85rem; }
+.fx-shapes-segments { margin: .25rem 0; font-size: .85rem; }
+.fx-shapes-segments > summary { color: var(--accent); cursor: pointer; }
+.fx-shapes-segment-table { border-collapse: collapse; margin: .25rem 0; }
+.fx-shapes-segment-table th, .fx-shapes-segment-table td { padding: .15rem .5rem; border-bottom: 1px solid var(--border); text-align: left; white-space: nowrap; }
+.fx-shapes-segment-table .num { text-align: right; font-variant-numeric: tabular-nums; }
+.fx-shapes-segments { overflow-x: auto; }
+.fx-shapes-list { display: block; max-height: 9.5rem; overflow-y: auto; border: 1px solid var(--border); border-radius: var(--radius-sm, 6px); padding: .25rem .5rem; font-size: .85rem; }
+.fx-shapes .fx-shapes-list label { display: grid; grid-template-columns: auto minmax(8rem, max-content) minmax(0, 1fr); align-items: baseline; gap: 0 .6rem; margin: 0; padding: .3rem 0; line-height: 1.4; }
+.fx-shapes .fx-shapes-list label > .fx-shape-info { grid-column: 3; }
+.fx-shapes .fx-shapes-list input { width: auto; margin: 0; }
+.fx-shape-name { font-weight: 600; }
+.fx-shape-way { font-weight: 400; }
+.fx-families { display: grid; grid-template-columns: max-content 1fr; gap: .15rem .75rem; margin: 0 0 .5rem; font-size: .85rem; }
+.fx-families dt { color: var(--muted); }
+.fx-families dd { margin: 0; }
+@media (max-width: 560px) { .fx-families { grid-template-columns: 1fr; } .fx-families dd { margin-bottom: .25rem; } }
+.fx-shapes-ways { margin: 0; padding-left: 1.1rem; font-size: .85rem; display: grid; gap: .15rem; }
+.fx-shapes-rest > summary { cursor: pointer; color: var(--muted); padding: .3rem 0; }
+@media (max-width: 700px) { .fx-shapes .fx-shapes-list label { min-height: 44px; } }
+
+/* 印の見方: what each mark on the chart is, folded under the readout. */
+.fx-mark-key { font-size: .8rem; margin: .25rem 0 0; color: var(--muted); }
+.fx-mark-key summary { cursor: pointer; }
+.fx-mark-key ul { margin: .25rem 0 .35rem; padding-left: 1.1rem; display: grid; gap: .15rem; }
+.fx-key-glyph { font-family: system-ui, sans-serif; color: var(--text); white-space: nowrap; }
+.fx-key-trade { color: var(--win); }
+.fx-key-shape { color: var(--muted); }
+.fx-key-live { color: color-mix(in srgb, var(--c-315c9b) 25%, transparent); }
+.fx-key-spread { color: color-mix(in srgb, var(--c-315c9b) 35%, transparent); }
+
+.fx-order-buttons { display: inline-flex; gap: .35rem; }
+.fx-order-form { display: grid; grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr)); gap: .5rem .75rem; margin: .5rem 0; }
+.fx-order-form label { display: grid; gap: .2rem; font-size: .85rem; }
+.fx-order-check { display: grid; grid-template-columns: max-content 1fr; gap: .2rem .75rem; margin: .5rem 0; font-size: .9rem; }
+.fx-order-check dt { color: var(--muted); }
+.fx-order-check dd { margin: 0; }
+.fx-order-stopped { margin: .5rem 0; padding: .4rem .6rem; border: 1px solid var(--loss); border-radius: var(--radius-sm); background: color-mix(in srgb, var(--loss) 10%, transparent); font-size: .9rem; }
+.fx-order-desk { margin: .5rem 0; }
+.fx-order-desk > summary { cursor: pointer; }
+.fx-order-account { display: inline-flex; gap: .4rem; align-items: center; margin: .35rem 0; }
+.fx-order-balance { font-size: .85rem; margin: .35rem 0; }
+.fx-order-table { width: 100%; border-collapse: collapse; font-size: .85rem; margin: .35rem 0; }
+.fx-order-table th, .fx-order-table td { padding: .2rem .4rem; border-bottom: 1px solid var(--border); text-align: left; }
+.fx-order-uncovered { background: color-mix(in srgb, var(--loss) 8%, transparent); }
+.fx-order-row-actions { display: flex; flex-wrap: wrap; gap: .3rem; }
+.fx-order-plans { margin: .35rem 0; padding-left: 1.2rem; font-size: .85rem; }
+.fx-order-steps { margin: .5rem 0; padding-left: 1.4rem; font-size: .9rem; }
+.fx-order-refused { color: var(--loss); margin: .35rem 0; padding-left: 1.2rem; font-size: .9rem; }
+@media (max-width: 640px) { .fx-order-table { display: block; overflow-x: auto; } }
+.fx-order-armed { background: var(--primary); color: var(--on-primary); border: 2px solid var(--primary); font-weight: 600; }
+.fx-order-armed:disabled { opacity: .7; }
+.fx-order-strip { display: flex; flex-wrap: wrap; gap: .25rem .75rem; align-items: baseline; margin: .25rem 0; font-size: .85rem; }
+.fx-order-refused-line { color: var(--loss); }
+.fx-order-row-warning { margin: .15rem 0 0; font-size: .8rem; }
+.fx-view-call span { display: block; white-space: nowrap; }
+.fx-order-hint { margin: .2rem 0; font-size: .8rem; }
+.fx-trail-call { margin: .3rem 0; padding: .35rem .6rem; border: 1px solid var(--text); border-radius: var(--radius-sm, 6px); background: var(--surface); font-size: .9rem; }
+.fx-view-tools-below { margin-top: .5rem; }
+.fx-view-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: .25rem 1rem; margin-bottom: .5rem; }
+.fx-view-head h1 { margin: 0; }
+.fx-view-head p { margin: 0; flex: 1 1 18rem; }
+.fx-view-head .fx-view-layout-pick { margin: 0; }
+/* Narrow: the tools tighter (smaller buttons, less space between them), so the chart starts higher. */
+@container (max-width: 900px) {
+  .fx-view-tools { gap: .3rem; }
+  .fx-view-tools button, .fx-view-segment button { padding: .3rem .55rem; font-size: .8rem; }
+  .fx-view-head h1 { font-size: 1.4rem; }
+  .fx-view-head p { display: none; }
+}
+
+/* The trial's totals under the chart: numbers only (回数・勝率・合計 pips・1回平均), no verdict. */
+.fx-trial-sums { display: flex; flex-wrap: wrap; gap: .2rem 1rem; margin: .2rem 0; font-size: .82rem; font-variant-numeric: tabular-nums; }
+
+/* The words of a small chart with no bar in its span, over its empty frame. */
+.fx-view-empty { position: absolute; left: 0; margin: 0; padding: 8px; font-size: .78rem; text-align: center; pointer-events: none; }
+.fx-view-empty-last { display: block; white-space: nowrap; }
+.fx-view-empty button { display: block; margin: .4rem auto 0; pointer-events: auto; }
+.fx-view-none { margin: 1rem 0; }
+/* A position closed lately without a press here, and a press that would now open on the side that closed it (2026-12-05). */
+.fx-order-closed { margin: .25rem 0; font-size: .85rem; }
+.fx-order-fresh { flex-basis: 100%; color: var(--loss); font-size: 1rem; }
+.fx-auto-nostop { padding: .75rem 1rem; border-radius: var(--radius); background: var(--warn-bg); color: var(--warn-text); margin: .5rem 0; }
+.fx-auto-nostop p { margin: .25rem 0 0; }
+/* Their own hover, in their own colours. */
+.fx-view-segment button:hover:not(:disabled):not([aria-pressed="true"]) { background: var(--surface-2); }
+/* The side buttons keep the width of their longest word (「決済(買い)」) from the first drawing: 「買い」 became 「新規買い」 when the positions
+   were read about 3 s later, the row wrapped and the chart went down. */
+.fx-order-buttons .fx-order-side { min-width: 7em; }
+/* The bars of seconds are made here from the trades received, not the venue's: said over the chart while they are drawn. */
+.second-bars-note { padding: .4rem .75rem; border-radius: var(--radius); background: var(--warn-bg); color: var(--warn-text); margin: .4rem 0; font-size: .85rem; }
+
+/* The made-up pair (runtime.md 1.6.2, DIG/JPY): the word 合成 beside its name, in the list and over its chart. */
+.fx-made-up { margin-left: .35rem; padding: 0 .35rem; border-radius: var(--radius); font-size: .7rem; font-weight: 400; line-height: 1.5;
+  background: var(--warn-bg); color: var(--warn-text); white-space: nowrap; }
+/* A phone: the cells closer, so the list's columns come nearer the width (検証 2026-12-22: its right was cut on a phone). */
+@media (max-width: 480px) {
+  .fx-view-list table { font-size: .78rem; }
+  .fx-view-list .qql-table th, .fx-view-list .qql-table td { padding: .3rem .3rem; }
+  /* A unit, a day and the mark 合成 go under their number rather than past the right edge. */
+  .fx-view-list .qql-table td, .fx-view-list td.num, .fx-view-list th button { white-space: normal; }
+}
+.fx-look { flex-basis: 100%; display: flex; flex-direction: column; gap: .35rem; margin: .1rem 0 .4rem 1.4rem; padding-left: .6rem; border-left: 2px solid var(--border); }
+.fx-look-row { display: flex; flex-wrap: wrap; align-items: center; gap: .25rem .6rem; }
+.fx-look label:not(.setup-option) { display: inline-flex; align-items: center; gap: .3rem; margin: 0; }
+.fx-look-name { min-width: 6.5rem; }
+.fx-look input[type="color"] { width: 2.4rem; height: 1.9rem; margin: 0; padding: .1rem; cursor: pointer; }
+.fx-look select { width: auto; height: 1.9rem; margin: 0; padding: .1rem .4rem; }
+.fx-look .fx-overlay-param input:not([type="checkbox"]) { width: 3.6rem; }
+.fx-look-reset { align-self: flex-start; min-height: 1.9rem; padding: .2rem .7rem; }
+@media (pointer: coarse) { .fx-look input[type="color"], .fx-look select, .fx-look-reset { height: 2.5rem; } .fx-look input[type="checkbox"] { width: 22px; height: 22px; } }
+@media (max-width: 480px) { .fx-look { margin-left: .4rem; } }
+.crypto-behind { margin: .4rem 0; padding: .45rem .7rem; border: 1px solid var(--border); border-left: 3px solid var(--accent); border-radius: 6px; font-size: .875rem; }
+.crypto-behind p { margin: .2rem 0; }
+.crypto-behind-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem .8rem; }
+.crypto-behind-actions button { min-height: 2rem; padding: .2rem .7rem; }
+
+/* The upper frames of a symbol whose minute bars end back in time: they are shown up to the last bar, and the card says where it is (QV). */
+.fx-upper-cut { margin-left: .5rem; font-size: .75rem; white-space: nowrap; }
+/* The frame with none above it (the day): the room of the row stays, so that a zoom that brings the row back does not move the chart. */
+.fx-upper-none { display: flex; align-items: center; justify-content: center; border: 1px dashed var(--border); border-radius: 8px; }
+.fx-upper-none p { margin: 0; font-size: .85rem; }

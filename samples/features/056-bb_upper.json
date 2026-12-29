@@ -1,0 +1,6 @@
+{
+  "name": "bb_upper",
+  "description": "ボリンジャーバンド上(+Kσ)",
+  "purpose": "価格軸に重ねる上側の線。既定は20日・2σ",
+  "source": "$Window:20\n$K:2\ninput primary s: equity_bar\n\n(rolling_mean(s.adj_close,$Window)+$K*rolling_std(s.adj_close,$Window))*s.close/s.adj_close"
+}

@@ -1,0 +1,6 @@
+{
+  "name": "dist_low",
+  "description": "期間安値からの距離",
+  "purpose": "期間の安値からどれだけ離れているか",
+  "source": "$Window:20\ninput primary s: equity_bar\n\ns.adj_close/rolling_min(s.adj_low,$Window)-1"
+}

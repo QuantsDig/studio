@@ -1,0 +1,16 @@
+# 撮影・動作確認のための、合成の為替レートを流す Provider Spec 0.2 のプロバイダ。
+# 外へ通信しない。値はすべて作りもので、実在の相場ではない。README を参照。
+# 中身は crates/qrp-synth-fx(本体の隠しコマンド `quantsdig __provider synth-fx` と同じもの)。
+# QRP 本体のワークスペースには入れない(空の [workspace] で切り離す)。Rust 1.98 / edition 2024 は本体と同じ。
+[package]
+name = "qrp-provider-synth-fx"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.98"
+publish = false
+description = "Provider Spec 0.2 provider of invented currency rates for filming and checks"
+
+[workspace]
+
+[dependencies]
+qrp-synth-fx = { path = "../../crates/qrp-synth-fx" }

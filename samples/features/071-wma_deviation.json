@@ -1,0 +1,6 @@
+{
+  "name": "wma_deviation",
+  "description": "加重移動平均乖離率(WMA)",
+  "purpose": "終値が Window 日の加重移動平均(直近ほど重い。重み n,n−1,…,1)からどれだけ離れているか。EMA乖離率・移動平均乖離率と同じ並び。",
+  "source": "$Window:25\ninput primary s: equity_bar\n\ns.adj_close/wma(s.adj_close,$Window)-1\n"
+}

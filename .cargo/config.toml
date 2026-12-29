@@ -1,0 +1,6 @@
+# The processes cargo starts (tests, `cargo run`) keep the keys of sealed data and of the
+# secret files as files under the home they work in, never in the login keychain or DPAPI
+# of the person running them (crates/qrp-cli/src/data_keys.rs). A built binary started
+# outside cargo is not affected.
+[env]
+QRP_DATA_KEYS = "file"

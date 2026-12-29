@@ -1,0 +1,6 @@
+{
+  "name": "dist_high",
+  "description": "期間高値からの距離",
+  "purpose": "期間の高値にどれだけ近いか",
+  "source": "$Window:20\ninput primary s: equity_bar\n\ns.adj_close/rolling_max(s.adj_high,$Window)-1"
+}

@@ -1,0 +1,162 @@
+{
+  "_note": "合成の条件(実在の商品・実在の値ではない)。銘柄コードは英字で始まる(証券コードの割り当てに無い形)。known_at は提供元がその条件を知った(公表した)時刻、effective_from はその条件が効き始める日。 ZZ050・ZZ060 は判断の時刻(日本時間 18:00 = 09:00Z)の境目を試す銘柄: ZZ050 は条件が 09:00:00Z に分かった行、ZZ060 は 1秒後に分かった行。 ZZ070・ZZ080 は known_at の書き方の試験: 秒までの Z 終わり以外(小数秒・時差つき)は、読めないので知らなかった扱い(文字列で比べると先読みになる形)。",
+  "instruments": {
+    "ZZ010": {
+      "history": "FULL",
+      "rows": [
+        {
+          "effective_from": "2026-01-05",
+          "known_at": "2026-01-02T00:00:00Z",
+          "units_per_contract": "1",
+          "min_order_qty": "1",
+          "qty_step": "1",
+          "currency": "JPY",
+          "short": "GRANTED"
+        },
+        {
+          "effective_from": "2026-03-01",
+          "known_at": "2026-04-15T00:00:00Z",
+          "units_per_contract": "1",
+          "min_order_qty": "2",
+          "qty_step": "1",
+          "currency": "JPY",
+          "short": "GRANTED"
+        },
+        {
+          "effective_from": "2026-06-01",
+          "known_at": "2026-05-20T00:00:00Z",
+          "units_per_contract": "1",
+          "min_order_qty": "10",
+          "qty_step": "10",
+          "currency": "JPY",
+          "short": "CONDITIONAL"
+        }
+      ]
+    },
+    "ZZ020": {
+      "history": "CURRENT_ONLY",
+      "rows": [
+        {
+          "effective_from": "2026-11-01",
+          "known_at": "2026-11-01T00:00:00Z",
+          "units_per_contract": "1",
+          "min_order_qty": "5",
+          "qty_step": "5",
+          "currency": "JPY",
+          "short": "DENIED"
+        }
+      ]
+    },
+    "ZZ030": {
+      "history": "FULL",
+      "rows": []
+    },
+    "ZZ040": {
+      "history": "FULL",
+      "rows": [
+        {
+          "effective_from": "2026-01-05",
+          "known_at": "2026-01-02T00:00:00Z",
+          "effective_to": "2026-09-30",
+          "units_per_contract": "1",
+          "min_order_qty": "1",
+          "qty_step": "1",
+          "currency": "JPY",
+          "short": "GRANTED"
+        }
+      ]
+    },
+    "ZZ050": {
+      "history": "FULL",
+      "rows": [
+        {
+          "units_per_contract": "1",
+          "min_order_qty": "1",
+          "qty_step": "1",
+          "currency": "JPY",
+          "short": "GRANTED",
+          "effective_from": "2026-01-05",
+          "known_at": "2026-01-02T00:00:00Z"
+        },
+        {
+          "units_per_contract": "1",
+          "min_order_qty": "3",
+          "qty_step": "3",
+          "currency": "JPY",
+          "short": "GRANTED",
+          "effective_from": "2026-07-01",
+          "known_at": "2026-07-01T09:00:00Z"
+        }
+      ]
+    },
+    "ZZ060": {
+      "history": "FULL",
+      "rows": [
+        {
+          "units_per_contract": "1",
+          "min_order_qty": "1",
+          "qty_step": "1",
+          "currency": "JPY",
+          "short": "GRANTED",
+          "effective_from": "2026-01-05",
+          "known_at": "2026-01-02T00:00:00Z"
+        },
+        {
+          "units_per_contract": "1",
+          "min_order_qty": "3",
+          "qty_step": "3",
+          "currency": "JPY",
+          "short": "GRANTED",
+          "effective_from": "2026-07-01",
+          "known_at": "2026-07-01T09:00:01Z"
+        }
+      ]
+    },
+    "ZZ070": {
+      "history": "FULL",
+      "rows": [
+        {
+          "units_per_contract": "1",
+          "min_order_qty": "1",
+          "qty_step": "1",
+          "currency": "JPY",
+          "short": "GRANTED",
+          "effective_from": "2026-01-05",
+          "known_at": "2026-01-02T00:00:00Z"
+        },
+        {
+          "units_per_contract": "1",
+          "min_order_qty": "3",
+          "qty_step": "3",
+          "currency": "JPY",
+          "short": "GRANTED",
+          "effective_from": "2026-07-01",
+          "known_at": "2026-07-01T09:00:00.5Z"
+        }
+      ]
+    },
+    "ZZ080": {
+      "history": "FULL",
+      "rows": [
+        {
+          "units_per_contract": "1",
+          "min_order_qty": "1",
+          "qty_step": "1",
+          "currency": "JPY",
+          "short": "GRANTED",
+          "effective_from": "2026-01-05",
+          "known_at": "2026-01-02T00:00:00Z"
+        },
+        {
+          "units_per_contract": "1",
+          "min_order_qty": "3",
+          "qty_step": "3",
+          "currency": "JPY",
+          "short": "GRANTED",
+          "effective_from": "2026-07-01",
+          "known_at": "2026-07-01T09:00:00-05:00"
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,160 @@
+name: memory
+
+# The memory checks (verification.md §1.1), started by hand: scripts/check-memory.sh on
+# Linux, and cargo-careful over the tests of the Windows parts on Windows, whose unsafe code
+# (cfg(windows)) no other machine runs. Not a merge condition: nothing waits for it, and a
+# failure opens an issue. It has no schedule in this repository (it runs by hand only, to keep
+# the Actions minutes of this repository for what a person starts).
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+env:
+  CARGO_TERM_COLOR: always
+  # Lines for a sanitizer's report and a panic's backtrace, without the rest of the debug
+  # information: the builds of three checks stay within a runner's disk.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_PROFILE_TEST_DEBUG: line-tables-only
+
+jobs:
+  linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [careful, asan, miri]
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      # The hosted runner's disk is small, and the debug builds of the whole workspace and of
+      # the standard library cargo-careful builds fill it: the run of 2026-12-20 (2,006 tests, a
+      # week after 1,804 had passed) ended with 49 MB left, and the tests that copy the dist into a
+      # temporary directory failed with "No space left on device". What the image
+      # ships and these checks never use (.NET, the Android SDK, GHC, CodeQL) is removed first;
+      # the sizes before and after are in the log, to see how much room is left as the tests grow.
+      - name: Free disk space
+        run: |
+          df -h /
+          for dir in /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL; do
+            if [ -e "$dir" ]; then
+              sudo du -sh "$dir" 2>/dev/null || true
+              sudo rm -rf "$dir" &
+            fi
+          done
+          wait
+          df -h /
+      - name: Install nightly, cargo-careful and cargo-nextest
+        run: |
+          rustup toolchain install nightly --profile minimal --component miri --component rust-src
+          cargo +nightly install cargo-careful --locked
+          curl -LsSf https://get.nexte.st/latest/linux | tar zxf - -C "${CARGO_HOME:-$HOME/.cargo}/bin"
+      - name: scripts/check-memory.sh ${{ matrix.check }}
+        run: scripts/check-memory.sh ${{ matrix.check }}
+      - name: Disk left
+        if: ${{ always() }}
+        run: |
+          df -h /
+          du -sh target/memory 2>/dev/null || true
+
+  windows:
+    # On GitHub's Windows runner: cargo-careful over the tests of the Windows parts.
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - name: Install nightly and cargo-careful
+        run: |
+          rustup toolchain install nightly --profile minimal --component rust-src
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +nightly install cargo-careful --locked
+      - name: cargo-careful over the tests of the Windows parts
+        # The tests the workflow `windows` runs, with the standard library's debug assertions
+        # and the checks of unsafe preconditions: the key files' DACL (private.rs), the free
+        # disk, the peak working set, the physical memory and positional files.
+        run: |
+          cargo +nightly careful test -p qrp-cli --bin quantsdig -- private:: setup:: home:: agent:: derived:: demo::tests::the_free_disk
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +nightly careful test -p qrp-data --lib -- peak_rss fsys versions_rewrite memory
+
+  supply-chain:
+    # The weekly look at the dependencies, the secrets and the third-party material (旧Issue 1867,
+    # docs/spec/verification.md §1): scripts/supply-chain.mjs `weekly` takes the public lists of known problems
+    # (RustSec through cargo deny, OSV's npm list) on the hosted runner and matches them here: nothing of the
+    # repository leaves GitHub. It does not build the workspace (cargo-deny reads the locks), so the disk stays
+    # empty of what filled the runner in 旧Issue 1568. What a failed run says (a finding, a list that is old, a
+    # check that could not run) is in the log and in the summary of the run. The machine's own nightly run
+    # (scripts/supply-chain-daily.sh, 21:00) is the daily one; this is the second pair of eyes, from outside.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      # The last 200 commits of the default branch: the locks of a week ago are compared with today's.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          fetch-depth: 200
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020  # v4.4.0
+        with:
+          node-version: 24
+      # The tool of the check is pinned too: a new version of it must not change what this job finds without a change
+      # here (0.22.2 is the version the machine's nightly run uses; to move it, change both and run the job by hand).
+      - name: Install the pinned toolchain and cargo-deny
+        run: |
+          rustup toolchain install
+          cargo install cargo-deny --locked --version 0.22.2
+      - name: The collation
+        run: |
+          mkdir -p "$RUNNER_TEMP/supply-chain"
+          base=$(git rev-list -1 --before="7 days ago" HEAD || true)
+          args=()
+          if [ -n "$base" ]; then args+=(--base "$base"); fi
+          node scripts/supply-chain.mjs weekly --fetch "${args[@]}" \
+            --state "$RUNNER_TEMP/supply-chain/state.json" --osv "$RUNNER_TEMP/supply-chain/osv-npm-all.zip" \
+            --summary "$RUNNER_TEMP/supply-chain/summary.md" | tee "$RUNNER_TEMP/supply-chain/out.txt"
+        # bash with pipefail (the default of `shell: bash`): the step ends with the script's exit code (1 a finding, 2 a check
+        # that could not run or a list that is old), not with tee's.
+        shell: bash
+      - name: What it says
+        if: ${{ always() }}
+        run: |
+          for file in out.txt summary.md; do
+            if [ -f "$RUNNER_TEMP/supply-chain/$file" ]; then
+              echo '```' >> "$GITHUB_STEP_SUMMARY"
+              cat "$RUNNER_TEMP/supply-chain/$file" >> "$GITHUB_STEP_SUMMARY"
+              echo '```' >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
+
+  report:
+    # One open issue for the failures: a failed run opens it or adds a line to it. The memory checks and the
+    # dependency collation have each their own issue (their titles differ).
+    needs: [linux, windows, supply-chain]
+    if: ${{ failure() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Open or update the issues
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          LINUX: ${{ needs.linux.result }}
+          WINDOWS: ${{ needs.windows.result }}
+          SUPPLY: ${{ needs.supply-chain.result }}
+        run: |
+          open_or_add() {
+            title="$1"
+            body="$2"
+            number=$(gh issue list --state open --search "in:title \"$title\"" --json number --jq '.[0].number')
+            if [ -n "$number" ]; then
+              gh issue comment "$number" --body "$body"
+            else
+              gh issue create --title "$title" --body "$body"
+            fi
+          }
+          if [ "$LINUX" = failure ] || [ "$WINDOWS" = failure ]; then
+            open_or_add "メモリの検査（workflow memory）が落ちた" "linux: $LINUX、windows: $WINDOWS（${GITHUB_SHA}）。$RUN_URL"
+          fi
+          if [ "$SUPPLY" = failure ]; then
+            open_or_add "依存の照合（workflow memory の supply-chain）が落ちた" "supply-chain: $SUPPLY（${GITHUB_SHA}）。見つけた物か、検査できなかった物か、一覧が古い物かは、run のまとめ（Summary）を見る。$RUN_URL"
+          fi

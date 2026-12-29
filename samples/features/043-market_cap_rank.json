@@ -1,0 +1,6 @@
+{
+  "name": "market_cap_rank",
+  "description": "時価総額の百分位（rank）",
+  "purpose": "銘柄を絞る条件の部品（順位・相場の向き）",
+  "source": "input primary c: equity_bar\nrank(c.market_cap)"
+}

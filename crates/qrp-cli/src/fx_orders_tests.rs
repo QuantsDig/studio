@@ -1,0 +1,1949 @@
+//! The orders pressed for by hand, against a broker that lives in memory. Every rate here is
+//! made up; no order leaves the test.
+
+use std::cell::{Cell, RefCell};
+
+use super::*;
+
+const T0: i64 = 1_795_000_000_000;
+
+fn none(_: Value) {}
+
+/// A broker in memory that takes the orders of provider.md §4.6.
+struct Fake {
+    now: Cell<i64>,
+    quotes: RefCell<BTreeMap<String, Quote>>,
+    equity: RefCell<String>,
+    positions: RefCell<Vec<Value>>,
+    orders: RefCell<Vec<Value>>,
+    fills: RefCell<Vec<Value>>,
+    /// Every call made, in order.
+    calls: RefCell<Vec<(String, Value)>>,
+    /// How many of the next protective orders are refused.
+    refuse_guards: Cell<u32>,
+    /// The next protective orders are refused for the company's rate (`RATE_LIMITED`).
+    rate_limit_guards: Cell<u32>,
+    /// The next order is taken and its answer is lost.
+    lose_answer: Cell<bool>,
+    /// The next order is taken, with a record that only shows later.
+    hide_record: Cell<bool>,
+    /// The market order fills this far from the rate, against the one who orders.
+    slip: Cell<Decimal>,
+    /// The widest hours of the spread, as the history would measure them.
+    wide: Cell<Option<Wide>>,
+    /// The next new limits rest whatever the rate, and the next market orders are refused.
+    rest_entries: Cell<u32>,
+    refuse_markets: Cell<u32>,
+    /// The next cancels of the legs of a filled order are taken and not finished at once.
+    slow_cancels: Cell<u32>,
+}
+
+impl Fake {
+    fn new() -> Fake {
+        let fake = Fake {
+            now: Cell::new(T0),
+            quotes: RefCell::default(),
+            equity: RefCell::new("10000".to_owned()),
+            positions: RefCell::default(),
+            orders: RefCell::default(),
+            fills: RefCell::default(),
+            calls: RefCell::default(),
+            refuse_guards: Cell::new(0),
+            rate_limit_guards: Cell::new(0),
+            lose_answer: Cell::new(false),
+            hide_record: Cell::new(false),
+            slip: Cell::new(Decimal::ZERO),
+            wide: Cell::new(None),
+            rest_entries: Cell::new(0),
+            refuse_markets: Cell::new(0),
+            slow_cancels: Cell::new(0),
+        };
+        fake.rate("USD_JPY", "150.000", "150.004", T0);
+        fake
+    }
+
+    fn rate(&self, pair: &str, bid: &str, ask: &str, at: i64) {
+        let d = |t: &str| Decimal::from_str(t).unwrap();
+        self.quotes.borrow_mut().insert(
+            pair.to_owned(),
+            Quote {
+                bid: d(bid),
+                ask: d(ask),
+                at,
+                source_t: at - 20,
+            },
+        );
+    }
+
+    fn holds(&self, id: &str, pair: &str, side: &str, size: &str, price: &str) {
+        self.positions.borrow_mut().push(json!({
+            "instrument": {"market": "FX", "symbol": pair}, "side": side, "quantity": size,
+            "avg_price": price, "position_id": id, "opened_at": "2026-11-27T00:00:00Z",
+        }));
+    }
+
+    /// The cancels taken and not finished are finished.
+    fn finish_cancels(&self) {
+        for order in self.orders.borrow_mut().iter_mut() {
+            for leg in order["x-legs"].as_array_mut().into_iter().flatten() {
+                if leg["status"] == "CANCELING" {
+                    leg["status"] = json!("CANCELED");
+                }
+            }
+        }
+    }
+
+    fn placed(&self) -> Vec<Value> {
+        self.calls
+            .borrow()
+            .iter()
+            .filter(|(method, _)| method == "orders.place")
+            .map(|(_, params)| params.clone())
+            .collect()
+    }
+
+    fn place(&self, params: &Value) -> Called {
+        let id = params["client_id"].clone();
+        if let Some(known) = self.orders.borrow().iter().find(|o| o["client_id"] == id) {
+            return Called::Ok(known.clone());
+        }
+        let pair = params["instrument"]["symbol"].as_str().unwrap().to_owned();
+        let side = params["side"].as_str().unwrap();
+        let kind = params["order_type"]["kind"].as_str().unwrap();
+        let open = params["position_effect"] == "OPEN";
+        let mut record = params.clone();
+        record["filled_quantity"] = json!("0");
+        let quote = self.quotes.borrow()[&pair];
+        // A new limit with its stop (IFD・IFDOCO) fills at once when the rate is at its price.
+        let at_entry = kind == "LIMIT" && open && params["protect"].is_object();
+        let rests = at_entry && self.rest_entries.get() > 0;
+        if rests {
+            self.rest_entries.set(self.rest_entries.get() - 1);
+        }
+        if kind == "MARKET" && self.refuse_markets.get() > 0 {
+            self.refuse_markets.set(self.refuse_markets.get() - 1);
+            return Called::Refused("BROKER_REJECTED".to_owned());
+        }
+        let reached = at_entry && !rests && {
+            let limit = dec(&params["order_type"]["price"]).unwrap();
+            if side == "BUY" {
+                quote.ask <= limit
+            } else {
+                quote.bid >= limit
+            }
+        };
+        if at_entry {
+            let protect = &params["protect"];
+            let mut legs = vec![
+                json!({"role": "entry", "status": if reached { "EXECUTED" } else { "ORDERED" }}),
+            ];
+            if protect["limit_price"].is_string() {
+                legs.push(json!({"role": "take_profit", "status": if reached { "ORDERED" } else { "WAITING" }}));
+            }
+            legs.push(
+                json!({"role": "stop_loss", "status": if reached { "ORDERED" } else { "WAITING" }}),
+            );
+            record["x-legs"] = json!(legs);
+        }
+        if kind == "MARKET" || reached {
+            let price = if side == "BUY" {
+                quote.ask + self.slip.get()
+            } else {
+                quote.bid - self.slip.get()
+            };
+            let bound = dec(&params["order_type"]["bound"]);
+            let outside = bound.is_some_and(|b| if side == "BUY" { price > b } else { price < b });
+            if outside {
+                record["state"] = json!("EXPIRED");
+                record["reason"] = json!("PRICE_BOUND");
+            } else {
+                let count = self.fills.borrow().len();
+                let position = if open {
+                    let position = format!("p{count}");
+                    self.holds(
+                        &position,
+                        &pair,
+                        side,
+                        params["quantity"].as_str().unwrap(),
+                        &text(price),
+                    );
+                    position
+                } else {
+                    let target = &params["close"]["positions"][0];
+                    let mut held = self.positions.borrow_mut();
+                    let Some(at) = held.iter().position(|p| p["position_id"] == target["id"])
+                    else {
+                        return Called::Refused("ORDER_NOT_ALLOWED".to_owned());
+                    };
+                    let left =
+                        dec(&held[at]["quantity"]).unwrap() - dec(&target["quantity"]).unwrap();
+                    if left.is_zero() {
+                        held.remove(at);
+                    } else {
+                        held[at]["quantity"] = json!(text(left));
+                    }
+                    target["id"].as_str().unwrap().to_owned()
+                };
+                self.fills.borrow_mut().push(json!({
+                    "fill_id": format!("f{count}"), "client_id": id, "side": side,
+                    "instrument": {"market": "FX", "symbol": pair},
+                    "quantity": params["quantity"], "price": text(price), "fee": "0",
+                    "at": "2026-11-27T00:00:01.25Z", "position_id": position,
+                    "position_effect": params["position_effect"],
+                    "realized_pnl": if open { Value::Null } else { json!("0") },
+                }));
+                record["state"] = json!("FILLED");
+                record["filled_quantity"] = params["quantity"].clone();
+                record["avg_price"] = json!(text(price));
+                record["x-timing"] = json!({"round_trip_ms": 40, "lookup_ms": 15});
+                record["x-fills"] = json!([self.fills.borrow().last()]);
+            }
+        } else {
+            if self.rate_limit_guards.get() > 0 {
+                self.rate_limit_guards.set(self.rate_limit_guards.get() - 1);
+                return Called::Later("RATE_LIMITED".to_owned());
+            }
+            if self.refuse_guards.get() > 0 {
+                self.refuse_guards.set(self.refuse_guards.get() - 1);
+                return Called::Refused("BROKER_REJECTED".to_owned());
+            }
+            record["state"] = json!("PENDING");
+        }
+        if self.hide_record.replace(false) {
+            record["x-hidden"] = json!(true);
+            self.orders.borrow_mut().push(record);
+            return Called::Unknown("TIMEOUT".to_owned());
+        }
+        self.orders.borrow_mut().push(record.clone());
+        if self.lose_answer.replace(false) {
+            return Called::Unknown("TIMEOUT".to_owned());
+        }
+        Called::Ok(record)
+    }
+}
+
+impl Venue for Fake {
+    fn spec(&self) -> Result<Value, Response> {
+        Ok(json!({"features": {"orders.place": {
+        "position_effects": ["OPEN", "CLOSE"], "min_unit": 1,
+        "order_types": [
+            {"kind": "MARKET", "position_effect": "OPEN", "bound": true},
+            {"kind": "LIMIT", "position_effect": "OPEN", "attach": "AT_ENTRY", "protect": ["STOP", "OCO"]},
+            {"kind": "MARKET", "position_effect": "CLOSE"},
+            {"kind": "LIMIT", "position_effect": "CLOSE", "attach": "AFTER_FILL"},
+            {"kind": "STOP", "position_effect": "CLOSE", "attach": "AFTER_FILL"},
+            {"kind": "OCO", "position_effect": "CLOSE", "attach": "AFTER_FILL"},
+        ]}}}))
+    }
+
+    fn call(&self, method: &str, params: &Value) -> Called {
+        self.calls
+            .borrow_mut()
+            .push((method.to_owned(), params.clone()));
+        match method {
+            "account.positions" => Called::Ok(json!({"positions": *self.positions.borrow()})),
+            "account.balance" => Called::Ok(json!({"balances": [{
+                "currency": "JPY", "cash": *self.equity.borrow(),
+                "buying_power": *self.equity.borrow(), "net_liquidation": *self.equity.borrow(),
+            }]})),
+            "fills.list" => Called::Ok(json!({"fills": *self.fills.borrow()})),
+            "orders.list" => Called::Ok(json!({"orders": self
+                .orders
+                .borrow()
+                .iter()
+                .filter(|o| o["x-hidden"].is_null())
+                .filter(|o| params["client_id"].is_null() || o["client_id"] == params["client_id"])
+                .cloned()
+                .collect::<Vec<_>>()})),
+            "orders.cancel" => {
+                let mut orders = self.orders.borrow_mut();
+                let legs_rest = |o: &Value| {
+                    o["x-legs"].as_array().is_some_and(|legs| {
+                        legs.iter()
+                            .any(|l| l["role"] != "entry" && l["status"] == "ORDERED")
+                    })
+                };
+                match orders.iter_mut().find(|o| {
+                    o["client_id"] == params["client_id"]
+                        && (o["state"] == "PENDING" || o["state"] == "FILLED" && legs_rest(o))
+                }) {
+                    Some(order) if order["state"] == "FILLED" => {
+                        // An IFDOCO filled: what is taken off is its legs.
+                        let slow = self.slow_cancels.get() > 0;
+                        if slow {
+                            self.slow_cancels.set(self.slow_cancels.get() - 1);
+                        }
+                        for leg in order["x-legs"].as_array_mut().unwrap() {
+                            if leg["role"] != "entry" {
+                                leg["status"] = json!(if slow { "CANCELING" } else { "CANCELED" });
+                            }
+                        }
+                        Called::Ok(order.clone())
+                    }
+                    Some(order) => {
+                        order["state"] = json!("CANCELLED");
+                        Called::Ok(order.clone())
+                    }
+                    None => Called::Refused("CANCEL_NOT_ALLOWED".to_owned()),
+                }
+            }
+            "orders.place" => self.place(params),
+            _ => Called::Refused("METHOD_NOT_FOUND".to_owned()),
+        }
+    }
+
+    fn quote(&self, pair: &str) -> Option<Quote> {
+        self.quotes.borrow().get(pair).copied()
+    }
+
+    fn now(&self) -> i64 {
+        self.now.get()
+    }
+
+    fn wide_spread(&self, _pair: &str) -> Option<Wide> {
+        self.wide.get()
+    }
+}
+
+fn account(stage: u8, hedging: bool) -> BoundAccount {
+    BoundAccount {
+        account_id: "a9".to_owned(),
+        version: 1,
+        name: "為替".to_owned(),
+        provider: "fake".to_owned(),
+        account: "FAKE-FX".to_owned(),
+        currency: "JPY".to_owned(),
+        label: None,
+        env: Some("REAL".to_owned()),
+        stage,
+        budget: None,
+        hedging,
+        ai_trading: false,
+        consent_at: "2026-11-27T00:00:00Z".to_owned(),
+        saved_at: "2026-11-27T00:00:00Z".to_owned(),
+    }
+}
+
+fn body(answer: Answer) -> (u16, Value) {
+    let response = answer.unwrap_or_else(|r| r);
+    (
+        response.status,
+        serde_json::from_slice(&response.body).unwrap(),
+    )
+}
+
+struct Desk {
+    dir: tempfile::TempDir,
+    account: BoundAccount,
+    fake: Fake,
+}
+
+impl Desk {
+    fn new() -> Desk {
+        Desk {
+            dir: tempfile::tempdir().unwrap(),
+            account: account(2, false),
+            fake: Fake::new(),
+        }
+    }
+
+    fn post(&self, body_: Value) -> (u16, Value) {
+        let now = self.fake.now.get();
+        body(post(
+            self.dir.path(),
+            &self.account,
+            &self.fake,
+            &body_,
+            now,
+            &none,
+        ))
+    }
+
+    /// The first press: what one more press would send.
+    fn arm(&self, mut intent: Value) -> (u16, Value) {
+        intent["dry_run"] = json!(true);
+        self.post(intent)
+    }
+
+    /// The second press of the plan.
+    fn press(&self, plan: &Value) -> (u16, Value) {
+        self.post(json!({"plan_id": plan["plan_id"], "human_confirmed": true,
+            "pressed_at": self.fake.now.get() - 20}))
+    }
+
+    fn later(&self, ms: i64) {
+        self.fake.now.set(self.fake.now.get() + ms);
+        // The rate keeps coming.
+        let mut quotes = self.fake.quotes.borrow_mut();
+        for quote in quotes.values_mut() {
+            quote.at = self.fake.now.get();
+        }
+    }
+
+    fn tick(&self) -> bool {
+        tick(
+            self.dir.path(),
+            &self.account,
+            &self.fake,
+            self.fake.now.get(),
+            &none,
+        )
+        .unwrap_or_else(|_| panic!("the look failed"))
+    }
+
+    fn held(&self) -> Value {
+        body(held(
+            self.dir.path(),
+            &self.account,
+            &self.fake,
+            self.fake.now.get(),
+        ))
+        .1
+    }
+
+    fn orders(&self) -> Value {
+        body(orders(
+            self.dir.path(),
+            &self.account,
+            &self.fake,
+            None,
+            self.fake.now.get(),
+        ))
+        .1
+    }
+
+    fn ledger(&self) -> Vec<Value> {
+        Ledger::new(self.dir.path(), "a9").lines().to_vec()
+    }
+}
+
+fn buy(stop: Option<&str>) -> Value {
+    let mut intent = json!({"pair": "USD_JPY", "action": "open", "side": "BUY", "size": "100",
+        "bound_pips": "2"});
+    if let Some(stop) = stop {
+        intent["stop_pips"] = json!(stop);
+    }
+    intent
+}
+
+fn check<'a>(plan: &'a Value, name: &str) -> &'a Value {
+    plan["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == name)
+        .unwrap_or(&Value::Null)
+}
+
+#[test]
+fn the_first_press_shows_the_steps_and_sends_nothing() {
+    let desk = Desk::new();
+    let (status, plan) = desk.arm(buy(Some("20")));
+    assert_eq!(status, 200, "{plan}");
+    let steps = plan["steps"].as_array().unwrap();
+    assert_eq!(steps.len(), 2);
+    assert_eq!(steps[0]["kind"], "MARKET");
+    assert_eq!(steps[0]["position_effect"], "OPEN");
+    // The ask and two pips.
+    assert_eq!(steps[0]["bound"], "150.024");
+    assert_eq!(steps[1]["kind"], "STOP");
+    assert_eq!(steps[1]["when"], "AFTER_FILL");
+    assert_eq!(plan["expires_at"], T0 + PLAN_FOR_MS);
+    assert_eq!(check(&plan, "leverage")["effective"], "1.5");
+    assert!(check(&plan, "stop_present")["warning"].is_null());
+    assert!(desk.fake.placed().is_empty());
+    assert!(desk.ledger().is_empty());
+    // The id heads the orders' own, which the broker takes as letters and digits up to 36.
+    for step in steps {
+        let id = step["client_id"].as_str().unwrap();
+        assert!(
+            id.len() <= 36 && id.bytes().all(|b| b.is_ascii_alphanumeric()),
+            "{id}"
+        );
+    }
+}
+
+#[test]
+fn the_second_press_sends_what_was_shown_and_puts_the_stop_on_the_fill() {
+    let desk = Desk::new();
+    desk.fake.slip.set(Decimal::new(3, 3));
+    let (_, plan) = desk.arm(buy(Some("20")));
+    desk.later(400);
+    // A press that carries other numbers changes nothing: only the plan's id is read.
+    let (status, pressed) = desk.post(json!({"plan_id": plan["plan_id"], "human_confirmed": true,
+        "pressed_at": T0 + 380, "size": "5000", "stop_pips": "1"}));
+    assert_eq!(status, 200, "{pressed}");
+    assert_eq!(pressed["state"], "DONE");
+    let placed = desk.fake.placed();
+    assert_eq!(placed.len(), 2);
+    assert_eq!(placed[0]["quantity"], "100");
+    assert_eq!(
+        placed[0]["order_type"],
+        json!({"kind": "MARKET", "bound": "150.024"})
+    );
+    assert_eq!(placed[0]["position_effect"], "OPEN");
+    assert_eq!(placed[0]["client_id"], plan["steps"][0]["client_id"]);
+    // Filled at 150.007: the stop is 20 pips under the fill, on the position the fill opened.
+    assert_eq!(
+        placed[1]["order_type"],
+        json!({"kind": "STOP", "stop_price": "149.807"})
+    );
+    assert_eq!(placed[1]["side"], "SELL");
+    assert_eq!(placed[1]["position_effect"], "CLOSE");
+    assert_eq!(
+        placed[1]["close"],
+        json!({"positions": [{"id": "p0", "quantity": "100"}]})
+    );
+    // The slip against the rate shown, in pips; times in ms.
+    assert_eq!(pressed["steps"][0]["slip_pips"], "0.3");
+    assert_eq!(pressed["steps"][0]["ms"]["press_to_received"], 20);
+    // Pressed again (a doubled click, a retry of the screen): the same answer, nothing sent.
+    let (status, again) = desk.press(&plan);
+    assert_eq!((status, &again["state"]), (200, &json!("DONE")));
+    assert_eq!(desk.fake.placed().len(), 2);
+    // The position is shown guarded.
+    let held = desk.held();
+    assert_eq!(held["positions"][0]["protect"]["stop_price"], "149.807");
+    assert_eq!(held["positions"][0]["protect"]["covered"], true);
+    assert_eq!(held["positions"][0]["origin"], "qrp");
+    // Times are UTC ms for the screen, whatever form the provider gave.
+    assert_eq!(held["positions"][0]["opened_at"], 1_795_737_600_000_i64);
+    assert_eq!(pressed["steps"][0]["position"], "p0");
+    assert_eq!(held["limits"]["size_max"], "100");
+    assert_eq!(held["limits"]["hedging"], false);
+    // The ledger has the plan, its steps and the fill, with the price.
+    let lines = desk.ledger();
+    assert_eq!(lines[0]["kind"], "plan");
+    assert_eq!(lines[0]["pressed_at"], T0 + 380);
+    assert!(
+        lines
+            .iter()
+            .any(|l| l["kind"] == "fill" && l["price"] == "150.007" && l["origin"] == "qrp")
+    );
+    let seen = desk.orders();
+    assert_eq!(seen["plans"][0]["plan_id"], plan["plan_id"]);
+    assert_eq!(seen["fills"][0]["at"], 1_795_737_601_250_i64);
+}
+
+#[test]
+fn the_log_line_has_times_and_pips_and_no_price() {
+    let desk = Desk::new();
+    let (_, plan) = desk.arm(buy(None));
+    let lines = RefCell::new(Vec::new());
+    let answer = post(
+        desk.dir.path(),
+        &desk.account,
+        &desk.fake,
+        &json!({"plan_id": plan["plan_id"], "human_confirmed": true, "pressed_at": T0 - 30}),
+        T0,
+        &|line| lines.borrow_mut().push(line),
+    );
+    assert_eq!(body(answer).0, 200);
+    let lines = lines.into_inner();
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0]["event"], "fx_order");
+    assert_eq!(lines[0]["slip_pips"], "0");
+    assert_eq!(lines[0]["press_to_received_ms"], 30);
+    assert_eq!(lines[0]["provider_round_trip_ms"], 40);
+    assert_eq!(lines[0]["provider_lookup_ms"], 15);
+    // The rate the fill is measured against: when it came, its own time, and from it on.
+    assert_eq!(lines[0]["origin"], "manual");
+    assert_eq!(lines[0]["at_send"]["tick_received"], T0);
+    assert_eq!(lines[0]["at_send"]["tick_source_t"], T0 - 20);
+    assert_eq!(lines[0]["at_send"]["tick_to_sent_ms"], -30);
+    assert_eq!(lines[0]["at_decided"], Value::Null);
+    let written = lines[0].to_string();
+    assert!(!written.contains("150."), "{written}");
+}
+
+#[test]
+fn a_press_needs_the_person_and_a_plan_that_is_still_good() {
+    let desk = Desk::new();
+    let (_, plan) = desk.arm(buy(None));
+    let (status, refused) = desk.post(json!({"plan_id": plan["plan_id"]}));
+    assert_eq!(
+        (status, &refused["error"]["code"]),
+        (400, &json!("HUMAN_CONFIRMATION_REQUIRED"))
+    );
+    // The rate went past the bound that was shown.
+    desk.fake.rate("USD_JPY", "150.100", "150.104", T0);
+    let (status, refused) = desk.press(&plan);
+    assert_eq!(
+        (status, &refused["error"]["code"]),
+        (409, &json!("FX_PLAN_STALE"))
+    );
+    // Thirty seconds on.
+    desk.fake.rate("USD_JPY", "150.000", "150.004", T0);
+    let (_, plan) = desk.arm(buy(None));
+    desk.later(PLAN_FOR_MS);
+    let (status, refused) = desk.press(&plan);
+    assert_eq!(
+        (status, &refused["error"]["code"]),
+        (409, &json!("FX_PLAN_EXPIRED"))
+    );
+    // A plan nobody made, and one of another account.
+    let (status, _) = desk.post(json!({"plan_id": "zz", "human_confirmed": true}));
+    assert_eq!(status, 409);
+    assert!(desk.fake.placed().is_empty());
+    assert!(desk.ledger().is_empty());
+}
+
+#[test]
+fn the_press_asks_nothing_of_the_provider_before_the_order() {
+    let desk = Desk::new();
+    let (_, plan) = desk.arm(buy(None));
+    let before = desk.fake.calls.borrow().len();
+    desk.press(&plan);
+    assert_eq!(desk.fake.calls.borrow()[before].0, "orders.place");
+}
+
+#[test]
+fn a_position_gone_between_the_presses_is_the_brokers_to_refuse() {
+    let desk = Desk::new();
+    desk.fake.holds("p9", "USD_JPY", "BUY", "100", "150.000");
+    let (_, plan) =
+        desk.arm(json!({"pair": "USD_JPY", "action": "close", "position": "p9", "size": "100"}));
+    desk.fake.positions.borrow_mut().clear();
+    let (status, pressed) = desk.press(&plan);
+    assert_eq!(status, 200);
+    assert_eq!(pressed["steps"][0]["state"], "REJECTED");
+    assert_eq!(pressed["steps"][0]["reason"], "ORDER_NOT_ALLOWED");
+    assert!(desk.fake.positions.borrow().is_empty());
+}
+
+#[test]
+fn one_plan_at_a_time() {
+    let desk = Desk::new();
+    desk.fake.lose_answer.set(true);
+    let (_, first) = desk.arm(buy(None));
+    let (_, second) = desk.arm(buy(None));
+    desk.press(&first);
+    // The first is on its way (its answer was lost): the second is neither sent nor made anew.
+    let (status, refused) = desk.press(&second);
+    assert_eq!(
+        (status, &refused["error"]["code"]),
+        (409, &json!("FX_PLAN_BUSY"))
+    );
+    let (status, refused) = desk.arm(buy(None));
+    assert_eq!(
+        (status, &check(&refused, "busy")["ok"]),
+        (409, &json!(false))
+    );
+    assert_eq!(desk.fake.placed().len(), 1);
+}
+
+#[test]
+fn the_limits_are_one_hundred_and_twice_the_account_without_a_stop() {
+    let desk = Desk::new();
+    let mut more = buy(Some("20"));
+    more["size"] = json!("200");
+    let (status, refused) = desk.arm(more);
+    assert_eq!(status, 409);
+    assert_eq!(check(&refused, "size_limit")["ok"], false);
+    // 100 at 150 against 10,000 is 1.5 times: a warning, and it goes.
+    let (status, plan) = desk.arm(buy(None));
+    assert_eq!(status, 200);
+    assert_eq!(
+        check(&plan, "stop_present")["warning"],
+        "損切りが付いていません"
+    );
+    assert_eq!(check(&plan, "leverage")["ok"], true);
+    // With a position held, the same order comes to 3 times: refused without a stop, taken
+    // with one.
+    desk.fake.holds("p9", "USD_JPY", "BUY", "100", "150.000");
+    let mut add = buy(None);
+    add["action"] = json!("add");
+    let (status, refused) = desk.arm(add.clone());
+    assert_eq!(status, 409, "{refused}");
+    assert_eq!(check(&refused, "leverage")["ok"], false);
+    assert_eq!(check(&refused, "leverage")["effective"], "3");
+    add["stop_pips"] = json!("20");
+    assert_eq!(desk.arm(add).0, 200);
+    // An account whose worth cannot be read: no stop, no order.
+    *desk.fake.equity.borrow_mut() = "0".to_owned();
+    desk.fake.positions.borrow_mut().clear();
+    let (status, refused) = desk.arm(buy(None));
+    assert_eq!(
+        (status, &check(&refused, "leverage")["ok"]),
+        (409, &json!(false))
+    );
+}
+
+#[test]
+fn hedging_is_the_accounts_setting() {
+    let mut desk = Desk::new();
+    desk.fake.holds("p9", "USD_JPY", "BUY", "100", "150.000");
+    let sell = json!({"pair": "USD_JPY", "action": "open", "side": "SELL", "size": "100",
+        "bound_pips": "2", "stop_pips": "20"});
+    let (status, refused) = desk.arm(sell.clone());
+    assert_eq!(status, 409);
+    assert_eq!(check(&refused, "hedge")["ok"], false);
+    desk.account.hedging = true;
+    let (status, plan) = desk.arm(sell);
+    assert_eq!(status, 200, "{plan}");
+    assert_eq!(plan["steps"][0]["bound"], "149.98");
+}
+
+#[test]
+fn an_account_below_the_ordering_stage_and_an_old_rate_are_refused() {
+    let mut desk = Desk::new();
+    desk.account.stage = 1;
+    let (status, refused) = desk.arm(buy(None));
+    assert_eq!(
+        (status, &check(&refused, "stage")["ok"]),
+        (409, &json!(false))
+    );
+    desk.account.stage = 2;
+    desk.fake.now.set(T0 + QUOTE_FRESH_MS + 1);
+    let (status, refused) = desk.arm(buy(None));
+    assert_eq!(
+        (status, &check(&refused, "quote")["ok"]),
+        (409, &json!(false))
+    );
+}
+
+#[test]
+fn an_order_with_no_answer_is_looked_up_and_never_sent_again() {
+    let desk = Desk::new();
+    desk.fake.lose_answer.set(true);
+    let (_, plan) = desk.arm(buy(Some("20")));
+    let (status, pressed) = desk.press(&plan);
+    assert_eq!(status, 200);
+    assert_eq!(pressed["state"], "RUNNING");
+    assert_eq!(pressed["steps"][0]["state"], "UNKNOWN");
+    // The next look finds it filled, and goes on to the stop.
+    desk.later(1_000);
+    assert!(!desk.tick());
+    let market: Vec<Value> = desk
+        .fake
+        .placed()
+        .into_iter()
+        .filter(|o| o["order_type"]["kind"] == "MARKET")
+        .collect();
+    assert_eq!(market.len(), 1);
+    assert_eq!(desk.orders()["plans"][0]["state"], "DONE");
+    assert_eq!(desk.held()["positions"][0]["protect"]["covered"], true);
+}
+
+#[test]
+fn an_order_that_is_never_found_stops_the_plan() {
+    let desk = Desk::new();
+    desk.fake.hide_record.set(true);
+    let (_, plan) = desk.arm(buy(Some("20")));
+    desk.press(&plan);
+    desk.later(5_000);
+    assert!(desk.tick());
+    desk.later(UNKNOWN_FOR_MS);
+    assert!(!desk.tick());
+    let seen = desk.orders();
+    assert_eq!(seen["plans"][0]["state"], "STOPPED");
+    assert_eq!(seen["plans"][0]["stopped"]["code"], "ORDER_UNKNOWN");
+    assert_eq!(desk.fake.placed().len(), 1);
+}
+
+#[test]
+fn a_stop_refused_for_the_rate_is_sent_again_sooner() {
+    let desk = Desk::new();
+    desk.fake.rate_limit_guards.set(1);
+    let (_, plan) = desk.arm(buy(Some("20")));
+    desk.press(&plan);
+    // Every order is sent once, and says so to the provider.
+    assert!(desk.fake.placed().iter().all(|o| o["x-first_send"] == true));
+    // The entry and the refused stop.
+    assert_eq!(desk.fake.placed().len(), 2);
+    desk.later(PROTECT_RATE_GAP_MS - 1);
+    desk.tick();
+    assert_eq!(desk.fake.placed().len(), 2);
+    desk.later(1);
+    desk.tick();
+    assert_eq!(desk.fake.placed().len(), 3);
+    assert_eq!(desk.held()["positions"][0]["protect"]["covered"], true);
+}
+
+#[test]
+fn a_stop_that_is_not_taken_is_tried_three_times_and_then_said() {
+    let desk = Desk::new();
+    desk.fake.refuse_guards.set(2);
+    let (_, plan) = desk.arm(buy(Some("20")));
+    let (_, pressed) = desk.press(&plan);
+    assert_eq!(pressed["state"], "RUNNING");
+    // Not before the gap.
+    desk.later(1_000);
+    assert!(desk.tick());
+    assert_eq!(desk.fake.placed().len(), 2);
+    desk.later(PROTECT_GAP_MS);
+    assert!(desk.tick());
+    desk.later(PROTECT_GAP_MS);
+    assert!(!desk.tick());
+    let placed = desk.fake.placed();
+    // Each try is an order of its own name.
+    let names: Vec<&str> = placed[1..]
+        .iter()
+        .map(|o| o["client_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(names.len(), 3);
+    assert!(names[0] != names[1] && names[1] != names[2]);
+    assert_eq!(desk.held()["positions"][0]["protect"]["covered"], true);
+
+    // Refused every time: the plan stops, the position stays, and no market order closes it.
+    let desk = Desk::new();
+    desk.fake.refuse_guards.set(3);
+    let (_, plan) = desk.arm(buy(Some("20")));
+    desk.press(&plan);
+    for _ in 0..3 {
+        desk.later(PROTECT_GAP_MS);
+        desk.tick();
+    }
+    let seen = desk.orders();
+    assert_eq!(seen["plans"][0]["stopped"]["code"], "PROTECT_NOT_ATTACHED");
+    assert_eq!(desk.fake.placed().len(), 4);
+    assert!(desk.held()["positions"][0]["protect"].is_null());
+    assert_eq!(desk.fake.positions.borrow().len(), 1);
+}
+
+#[test]
+fn a_market_order_outside_its_bound_opens_nothing_and_skips_the_stop() {
+    let desk = Desk::new();
+    desk.fake.slip.set(Decimal::new(5, 2));
+    let (_, plan) = desk.arm(buy(Some("20")));
+    let (_, pressed) = desk.press(&plan);
+    assert_eq!(pressed["state"], "DONE");
+    assert_eq!(pressed["steps"][0]["state"], "EXPIRED");
+    assert_eq!(pressed["steps"][0]["reason"], "PRICE_BOUND");
+    assert_eq!(pressed["steps"][1]["state"], "SKIPPED");
+    assert_eq!(desk.fake.placed().len(), 1);
+}
+
+#[test]
+fn closing_a_half_takes_the_stop_off_and_puts_it_back_on_the_rest() {
+    let desk = Desk::new();
+    let (_, plan) = desk.arm(buy(Some("20")));
+    desk.press(&plan);
+    desk.later(1_000);
+    let (status, plan) =
+        desk.arm(json!({"pair": "USD_JPY", "action": "close", "position": "p0", "size": "50"}));
+    assert_eq!(status, 200, "{plan}");
+    let kinds: Vec<&str> = plan["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, ["CANCEL", "MARKET", "STOP"]);
+    let (_, pressed) = desk.press(&plan);
+    assert_eq!(pressed["state"], "DONE", "{pressed}");
+    let placed = desk.fake.placed();
+    let (close, stop) = (&placed[2], &placed[3]);
+    assert_eq!(close["position_effect"], "CLOSE");
+    assert_eq!(close["side"], "SELL");
+    assert_eq!(
+        close["close"],
+        json!({"positions": [{"id": "p0", "quantity": "50"}]})
+    );
+    // The same price as before, for what is left.
+    assert_eq!(
+        stop["order_type"],
+        json!({"kind": "STOP", "stop_price": "149.804"})
+    );
+    assert_eq!(stop["quantity"], "50");
+    let held = desk.held();
+    assert_eq!(held["positions"][0]["size"], "50");
+    assert_eq!(held["positions"][0]["protect"]["covered"], true);
+    assert_eq!(
+        held["positions"][0]["protect"]["client_ids"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    // More than is held is refused.
+    let (status, _) =
+        desk.arm(json!({"pair": "USD_JPY", "action": "close", "position": "p0", "size": "60"}));
+    assert_eq!(status, 409);
+}
+
+#[test]
+fn closing_all_takes_the_stop_off_first() {
+    let desk = Desk::new();
+    let (_, plan) = desk.arm(buy(Some("20")));
+    desk.press(&plan);
+    desk.later(1_000);
+    let (_, plan) =
+        desk.arm(json!({"pair": "USD_JPY", "action": "close", "position": "p0", "size": "100"}));
+    let (_, pressed) = desk.press(&plan);
+    assert_eq!(pressed["state"], "DONE", "{pressed}");
+    assert_eq!(pressed["steps"].as_array().unwrap().len(), 2);
+    assert!(desk.fake.positions.borrow().is_empty());
+    assert!(
+        desk.fake
+            .orders
+            .borrow()
+            .iter()
+            .all(|o| o["state"] != "PENDING")
+    );
+}
+
+#[test]
+fn a_stop_that_was_already_filled_stops_the_close() {
+    let desk = Desk::new();
+    let (_, plan) = desk.arm(buy(Some("20")));
+    desk.press(&plan);
+    desk.later(1_000);
+    let (_, plan) =
+        desk.arm(json!({"pair": "USD_JPY", "action": "close", "position": "p0", "size": "100"}));
+    // Between the presses the stop is reached at the broker.
+    for order in desk.fake.orders.borrow_mut().iter_mut() {
+        if order["state"] == "PENDING" {
+            order["state"] = json!("FILLED");
+        }
+    }
+    let before = desk.fake.placed().len();
+    let (_, pressed) = desk.press(&plan);
+    // The cancel is refused and the stop is found filled: the market order is not sent.
+    assert_eq!(pressed["state"], "STOPPED", "{pressed}");
+    assert_eq!(pressed["stopped"]["code"], "CANCEL_NOT_DONE");
+    assert_eq!(desk.fake.placed().len(), before);
+}
+
+#[test]
+fn protect_puts_a_stop_and_a_limit_as_one_order_and_cancel_takes_it_off() {
+    let desk = Desk::new();
+    desk.fake.holds("p9", "USD_JPY", "SELL", "100", "150.000");
+    let (status, plan) = desk.arm(
+        json!({"pair": "USD_JPY", "action": "protect", "position": "p9",
+        "stop_pips": "20", "take_price": "149.5"}),
+    );
+    assert_eq!(status, 200, "{plan}");
+    let (_, pressed) = desk.press(&plan);
+    assert_eq!(pressed["state"], "DONE");
+    let placed = desk.fake.placed();
+    // A short position: the stop is above, the order that closes it buys.
+    assert_eq!(
+        placed[0]["order_type"],
+        json!({"kind": "OCO", "stop_price": "150.2", "limit_price": "149.5"})
+    );
+    assert_eq!(placed[0]["side"], "BUY");
+    assert_eq!(desk.held()["positions"][0]["origin"], "outside");
+    let id = placed[0]["client_id"].clone();
+    let (status, plan) =
+        desk.arm(json!({"pair": "USD_JPY", "action": "cancel", "client_ids": [id]}));
+    assert_eq!(status, 200, "{plan}");
+    let (_, pressed) = desk.press(&plan);
+    assert_eq!(pressed["state"], "DONE", "{pressed}");
+    assert!(desk.held()["positions"][0]["protect"].is_null());
+    // An order that is not QRP's is not cancelled from here.
+    let (status, _) =
+        desk.arm(json!({"pair": "USD_JPY", "action": "cancel", "client_ids": ["other"]}));
+    assert_eq!(status, 409);
+}
+
+#[test]
+fn a_fill_made_elsewhere_is_noted_as_from_outside() {
+    let desk = Desk::new();
+    desk.fake.fills.borrow_mut().push(json!({
+        "fill_id": "x1", "client_id": null, "side": "BUY", "quantity": "100", "price": "150.001",
+        "instrument": {"market": "FX", "symbol": "USD_JPY"}, "at": "2026-11-27T00:00:01Z",
+        "position_id": "p7", "position_effect": "OPEN",
+    }));
+    let seen = desk.orders();
+    assert_eq!(seen["fills"][0]["origin"], "outside");
+    // Noted once.
+    assert_eq!(desk.orders()["fills"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn a_plan_that_does_not_end_is_stopped_after_two_minutes() {
+    let desk = Desk::new();
+    desk.fake.refuse_guards.set(1);
+    let (_, plan) = desk.arm(buy(Some("20")));
+    desk.press(&plan);
+    desk.later(PLAN_MOST_MS + 1_000);
+    assert!(!desk.tick());
+    assert_eq!(
+        desk.orders()["plans"][0]["stopped"]["code"],
+        "PLAN_TIMED_OUT"
+    );
+    assert_eq!(desk.fake.placed().len(), 2);
+}
+
+/// A step sent before is read before the two minutes are counted: an order that was taken (and
+/// filled, or left resting) while nobody looked is not a plan that did not end.
+#[test]
+fn a_plan_nobody_looked_at_for_two_minutes_is_read_before_it_is_stopped() {
+    // A new limit with its stop, away from the rate: it rests.
+    let desk = Desk::new();
+    let (_, plan) = desk.arm(ifdoco("5"));
+    desk.press(&plan);
+    desk.later(PLAN_MOST_MS + 600_000);
+    assert!(!desk.tick());
+    let orders = desk.orders();
+    assert_eq!(orders["plans"][0]["state"], "DONE", "{orders}");
+    assert!(orders["plans"][0]["stopped"].is_null(), "{orders}");
+    assert_eq!(desk.fake.placed().len(), 1);
+    // The same, filled at the broker in the meantime: the record says so, and its stop rests.
+    let desk = Desk::new();
+    let (_, plan) = desk.arm(ifdoco("5"));
+    desk.press(&plan);
+    for order in desk.fake.orders.borrow_mut().iter_mut() {
+        order["state"] = json!("FILLED");
+        order["filled_quantity"] = order["quantity"].clone();
+        for leg in order["x-legs"].as_array_mut().unwrap() {
+            leg["status"] = json!(if leg["role"] == "entry" {
+                "EXECUTED"
+            } else {
+                "ORDERED"
+            });
+        }
+    }
+    desk.later(PLAN_MOST_MS + 600_000);
+    assert!(!desk.tick());
+    let orders = desk.orders();
+    assert_eq!(orders["plans"][0]["state"], "DONE", "{orders}");
+    assert_eq!(
+        orders["plans"][0]["steps"][0]["state"], "FILLED",
+        "{orders}"
+    );
+    assert_eq!(desk.fake.placed().len(), 1);
+}
+
+/// A fill the ledger has is not taken back by a later record that reads as less (another leg
+/// of the order read, the executions not read): the plan stays through.
+#[test]
+fn a_filled_entry_stays_filled_when_its_record_later_reads_as_waiting() {
+    let desk = Desk::new();
+    let (_, plan) = desk.arm(ifdoco("0"));
+    let (_, pressed) = desk.press(&plan);
+    assert_eq!(pressed["state"], "DONE", "{pressed}");
+    for state in ["PENDING", "PARTIALLY_FILLED", "UNKNOWN"] {
+        for order in desk.fake.orders.borrow_mut().iter_mut() {
+            order["state"] = json!(state);
+            order["filled_quantity"] = json!("0");
+        }
+        desk.later(60_000);
+        let orders = desk.orders();
+        assert_eq!(orders["plans"][0]["state"], "DONE", "{state}: {orders}");
+        assert_eq!(
+            orders["plans"][0]["steps"][0]["state"], "FILLED",
+            "{orders}"
+        );
+        assert_eq!(orders["plans"][0]["steps"][0]["filled"], "100", "{orders}");
+    }
+    desk.later(PLAN_MOST_MS);
+    assert!(!desk.tick());
+    assert!(desk.orders()["plans"][0]["stopped"].is_null());
+    assert_eq!(desk.held()["positions"][0]["protect"]["covered"], true);
+}
+
+/// A plan that stops while nobody presses says so once in the log (the Service tells the
+/// person from it), without a price or a size.
+#[test]
+fn a_plan_stopped_by_the_look_is_said_once() {
+    let desk = Desk::new();
+    desk.fake.refuse_guards.set(1);
+    let (_, plan) = desk.arm(buy(Some("20")));
+    desk.press(&plan);
+    desk.later(PLAN_MOST_MS + 1_000);
+    let said = std::cell::RefCell::new(Vec::new());
+    let look = || {
+        tick(
+            desk.dir.path(),
+            &desk.account,
+            &desk.fake,
+            desk.fake.now.get(),
+            &|line: Value| said.borrow_mut().push(line),
+        )
+        .unwrap_or_else(|_| panic!("the look failed"))
+    };
+    assert!(!look());
+    let stops: Vec<Value> = said
+        .borrow()
+        .iter()
+        .filter(|line| line["event"] == "fx_plan_stopped")
+        .cloned()
+        .collect();
+    assert_eq!(
+        stops,
+        [
+            json!({"event": "fx_plan_stopped", "pair": "USD_JPY", "action": "open",
+            "code": "PLAN_TIMED_OUT"})
+        ]
+    );
+    said.borrow_mut().clear();
+    assert!(!look());
+    assert!(said.borrow().is_empty(), "{:?}", said.borrow());
+}
+
+/// A position held for longer than a month is still QRP's, with its stop: the ledger is read
+/// from its first month.
+#[test]
+fn a_position_held_over_a_month_keeps_its_origin_and_its_stop() {
+    let desk = Desk::new();
+    let (_, plan) = desk.arm(buy(Some("20")));
+    desk.press(&plan);
+    while desk.tick() {
+        desk.later(1_000);
+    }
+    let before = desk.held()["positions"][0].clone();
+    assert_eq!(before["origin"], "qrp", "{before}");
+    assert!(before["protect"]["stop_price"].is_string(), "{before}");
+    desk.later(70 * 86_400_000);
+    let after = desk.held()["positions"][0].clone();
+    assert_eq!(after["origin"], "qrp", "{after}");
+    assert_eq!(after["protect"], before["protect"]);
+}
+
+/// The term the provider gave for a resting stop shows on the position, warns from three
+/// days before, and once the broker has cancelled the stop by it, the position says so. The
+/// person is told once a stage.
+#[test]
+fn the_term_of_a_resting_stop_is_shown_and_told_before_and_after() {
+    let desk = Desk::new();
+    let (_, plan) = desk.arm(buy(Some("20")));
+    desk.press(&plan);
+    while desk.tick() {
+        desk.later(1_000);
+    }
+    let row = || desk.held()["positions"][0].clone();
+    // The provider gave no term: nothing is shown or told.
+    assert!(row()["protect"]["expires_at"].is_null(), "{}", row());
+    assert!(row()["guard_term"].is_null());
+    // 2026-12-27 06:00 in Japan.
+    let term = "2026-12-26T21:00:00Z";
+    let term_ms = 1_798_318_800_000_i64;
+    for order in desk.fake.orders.borrow_mut().iter_mut() {
+        if order["order_type"]["kind"] == "STOP" {
+            order["expires_at"] = json!(term);
+        }
+    }
+    let far = row();
+    assert_eq!(far["protect"]["expires_at"], term_ms, "{far}");
+    assert!(far["guard_term"].is_null(), "{far}");
+    let mut told = std::collections::BTreeSet::new();
+    let news = |told: &mut std::collections::BTreeSet<String>| {
+        guard_news("a9", desk.held()["positions"].as_array().unwrap(), told)
+    };
+    assert!(news(&mut told).is_empty());
+    // Two days before.
+    desk.fake.now.set(term_ms - 2 * 86_400_000);
+    desk.later(0);
+    let soon = row();
+    assert_eq!(soon["guard_term"], "SOON");
+    assert!(
+        soon["warning"]
+            .as_str()
+            .unwrap()
+            .contains("2026-12-27 06:00"),
+        "{soon}"
+    );
+    assert_eq!(news(&mut told), ["SOON"]);
+    assert!(news(&mut told).is_empty());
+    // The day before.
+    desk.fake.now.set(term_ms - 3_600_000);
+    desk.later(0);
+    assert_eq!(row()["guard_term"], "NEXT_DAY");
+    assert_eq!(news(&mut told), ["NEXT_DAY"]);
+    // The broker cancelled it by its term: the position is left without a stop.
+    desk.fake.now.set(term_ms + 3_600_000);
+    desk.later(0);
+    for order in desk.fake.orders.borrow_mut().iter_mut() {
+        if order["order_type"]["kind"] == "STOP" {
+            order["state"] = json!("EXPIRED");
+        }
+    }
+    let gone = row();
+    assert!(gone["protect"].is_null(), "{gone}");
+    assert_eq!(gone["guard_term"], "EXPIRED");
+    assert!(
+        gone["warning"]
+            .as_str()
+            .unwrap()
+            .contains("損切りがありません")
+    );
+    assert_eq!(news(&mut told), ["EXPIRED"]);
+    assert!(news(&mut told).is_empty());
+}
+
+/// Made-up spreads: narrow all day, wide from 5:00 to 5:44 in Japan on each of four days.
+#[test]
+fn the_widest_hours_are_measured_from_the_bars() {
+    let day0 = 1_795_737_600_000_i64 - 9 * 3_600_000;
+    let mut bars = Vec::new();
+    for day in 0..4 {
+        for minute in 0..1440 {
+            let spread = match minute {
+                300..=344 => 9.0 + f64::from(day),
+                // One narrow minute inside does not end the hours.
+                _ => 0.5,
+            };
+            let spread = if minute == 320 { 0.5 } else { spread };
+            bars.push((
+                day0 + i64::from(day) * 86_400_000 + i64::from(minute) * 60_000,
+                spread,
+            ));
+        }
+    }
+    let wide = wide_of(&bars).unwrap();
+    assert_eq!((wide.from, wide.to, wide.days), (300, 344, 4));
+    // The median of 9, 10, 11 and 12.
+    assert_eq!(wide.pips, Decimal::from(11));
+    assert_eq!(
+        wide.json(),
+        json!({"pips": "11", "from": "5:00", "to": "5:45", "days": 4})
+    );
+    // Two days are not a measure.
+    assert_eq!(wide_of(&bars[..2 * 1440]), None);
+    assert_eq!(wide_of(&[]), None);
+}
+
+#[test]
+fn a_stop_nearer_than_the_spread_gets_is_warned_of_and_not_refused() {
+    let desk = Desk::new();
+    desk.fake.wide.set(Some(Wide {
+        pips: Decimal::from(11),
+        from: 300,
+        to: 344,
+        days: 4,
+    }));
+    // Ten pips: nearer than the spread gets.
+    let (status, plan) = desk.arm(buy(Some("10")));
+    assert_eq!(status, 200, "{plan}");
+    let warning = check(&plan, "spread_window")["warning"].as_str().unwrap();
+    assert!(
+        warning.contains("5:00〜5:45") && warning.contains("11 pips"),
+        "{warning}"
+    );
+    assert_eq!(plan["estimates"]["wide_spread"]["pips"], "11");
+    // Twenty pips: no warning. No stop: no line of this check (the stop's own warning says it).
+    let (_, plan) = desk.arm(buy(Some("20")));
+    assert_eq!(
+        check(&plan, "spread_window"),
+        &json!({"name": "spread_window", "ok": true, "stop_pips": "20"})
+    );
+    let (_, plan) = desk.arm(buy(None));
+    assert!(check(&plan, "spread_window").is_null());
+    // The position's row: the stop is 20 pips under the fill; the rate falls to 8 pips from it.
+    let (_, plan) = desk.arm(buy(Some("20")));
+    desk.press(&plan);
+    let held = desk.held();
+    assert_eq!(
+        held["positions"][0]["protect"]["stop_distance_pips"],
+        "19.6"
+    );
+    assert!(held["positions"][0]["protect"]["spread_warning"].is_null());
+    assert_eq!(held["positions"][0]["wide_spread"]["from"], "5:00");
+    desk.fake.rate("USD_JPY", "149.884", "149.888", T0);
+    let held = desk.held();
+    assert_eq!(held["positions"][0]["protect"]["stop_distance_pips"], "8");
+    assert!(held["positions"][0]["protect"]["spread_warning"].is_string());
+    assert_eq!(
+        held["positions"][0]["warning"],
+        held["positions"][0]["protect"]["spread_warning"]
+    );
+    // With no measure there is no warning.
+    desk.fake.wide.set(None);
+    assert!(desk.held()["positions"][0]["protect"]["spread_warning"].is_null());
+}
+
+fn ifdoco(limit_pips: &str) -> Value {
+    json!({"pair": "USD_JPY", "action": "open", "side": "BUY", "size": "100", "entry": "IFDOCO",
+        "limit_pips": limit_pips, "stop_pips": "10", "take_pips": "20"})
+}
+
+#[test]
+fn ifdoco_sends_the_stop_and_the_take_in_the_same_order() {
+    let desk = Desk::new();
+    let (status, plan) = desk.arm(ifdoco("0"));
+    assert_eq!(status, 200, "{plan}");
+    let steps = plan["steps"].as_array().unwrap();
+    assert_eq!(steps.len(), 1, "one order: {plan}");
+    assert_eq!(steps[0]["kind"], "LIMIT");
+    assert_eq!(steps[0]["price"], "150.004");
+    assert_eq!(steps[0]["protect"]["kind"], "OCO");
+    assert_eq!(steps[0]["protect"]["stop_price"], "149.904");
+    assert_eq!(steps[0]["protect"]["limit_price"], "150.204");
+    assert!(desk.fake.placed().is_empty());
+    let lines = RefCell::new(Vec::new());
+    let now = desk.fake.now.get();
+    let (status, _) = body(post(
+        desk.dir.path(),
+        &desk.account,
+        &desk.fake,
+        &json!({"plan_id": plan["plan_id"], "human_confirmed": true, "pressed_at": now - 20}),
+        now,
+        &|line| lines.borrow_mut().push(line),
+    ));
+    assert_eq!(status, 200);
+    let placed = desk.fake.placed();
+    assert_eq!(placed.len(), 1, "nothing after the fill: {placed:?}");
+    assert_eq!(
+        placed[0]["order_type"],
+        json!({"kind": "LIMIT", "price": "150.004"})
+    );
+    assert_eq!(placed[0]["protect"]["stop_price"], "149.904");
+    let line = lines
+        .borrow()
+        .iter()
+        .find(|l| l["event"] == "fx_order")
+        .cloned()
+        .expect("the log line");
+    assert_eq!(line["entry"], "IFDOCO");
+    assert_eq!(line["protect_with_entry"], true);
+    assert_eq!(line["slip_pips"], "0");
+    assert!(
+        !line.to_string().contains("150.0"),
+        "no price in the log: {line}"
+    );
+    let held = desk.held();
+    let row = &held["positions"][0];
+    assert_eq!(row["protect"]["covered"], true, "{held}");
+    assert_eq!(row["protect"]["stop_price"], "149.904");
+}
+
+#[test]
+fn ifdoco_needs_a_stop_and_ifd_is_a_stop_alone() {
+    let desk = Desk::new();
+    let mut intent = ifdoco("0");
+    intent.as_object_mut().unwrap().remove("stop_pips");
+    let (_, plan) = desk.arm(intent);
+    assert_eq!(check(&plan, "entry_stop")["ok"], false, "{plan}");
+    let mut intent = ifdoco("0");
+    intent.as_object_mut().unwrap().remove("take_pips");
+    let (status, plan) = desk.arm(intent);
+    assert_eq!(status, 200, "{plan}");
+    assert_eq!(plan["steps"][0]["protect"]["kind"], "STOP");
+    assert_eq!(plan["steps"][0]["entry"], "IFD");
+}
+
+#[test]
+fn an_ifdoco_away_from_the_rate_is_looked_at_for_a_while_and_left_resting() {
+    let desk = Desk::new();
+    let (_, plan) = desk.arm(ifdoco("5"));
+    assert_eq!(plan["steps"][0]["price"], "149.954");
+    let (status, _) = desk.press(&plan);
+    assert_eq!(status, 200);
+    assert!(desk.tick(), "still looked at");
+    desk.later(ENTRY_LOOK_MS + 1);
+    desk.tick();
+    let orders = desk.orders();
+    assert_eq!(orders["plans"][0]["state"], "DONE", "{orders}");
+    assert!(desk.held()["positions"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn closing_a_position_of_an_ifdoco_takes_its_legs_off_first() {
+    let desk = Desk::new();
+    let (_, plan) = desk.arm(ifdoco("0"));
+    desk.press(&plan);
+    let position = desk.held()["positions"][0]["position"].clone();
+    desk.later(1_000);
+    let (status, plan) = desk.arm(
+        json!({"pair": "USD_JPY", "action": "close", "position": position,
+        "size": "100"}),
+    );
+    assert_eq!(status, 200, "{plan}");
+    assert_eq!(plan["steps"][0]["kind"], "CANCEL", "{plan}");
+    desk.press(&plan);
+    for _ in 0..5 {
+        desk.later(1_000);
+        desk.tick();
+    }
+    assert!(
+        desk.held()["positions"].as_array().unwrap().is_empty(),
+        "{}",
+        desk.orders()
+    );
+    let cancels = desk
+        .fake
+        .calls
+        .borrow()
+        .iter()
+        .filter(|(m, _)| m == "orders.cancel")
+        .count();
+    assert_eq!(cancels, 1);
+}
+
+#[test]
+fn a_market_order_logs_how_long_the_position_went_without_its_stop() {
+    let desk = Desk::new();
+    let (_, plan) = desk.arm(buy(Some("10")));
+    let lines = RefCell::new(Vec::new());
+    let now = desk.fake.now.get();
+    body(post(
+        desk.dir.path(),
+        &desk.account,
+        &desk.fake,
+        &json!({"plan_id": plan["plan_id"], "human_confirmed": true, "pressed_at": now - 20}),
+        now,
+        &|line| lines.borrow_mut().push(line),
+    ));
+    let line = lines
+        .borrow()
+        .iter()
+        .find(|l| l["event"] == "fx_order_protect")
+        .cloned()
+        .expect("the protect line");
+    assert!(line["unguarded_ms"].is_i64(), "{line}");
+    assert_eq!(line["kind"], "STOP");
+    let entry = lines
+        .borrow()
+        .iter()
+        .find(|l| l["event"] == "fx_order")
+        .cloned()
+        .unwrap();
+    assert_eq!(entry["entry"], "MARKET");
+    assert_eq!(entry["protect_with_entry"], false);
+}
+
+#[test]
+fn cancelling_a_resting_ifdoco_takes_it_off_and_one_filled_meanwhile_keeps_its_stop() {
+    let desk = Desk::new();
+    let (_, plan) = desk.arm(ifdoco("5"));
+    desk.press(&plan);
+    desk.later(ENTRY_LOOK_MS + 1);
+    desk.tick();
+    let id = desk.fake.placed()[0]["client_id"].clone();
+    let (status, cancel) =
+        desk.arm(json!({"pair": "USD_JPY", "action": "cancel", "client_ids": [id.clone()]}));
+    assert_eq!(status, 200, "{cancel}");
+    assert_eq!(cancel["steps"][0]["entry_only"], true);
+    desk.press(&cancel);
+    desk.later(1_000);
+    desk.tick();
+    let order = desk
+        .fake
+        .orders
+        .borrow()
+        .iter()
+        .find(|o| o["client_id"] == id)
+        .cloned()
+        .unwrap();
+    assert_eq!(order["state"], "CANCELLED");
+
+    // Another one, filled between the arming and the press.
+    desk.later(1_000);
+    let (_, plan) = desk.arm(ifdoco("5"));
+    desk.press(&plan);
+    desk.later(ENTRY_LOOK_MS + 1);
+    desk.tick();
+    let id = desk.fake.placed().last().unwrap()["client_id"].clone();
+    let (_, cancel) =
+        desk.arm(json!({"pair": "USD_JPY", "action": "cancel", "client_ids": [id.clone()]}));
+    for order in desk
+        .fake
+        .orders
+        .borrow_mut()
+        .iter_mut()
+        .filter(|o| o["client_id"] == id)
+    {
+        order["state"] = json!("FILLED");
+        order["x-legs"] = json!([{"role": "entry", "status": "EXECUTED"}, {"role": "stop_loss", "status": "ORDERED"}]);
+    }
+    desk.press(&cancel);
+    let cancels = desk
+        .fake
+        .calls
+        .borrow()
+        .iter()
+        .filter(|(m, _)| m == "orders.cancel")
+        .count();
+    assert_eq!(cancels, 1, "the filled one is not cancelled");
+    let orders = desk.orders();
+    let last = orders["plans"].as_array().unwrap().last().unwrap().clone();
+    assert_eq!(last["stopped"]["code"], "ENTRY_FILLED", "{last}");
+}
+
+#[test]
+fn a_resting_ifdoco_whose_record_cannot_be_read_is_not_cancelled() {
+    let desk = Desk::new();
+    let (_, plan) = desk.arm(ifdoco("5"));
+    desk.press(&plan);
+    desk.later(ENTRY_LOOK_MS + 1);
+    desk.tick();
+    let id = desk.fake.placed()[0]["client_id"].clone();
+    let (_, cancel) =
+        desk.arm(json!({"pair": "USD_JPY", "action": "cancel", "client_ids": [id.clone()]}));
+    // The broker's record goes out of sight.
+    for order in desk
+        .fake
+        .orders
+        .borrow_mut()
+        .iter_mut()
+        .filter(|o| o["client_id"] == id)
+    {
+        order["x-hidden"] = json!(true);
+    }
+    desk.press(&cancel);
+    for _ in 0..20 {
+        desk.later(1_000);
+        desk.tick();
+    }
+    let cancels = desk
+        .fake
+        .calls
+        .borrow()
+        .iter()
+        .filter(|(m, _)| m == "orders.cancel")
+        .count();
+    assert_eq!(cancels, 0, "nothing is cancelled blind");
+    let orders = desk.orders();
+    let last = orders["plans"].as_array().unwrap().last().unwrap().clone();
+    assert_eq!(last["stopped"]["code"], "ENTRY_UNKNOWN", "{last}");
+}
+
+#[test]
+fn a_resting_ifdoco_already_gone_is_noted_as_cancelled_without_a_call() {
+    let desk = Desk::new();
+    let (_, plan) = desk.arm(ifdoco("5"));
+    desk.press(&plan);
+    desk.later(ENTRY_LOOK_MS + 1);
+    desk.tick();
+    let id = desk.fake.placed()[0]["client_id"].clone();
+    let (_, cancel) =
+        desk.arm(json!({"pair": "USD_JPY", "action": "cancel", "client_ids": [id.clone()]}));
+    for order in desk
+        .fake
+        .orders
+        .borrow_mut()
+        .iter_mut()
+        .filter(|o| o["client_id"] == id)
+    {
+        order["state"] = json!("EXPIRED");
+    }
+    desk.press(&cancel);
+    let cancels = desk
+        .fake
+        .calls
+        .borrow()
+        .iter()
+        .filter(|(m, _)| m == "orders.cancel")
+        .count();
+    assert_eq!(cancels, 0);
+    let orders = desk.orders();
+    let last = orders["plans"].as_array().unwrap().last().unwrap().clone();
+    assert_eq!(last["state"], "DONE", "{last}");
+    assert_eq!(last["steps"][0]["state"], "CANCELLED");
+}
+
+#[test]
+fn on_the_first_of_a_month_the_plans_and_fills_of_the_month_before_are_still_read_once() {
+    let desk = Desk::new();
+    let (_, plan) = desk.arm(buy(Some("20")));
+    desk.press(&plan);
+    let before = desk.orders();
+    assert_eq!(before["plans"].as_array().unwrap().len(), 1);
+    let fills = before["fills"].as_array().unwrap().len();
+    assert!(fills > 0);
+    let day = day_of(desk.fake.now.get());
+    // 2026-12-01 03:00 UTC: 31 days back is in October.
+    desk.later(1_796_094_000_000 - desk.fake.now.get());
+    let seen = body(orders(
+        desk.dir.path(),
+        &desk.account,
+        &desk.fake,
+        Some(&day),
+        desk.fake.now.get(),
+    ))
+    .1;
+    assert_eq!(seen["plans"].as_array().unwrap().len(), 1, "{seen}");
+    assert_eq!(seen["fills"].as_array().unwrap().len(), fills, "{seen}");
+    // Nothing was noted again as outside.
+    let ledger = desk.ledger();
+    let noted = ledger.iter().filter(|l| l["kind"] == "fill").count();
+    assert_eq!(noted, fills);
+}
+
+/// With no margin held, the ratio a provider sends is a filler and is not passed on.
+#[test]
+fn a_margin_ratio_is_given_only_while_some_margin_is_held() {
+    let held = json!({"x-margin": "620", "x-margin_ratio": "1620.9"});
+    assert_eq!(margin_ratio(&held), json!("1620.9"));
+    for margin in [json!("0"), json!("0.000"), json!(0), Value::Null] {
+        let none = json!({"x-margin": margin, "x-margin_ratio": "9223372036854775807"});
+        assert_eq!(margin_ratio(&none), Value::Null, "{none}");
+    }
+    assert_eq!(margin_ratio(&json!({"x-margin": "620"})), Value::Null);
+}
+
+#[path = "fx_auto_tests.rs"]
+mod auto;
+
+/// A line written behind is in the file at once, in the order written, whichever ledger
+/// reads it; the month's turn leaves none behind.
+#[test]
+fn a_line_written_behind_is_read_at_once_and_in_the_order_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let kinds = || -> Vec<String> {
+        Ledger::new(dir.path(), "a9")
+            .lines()
+            .iter()
+            .map(|l| l["kind"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let ledger = Ledger::new(dir.path(), "a9");
+    assert!(ledger.append_behind(T0, json!({"kind": "signal"})).is_ok());
+    assert_eq!(kinds(), ["signal"]);
+    // A plan whose first step is an order is written behind too; one that begins by taking
+    // an order off is not.
+    let order = json!({"kind": "plan", "steps": [{"n": 1, "kind": "LIMIT"}]});
+    assert!(plan_line(&ledger, T0, &order).is_ok());
+    assert!(ledger.behind.borrow().is_some());
+    assert!(ledger.append(T0, json!({"kind": "step"})).is_ok());
+    assert!(ledger.behind.borrow().is_none());
+    assert_eq!(kinds(), ["signal", "plan", "step"]);
+    let cancel = json!({"kind": "plan", "steps": [{"n": 1, "kind": "CANCEL"}]});
+    assert!(plan_line(&ledger, T0, &cancel).is_ok());
+    assert!(ledger.behind.borrow().is_none());
+    // The next month's file: the line behind in the month before is not left behind.
+    assert!(ledger.append_behind(T0, json!({"kind": "signal"})).is_ok());
+    let next_month = T0 + 40 * 86_400_000;
+    assert!(
+        ledger
+            .append_behind(next_month, json!({"kind": "note"}))
+            .is_ok()
+    );
+    let behind = ledger
+        .behind
+        .borrow()
+        .as_ref()
+        .map(|(path, _)| path.clone());
+    assert_eq!(
+        behind,
+        Some(
+            dir.path()
+                .join("fx/manual/a9")
+                .join(format!("{}.ndjson", month_of(next_month)))
+        )
+    );
+    drop(ledger);
+    assert_eq!(
+        kinds(),
+        ["signal", "plan", "step", "plan", "signal", "note"]
+    );
+}
+
+/// The lines kept are what reading every file again gives, whatever is done to the files in
+/// between: lines added, a month begun, a file written again, cut short, or taken away.
+#[test]
+fn the_lines_kept_are_the_lines_of_the_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = Ledger::at(dir.path().join("ledger"), "a");
+    let same = || {
+        let whole = read_whole(&ledger.months());
+        assert_eq!(*ledger.lines(), whole);
+        whole.len()
+    };
+    let kept = || lock(&KEEP).ledgers.contains_key(&ledger.dir);
+    // No directory yet.
+    assert_eq!(same(), 0);
+    assert!(
+        ledger
+            .append(T0, json!({"kind": "signal", "id": 1}))
+            .is_ok()
+    );
+    assert_eq!(same(), 1);
+    assert!(kept());
+    // Lines added behind what was read, and a line that is not JSON among them.
+    let month = dir
+        .path()
+        .join("ledger")
+        .join(format!("{}.ndjson", month_of(T0)));
+    for n in 2..40 {
+        assert!(
+            ledger
+                .append_behind(T0, json!({"kind": "note", "n": n}))
+                .is_ok()
+        );
+        if n == 20 {
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&month)
+                .unwrap();
+            file.write_all(b"not a line\n").unwrap();
+        }
+        assert_eq!(same(), n);
+    }
+    // Whoever holds the lines read before keeps them as they were.
+    let before = ledger.lines();
+    assert!(ledger.append(T0, json!({"kind": "note", "n": 40})).is_ok());
+    assert_eq!(same(), 40);
+    assert_eq!(before.len(), 39);
+    // The next month begins, and the month before gets one more line after it.
+    let next = T0 + 40 * 86_400_000;
+    assert!(
+        ledger
+            .append(next, json!({"kind": "note", "n": 41}))
+            .is_ok()
+    );
+    assert_eq!(same(), 41);
+    assert!(ledger.append(T0, json!({"kind": "note", "n": 42})).is_ok());
+    assert_eq!(same(), 42);
+    assert_eq!(ledger.lines()[40]["n"], 42);
+    // A line whose end is not written yet is read as reading the file whole reads it.
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&month)
+        .unwrap();
+    file.write_all(b"{\"kind\":\"note\"}").unwrap();
+    assert_eq!(same(), 43);
+    file.write_all(b"\n{\"kind\":").unwrap();
+    assert_eq!(same(), 43);
+    file.write_all(b"\"note\"}\n").unwrap();
+    assert_eq!(same(), 44);
+    // The file written again: longer with another end, of the same length, and shorter.
+    let text = std::fs::read_to_string(&month).unwrap();
+    std::fs::write(&month, text.replace("\"n\":40", "\"n\":400")).unwrap();
+    assert_eq!(same(), 44);
+    assert_eq!(ledger.lines()[39]["n"], 400);
+    std::fs::write(&month, "{\"kind\":\"fill\"}\n").unwrap();
+    assert_eq!(same(), 2);
+    // A month taken away, and everything.
+    std::fs::remove_file(&month).unwrap();
+    assert_eq!(same(), 1);
+    std::fs::remove_dir_all(dir.path().join("ledger")).unwrap();
+    assert_eq!(same(), 0);
+}
+
+/// What is kept has a most: the ledger read least lately is let go of, and a ledger larger
+/// than the most alone is read whole each time and lets go of no other.
+#[test]
+fn the_lines_kept_have_a_most() {
+    let dir = tempfile::tempdir().unwrap();
+    let line = format!("{}\n", json!({"kind": "note", "text": "x".repeat(1 << 10)}));
+    let ledger = |name: &str, lines: usize| {
+        let at = dir.path().join(name);
+        std::fs::create_dir_all(&at).unwrap();
+        std::fs::write(at.join("2026-12.ndjson"), line.repeat(lines)).unwrap();
+        Ledger::at(at, "a")
+    };
+    let mut keep = Keep {
+        ledgers: BTreeMap::new(),
+        reads: 0,
+    };
+    let read = |keep: &mut Keep, ledger: &Ledger| keep.read(&ledger.dir, &ledger.months());
+    let most = usize::try_from(KEPT_BYTES_MOST).unwrap() / line.len();
+    let (small, half, other) = (
+        ledger("small", 3),
+        ledger("half", most / 2),
+        ledger("other", most / 2),
+    );
+    assert_eq!(read(&mut keep, &small).unwrap().len(), 3);
+    assert_eq!(read(&mut keep, &half).unwrap().len(), most / 2);
+    assert_eq!(keep.ledgers.len(), 2);
+    // Too large alone: read, not kept, and the others stay.
+    let large = ledger("large", most + 1);
+    assert_eq!(read(&mut keep, &large).unwrap().len(), most + 1);
+    assert_eq!(keep.ledgers.len(), 2);
+    // Too much together: the one read least lately goes.
+    assert_eq!(read(&mut keep, &small).unwrap().len(), 3);
+    assert_eq!(read(&mut keep, &other).unwrap().len(), most / 2);
+    assert!(keep.bytes() <= KEPT_BYTES_MOST);
+    let kept: Vec<&PathBuf> = keep.ledgers.keys().collect();
+    assert_eq!(kept, [&other.dir, &small.dir]);
+    // Too many: no more than the most are kept.
+    for n in 0..KEPT_LEDGERS_MOST + 3 {
+        assert!(read(&mut keep, &ledger(&format!("n{n}"), 1)).is_some());
+    }
+    assert_eq!(keep.ledgers.len(), KEPT_LEDGERS_MOST);
+}
+
+/// A line cut off while it was written (the file ends without a newline, here inside a
+/// character) takes neither the line written after it nor the lines of its month with it:
+/// only the cut line is left out, by the lines kept and by reading the files whole alike.
+#[test]
+fn a_line_cut_off_leaves_out_only_itself() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = Ledger::new(dir.path(), "a9");
+    assert!(ledger.append(T0, json!({"kind": "plan", "n": 1})).is_ok());
+    assert_eq!(ledger.lines().len(), 1);
+    let month = dir
+        .path()
+        .join("fx/manual/a9")
+        .join(format!("{}.ndjson", month_of(T0)));
+    let mut bytes = std::fs::read(&month).unwrap();
+    let whole = bytes.len();
+    bytes.extend_from_slice(br#"{"kind":"step","text":""#);
+    bytes.extend_from_slice(&"約".as_bytes()[..2]);
+    std::fs::write(&month, &bytes).unwrap();
+    assert_eq!(ledger.lines().len(), 1);
+    assert!(ledger.append(T0, json!({"kind": "step", "n": 2})).is_ok());
+    assert!(ledger.append(T0, json!({"kind": "step", "n": 3})).is_ok());
+    let numbers = |lines: &[Value]| -> Vec<u64> {
+        lines.iter().filter_map(|line| line["n"].as_u64()).collect()
+    };
+    assert_eq!(numbers(&ledger.lines()), [1, 2, 3]);
+    assert_eq!(numbers(&read_whole(&ledger.months())), [1, 2, 3]);
+    // Nothing written before was taken away, and the cut line was closed once.
+    let after = std::fs::read(&month).unwrap();
+    assert_eq!(after[..bytes.len()], bytes[..]);
+    assert_eq!(after[bytes.len()], b'\n');
+    assert!(whole < bytes.len());
+    assert_eq!(after.iter().filter(|&&b| b == b'\n').count(), 4);
+}
+
+/// What an AI's tool of the screen sends in the second press's place.
+fn by_ai(plan: &Value, now: i64) -> Value {
+    json!({"plan_id": plan["plan_id"], "by": "webmcp:some-ai.1", "pressed_at": now - 20})
+}
+
+#[test]
+fn an_ai_sends_nothing_for_an_account_that_does_not_let_ais_send() {
+    let desk = Desk::new();
+    let (_, plan) = desk.arm(buy(Some("20")));
+    desk.later(400);
+    let (status, refused) = desk.post(by_ai(&plan, desk.fake.now.get()));
+    assert_eq!(
+        (status, &refused["error"]["code"]),
+        (403, &json!("AI_TRADING_OFF")),
+        "{refused}"
+    );
+    assert!(desk.fake.placed().is_empty());
+    assert!(desk.ledger().is_empty());
+    // The plan is still the person's to press.
+    let (status, pressed) = desk.press(&plan);
+    assert_eq!((status, &pressed["state"]), (200, &json!("DONE")));
+    // The person's own plan names no sender, in the answer, the list or the ledger.
+    assert!(pressed.get("by").is_none());
+    assert!(desk.orders()["plans"][0].get("by").is_none());
+    assert!(desk.ledger().iter().all(|line| line.get("by").is_none()));
+    assert_eq!(desk.held()["limits"]["ai_trading"], false);
+}
+
+#[test]
+fn an_ai_sends_what_the_press_would_for_an_account_that_lets_ais_send() {
+    let mut desk = Desk::new();
+    desk.account.ai_trading = true;
+    desk.account.budget = Some("10000".to_owned());
+    desk.fake.slip.set(Decimal::new(3, 3));
+    let (_, plan) = desk.arm(buy(Some("20")));
+    desk.later(400);
+    let (status, sent) = desk.post(by_ai(&plan, desk.fake.now.get()));
+    assert_eq!(status, 200, "{sent}");
+    assert_eq!(
+        (&sent["state"], &sent["by"]),
+        (&json!("DONE"), &json!("webmcp:some-ai.1"))
+    );
+    // The same orders as the person's press of the same plan: the order and its stop.
+    let placed = desk.fake.placed();
+    assert_eq!(placed.len(), 2);
+    assert_eq!(placed[0]["quantity"], "100");
+    assert_eq!(placed[0]["client_id"], plan["steps"][0]["client_id"]);
+    assert_eq!(placed[1]["order_type"]["kind"], "STOP");
+    // Who sent it is in the ledger's plan line and in the list.
+    let lines = desk.ledger();
+    let of_plan: Vec<&Value> = lines.iter().filter(|l| l["kind"] == "plan").collect();
+    assert_eq!(of_plan.len(), 1);
+    assert_eq!(of_plan[0]["by"], "webmcp:some-ai.1");
+    assert_eq!(desk.orders()["plans"][0]["by"], "webmcp:some-ai.1");
+    assert_eq!(desk.held()["limits"]["ai_trading"], true);
+    // Sent again: the same answer, and nothing more is sent.
+    let (status, again) = desk.post(by_ai(&plan, desk.fake.now.get()));
+    assert_eq!((status, &again["state"]), (200, &json!("DONE")));
+    assert_eq!(desk.fake.placed().len(), 2);
+}
+
+#[test]
+fn what_an_ai_may_not_plan_is_refused_as_the_persons_is() {
+    let mut desk = Desk::new();
+    desk.account.ai_trading = true;
+    desk.account.budget = Some("10000".to_owned());
+    // More than one order may be for: refused at the first step, for anyone.
+    let mut intent = buy(Some("20"));
+    intent["size"] = json!("101");
+    let (status, refused) = desk.arm(intent);
+    assert_ne!(status, 200, "{refused}");
+    // A plan that was never made, or has run out, is not sent.
+    let (status, gone) = desk.post(json!({"plan_id": "zz", "by": "webmcp:some-ai"}));
+    assert_eq!(
+        (status, &gone["error"]["code"]),
+        (409, &json!("FX_PLAN_EXPIRED"))
+    );
+    assert!(desk.fake.placed().is_empty());
+}
+
+#[test]
+fn a_sender_is_a_name_after_webmcp_and_never_with_the_persons_confirmation() {
+    let mut desk = Desk::new();
+    desk.account.ai_trading = true;
+    desk.account.budget = Some("10000".to_owned());
+    let (_, plan) = desk.arm(buy(Some("20")));
+    let long = format!("webmcp:{}", "a".repeat(41));
+    for by in [
+        json!("some-ai"),
+        json!("mcp:some-ai"),
+        json!("webmcp:"),
+        json!("webmcp:some ai"),
+        json!("webmcp:名前"),
+        json!(long),
+        json!(true),
+    ] {
+        let (status, refused) = desk.post(json!({"plan_id": plan["plan_id"], "by": by}));
+        assert_eq!(
+            (status, &refused["error"]["code"]),
+            (400, &json!("INVALID_FX_ORDER")),
+            "{by}: {refused}"
+        );
+    }
+    let (status, both) = desk.post(json!({"plan_id": plan["plan_id"], "by": "webmcp:some-ai",
+        "human_confirmed": true}));
+    assert_eq!(
+        (status, &both["error"]["code"]),
+        (400, &json!("INVALID_FX_ORDER"))
+    );
+    assert!(desk.fake.placed().is_empty());
+    assert!(desk.ledger().is_empty());
+}
+
+#[test]
+fn the_budget_of_the_account_is_the_most_its_positions_may_need_as_margin() {
+    let mut desk = Desk::new();
+    // No budget: the person's order is not looked at for one.
+    let (status, plan) = desk.arm(buy(Some("20")));
+    assert_eq!(status, 200, "{plan}");
+    assert!(check(&plan, "margin_limit").is_null());
+    // 100 at 150 is worth 15,000, whose margin is one in 25: 600.
+    desk.account.budget = Some("1000".to_owned());
+    let (status, plan) = desk.arm(buy(Some("20")));
+    assert_eq!(status, 200, "{plan}");
+    let within = check(&plan, "margin_limit");
+    assert_eq!(
+        (&within["ok"], &within["limit"]),
+        (&json!(true), &json!("1000"))
+    );
+    assert_eq!(within["effective"], "600");
+    // With a position held, the same order needs 1,200: refused, with a stop or without.
+    desk.fake.holds("p9", "USD_JPY", "BUY", "100", "150.000");
+    let mut add = buy(Some("20"));
+    add["action"] = json!("add");
+    let (status, refused) = desk.arm(add.clone());
+    assert_eq!(status, 409, "{refused}");
+    assert_eq!(check(&refused, "margin_limit")["ok"], false);
+    assert_eq!(check(&refused, "margin_limit")["effective"], "1200");
+    // A larger budget takes it; one that is not a number of yen takes nothing.
+    desk.account.budget = Some("1200".to_owned());
+    assert_eq!(desk.arm(add.clone()).0, 200);
+    desk.account.budget = Some("much".to_owned());
+    let (status, refused) = desk.arm(add);
+    assert_eq!(
+        (status, &check(&refused, "margin_limit")["ok"]),
+        (409, &json!(false))
+    );
+    assert!(desk.fake.placed().is_empty());
+}
+
+#[test]
+fn an_ai_sends_nothing_for_an_account_with_no_budget() {
+    let mut desk = Desk::new();
+    desk.account.ai_trading = true;
+    let (_, plan) = desk.arm(buy(Some("20")));
+    desk.later(400);
+    let (status, refused) = desk.post(by_ai(&plan, desk.fake.now.get()));
+    assert_eq!(
+        (status, &refused["error"]["code"]),
+        (403, &json!("AI_BUDGET_REQUIRED")),
+        "{refused}"
+    );
+    assert!(desk.fake.placed().is_empty());
+    // The plan is still the person's to press: an account with no budget takes theirs.
+    let (status, pressed) = desk.press(&plan);
+    assert_eq!((status, &pressed["state"]), (200, &json!("DONE")));
+}

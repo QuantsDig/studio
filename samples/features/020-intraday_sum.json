@@ -1,0 +1,6 @@
+{
+  "name": "intraday_sum",
+  "description": "日中リターン累計",
+  "purpose": "場中の動きの積み重ね",
+  "source": "$Window:20\ninput primary s: equity_bar\n\nrolling_sum(s.adj_close/s.adj_open-1,$Window)"
+}

@@ -1,0 +1,21 @@
+[workspace]
+resolver = "3"
+members = ["crates/qrp-data", "crates/qrp-dsl", "crates/qrp-engine", "crates/qrp-strategy", "crates/qrp-feature", "crates/qrp-qql", "crates/qrp-provider", "crates/qrp-synth-fx", "crates/qrp-cli"]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.98"
+publish = false
+
+# The debug and test builds keep the line numbers of a backtrace but not the variables' debug
+# information: a test build is about 12% smaller (the disk of a cloud session and of the Mac
+# fills with target/). Put `debug = true` here, locally, to step through a test in a debugger.
+[profile.dev]
+debug = "line-tables-only"
+
+# The release build (the Service, `batch_bench`): one code-generation unit and thin LTO, so that
+# the code layout does not shift with every change (docs/spec/verification.md 3.5.2). The
+# build takes longer and needs more memory.
+[profile.release]
+codegen-units = 1
+lto = "thin"

@@ -1,0 +1,6 @@
+{
+  "name": "sma_ratio",
+  "description": "短期/長期移動平均比",
+  "purpose": "短期の移動平均が長期の移動平均からどれだけ離れているか（トレンドの向き）",
+  "source": "$Short:5\n$Long:20\ninput primary s: equity_bar\n\nrolling_mean(s.adj_close,$Short)/rolling_mean(s.adj_close,$Long)-1"
+}

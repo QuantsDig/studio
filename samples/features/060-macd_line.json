@@ -1,0 +1,6 @@
+{
+  "name": "macd_line",
+  "description": "MACD線(EMA短期-EMA長期)",
+  "purpose": "下の枠に描くMACD。既定は12日・26日(円。価格と同じ軸には載せない)",
+  "source": "$Short:12\n$Long:26\ninput primary s: equity_bar\n\n(ema(s.adj_close,$Short,start=first)-ema(s.adj_close,$Long,start=first))*s.close/s.adj_close"
+}

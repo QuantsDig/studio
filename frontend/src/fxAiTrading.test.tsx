@@ -1,0 +1,133 @@
+import { act, render } from "@testing-library/react";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { resetScreenBridge } from "./screenBridge";
+import { offerFxTrading } from "./fxAiSeat";
+import { WebMcpNotice } from "./WebMcpNotice";
+
+type Registered = { name: string; execute: (i: Record<string, unknown>) => Promise<{ content: { text: string }[]; isError?: boolean }> };
+function fakeContext() {
+  const tools = new Map<string, Registered>();
+  return { tools, registerTool: vi.fn((t: Registered, o?: { signal?: AbortSignal }) => {
+    tools.set(t.name, t);
+    o?.signal?.addEventListener("abort", () => { if (tools.get(t.name) === t) tools.delete(t.name); });
+  }) };
+}
+const json = (v: unknown, status = 200) => new Response(JSON.stringify(v), { status, headers: { "content-type": "application/json" } });
+const positions = (held: unknown[] = [], hedging = false) => ({ positions: held, balance: { cash: "10000", available: "10000", margin: null, margin_ratio: null }, limits: { size_max: "100", hedging, ai_trading: true }, as_of: 1 });
+const plan = (ok = true) => ({ plan_id: "p1", expires_at: Date.now() + 30_000, quote: { bid: "150", ask: "150.01", t: 1 }, steps: [{ n: 1, kind: "MARKET", when: "NOW", text: "成行で買い 1" }],
+  checks: [{ name: "size", ok }], estimates: {}, dry_run_only: false });
+const FX = ["quantsdig_fx_cancel", "quantsdig_fx_close", "quantsdig_fx_order", "quantsdig_fx_positions"];
+
+let ctx: ReturnType<typeof fakeContext>;
+beforeEach(() => { resetScreenBridge(); ctx = fakeContext(); (document as unknown as { modelContext: unknown }).modelContext = ctx; });
+afterEach(() => { offerFxTrading(undefined); delete (document as unknown as { modelContext?: unknown }).modelContext; vi.unstubAllGlobals(); vi.restoreAllMocks(); });
+
+/** The calls the tools made, as method, path and body. */
+function service(answers: (method: string, path: string, body: Record<string, unknown> | undefined) => Response) {
+  const calls: { method: string; path: string; body?: Record<string, unknown> }[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (path: string, init?: RequestInit) => {
+    const method = init?.method ?? "GET", body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : undefined;
+    calls.push({ method, path, body });
+    return answers(method, path, body);
+  }));
+  return calls;
+}
+
+it("offers the order tools only while the chart offers an account the person let AIs send for", () => {
+  const view = render(<WebMcpNotice />);
+  expect(FX.some(n => ctx.tools.has(n))).toBe(false);
+  act(() => offerFxTrading({ accounts: [{ id: "a1", name: "GMO" }], refresh: () => {} }));
+  expect(FX.every(n => ctx.tools.has(n))).toBe(true);
+  act(() => offerFxTrading({ accounts: [], refresh: () => {} }));
+  expect(FX.some(n => ctx.tools.has(n))).toBe(false);
+  act(() => offerFxTrading({ accounts: [{ id: "a1", name: "GMO" }], refresh: () => {} }));
+  view.unmount();
+  expect(ctx.tools.size).toBe(0);
+});
+
+it("an order is planned as a press is and sent with by in the press's place, never with the person's confirmation", async () => {
+  render(<WebMcpNotice />);
+  const refresh = vi.fn();
+  act(() => offerFxTrading({ accounts: [{ id: "a1", name: "GMO" }], refresh }));
+  const calls = service((method, _path, body) => method === "GET" ? json(positions())
+    : body?.dry_run ? json(plan()) : json({ plan_id: "p1", at: 1, pair: "USD_JPY", action: "open", state: "DONE", stopped: null, steps: [], by: body?.by }));
+  const done = await ctx.tools.get("quantsdig_fx_order")!.execute({ pair: "USD_JPY", side: "BUY", size: 1, stop_pips: 10, agent: "claude" });
+  expect(done.isError).toBeFalsy();
+  const posts = calls.filter(c => c.method === "POST");
+  expect(posts[0].body).toMatchObject({ dry_run: true, account: "a1", pair: "USD_JPY", action: "open", side: "BUY", size: "1", bound_pips: "3", stop_pips: "10", take_pips: null });
+  expect(posts[1].body).toMatchObject({ plan_id: "p1", by: "webmcp:claude" });
+  expect(posts[1].body).not.toHaveProperty("human_confirmed");
+  expect(JSON.parse(done.content[0].text)).toMatchObject({ sent: true, steps: ["成行で買い 1"] });
+  expect(refresh).toHaveBeenCalled();
+});
+
+it("sends nothing on a failed check, a position the other way, a bad name or an account not let", async () => {
+  render(<WebMcpNotice />);
+  act(() => offerFxTrading({ accounts: [{ id: "a1", name: "GMO" }, { id: "a2", name: "GMO2" }], refresh: () => {} }));
+  const order = ctx.tools.get("quantsdig_fx_order")!;
+  let calls = service((method, _path, body) => method === "GET" ? json(positions()) : body?.dry_run ? json(plan(false)) : json({}));
+  // Two accounts let: the account is to be named.
+  expect((await order.execute({ pair: "USD_JPY", side: "BUY", size: 1, agent: "claude" })).isError).toBe(true);
+  expect((await order.execute({ account: "a9", pair: "USD_JPY", side: "BUY", size: 1, agent: "claude" })).isError).toBe(true);
+  expect(calls).toEqual([]);
+  expect((await order.execute({ account: "a1", pair: "USD_JPY", side: "BUY", size: 1, agent: "bad name!" })).isError).toBe(true);
+  const failed = await order.execute({ account: "a1", pair: "USD_JPY", side: "BUY", size: 1, agent: "claude" });
+  expect(failed.isError).toBe(true);
+  expect(failed.content[0].text).toContain("検査で止まった");
+  expect(calls.filter(c => c.method === "POST" && !c.body?.dry_run)).toEqual([]);
+
+  calls = service(method => method === "GET" ? json(positions([{ position: "x1", pair: "USD_JPY", side: "SELL", size: "1", origin: "qrp" }])) : json(plan()));
+  const other = await order.execute({ account: "a1", pair: "USD_JPY", side: "BUY", size: 1, agent: "claude" });
+  expect(other.content[0].text).toContain("quantsdig_fx_close");
+  expect(calls.filter(c => c.method === "POST")).toEqual([]);
+});
+
+it("a step the company refused, a stopped run or a step not known is not said as placed", async () => {
+  render(<WebMcpNotice />);
+  act(() => offerFxTrading({ accounts: [{ id: "a1", name: "GMO" }], refresh: () => {} }));
+  const order = ctx.tools.get("quantsdig_fx_order")!;
+  const run = (state: string, step: string, reason?: string) => ({ plan_id: "p1", at: 1, pair: "USD_JPY", action: "open", state, stopped: null, steps: [{ n: 1, kind: "MARKET", state: step, reason }] });
+  for (const [r, word] of [[run("DONE", "REJECTED", "READ_ONLY_STAGE"), "READ_ONLY_STAGE"], [{ ...run("STOPPED", "SKIPPED"), stopped: { code: "X", message: "止めました" } }, "止めました"], [run("RUNNING", "UNKNOWN"), "送り直さない"]] as const) {
+    service((method, _path, body) => method === "GET" ? json(positions()) : body?.dry_run ? json(plan()) : json(r));
+    const done = await order.execute({ pair: "USD_JPY", side: "BUY", size: 1, agent: "claude" });
+    expect(done.isError).toBe(true);
+    expect(done.content[0].text).toContain(word);
+  }
+});
+
+it("a refusal of the Service on sending (no budget, AIs not let) is said in its words as not sent; no answer is said as not known", async () => {
+  render(<WebMcpNotice />);
+  act(() => offerFxTrading({ accounts: [{ id: "a1", name: "GMO" }], refresh: () => {} }));
+  const order = ctx.tools.get("quantsdig_fx_order")!;
+  const refusal = { error: { code: "AI_BUDGET_REQUIRED", message: "予算を割り付けた口座だけ AI が送れます" } };
+  service((method, _path, body) => method === "GET" ? json(positions()) : body?.dry_run ? json(plan()) : json(refusal, 403));
+  const refused = await order.execute({ pair: "USD_JPY", side: "BUY", size: 1, agent: "claude" });
+  expect(refused.isError).toBe(true);
+  expect(refused.content[0].text).toContain("送っていません(AI_BUDGET_REQUIRED)");
+  expect(refused.content[0].text).toContain("予算を割り付けた口座だけ");
+  service((method, _path, body) => method === "GET" ? json(positions()) : body?.dry_run ? json(plan()) : json({}, 502));
+  expect((await order.execute({ pair: "USD_JPY", side: "BUY", size: 1, agent: "claude" })).content[0].text).toContain("送り直さない");
+  // A later step that could not read the positions: an earlier step may have gone.
+  service((method, _path, body) => method === "GET" ? json(positions()) : body?.dry_run ? json(plan()) : json({ error: { code: "FX_ACCOUNT_UNAVAILABLE", message: "建玉を読めません" } }, 409));
+  expect((await order.execute({ pair: "USD_JPY", side: "BUY", size: 1, agent: "claude" })).content[0].text).toContain("送り直さない");
+});
+
+it("closes a position at the market and cancels a resting order, each through the plan", async () => {
+  render(<WebMcpNotice />);
+  act(() => offerFxTrading({ accounts: [{ id: "a1", name: "GMO" }], refresh: () => {} }));
+  const calls = service((method, _path, body) => method === "GET" ? json(positions([{ position: "x1", pair: "EUR_JPY", side: "BUY", size: "3", origin: "qrp" }, { position: "x2", pair: "EUR_JPY", side: "BUY", size: "1", origin: "auto" }], true))
+    : body?.dry_run ? json(plan()) : json({ plan_id: "p1", at: 1, pair: "EUR_JPY", action: "close", state: "DONE", stopped: null, steps: [] }));
+  expect((await ctx.tools.get("quantsdig_fx_close")!.execute({ position: "x1", size: 9, agent: "gemini" })).isError).toBeFalsy();
+  expect(calls.find(c => c.body?.dry_run)!.body).toMatchObject({ account: "a1", pair: "EUR_JPY", action: "close", position: "x1", size: "3", order_type: "MARKET" });
+  // A position a Strategy marked 自動 entered is its own, as on the person's screen.
+  expect((await ctx.tools.get("quantsdig_fx_close")!.execute({ position: "x2", agent: "gemini" })).isError).toBe(true);
+  calls.length = 0;
+  expect((await ctx.tools.get("quantsdig_fx_cancel")!.execute({ pair: "EUR_JPY", client_id: "c9", agent: "gemini" })).isError).toBeFalsy();
+  expect(calls.find(c => c.body?.dry_run)!.body).toMatchObject({ account: "a1", pair: "EUR_JPY", action: "cancel", client_ids: ["c9"] });
+  expect(calls.find(c => c.method === "POST" && !c.body?.dry_run)!.body).toMatchObject({ by: "webmcp:gemini" });
+});
+
+it("the day's orders say an order the browser's AI sent, by its name", async () => {
+  const { byText } = await import("./FxOrderTicket");
+  expect(byText("webmcp:claude")).toBe("ブラウザの AI（claude）");
+});

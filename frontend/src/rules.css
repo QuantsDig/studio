@@ -1,0 +1,64 @@
+.rules-page { display: grid; gap: 1rem; grid-template-columns: minmax(0, 1fr); }
+.rules-page h1 { margin-bottom: 0; }
+.rules-intro p, .rules-intro ul { margin: 0 0 .5rem; }
+.rules-intro ul { padding-left: 1.2rem; }
+.rules-intro details { margin-top: .3rem; }
+.rules-intro summary { cursor: pointer; color: var(--accent); }
+.rules-read-first { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: .8rem 1rem; }
+.rules-read-first h2 { margin: 0 0 .3rem; font-size: 1.05rem; }
+.rules-read-first > p { margin: 0 0 .5rem; font-size: .88rem; }
+.rules-read-first ol { margin: 0; padding-left: 0; list-style: none; display: grid; gap: .4rem; }
+.rules-read-first-toggle { background: none; border: 0; padding: .2rem 0; text-align: left; color: var(--text); font-weight: 650; font-size: .95rem; }
+.rules-read-first-toggle:hover:not(:disabled) { background: none; color: var(--accent); }
+.rules-read-first-toggle .rules-id { color: var(--accent); text-decoration: underline; font-weight: 800; }
+.rules-read-first-toggle small { margin-left: .3rem; font-weight: 400; }
+.rules-read-first-body { margin: .2rem 0 .3rem; font-size: .9rem; }
+.rules-read-first-body p { margin: 0 0 .35rem; }
+.rules-not-advice, .rules-count { margin: 0; font-size: .85rem; }
+.rules-filters { display: grid; gap: .5rem; }
+.rules-filters > div { display: flex; flex-wrap: wrap; gap: .4rem; align-items: center; }
+.rules-filter-label { font-size: .85rem; color: var(--muted); margin-right: .2rem; }
+.rules-chip { background: var(--surface); color: var(--text); border: 1px solid var(--control-border); border-radius: 999px; padding: .3rem .8rem; font-weight: 500; font-size: .85rem; }
+.rules-chip:hover:not(:disabled) { background: var(--soft); }
+.rules-chip-on, .rules-chip-on:hover:not(:disabled) { background: var(--primary); border-color: var(--primary); color: var(--on-primary); }
+.rules-table { width: 100%; border-collapse: collapse; background: var(--surface); border: 1px solid var(--border); font-size: .9rem; }
+.rules-table th { text-align: left; background: var(--soft); color: var(--muted); font-size: .8rem; padding: .5rem .6rem; }
+.rules-table td { padding: .55rem .6rem; border-top: 1px solid var(--border); vertical-align: top; }
+.rules-table td { overflow-wrap: anywhere; }
+.rules-row > td:first-child, .rules-row > td:nth-child(2), .rules-row > td:last-child { white-space: nowrap; overflow-wrap: normal; }
+.rules-id { white-space: nowrap; }
+.rules-toggle { background: none; border: none; color: var(--accent); padding: 0; font-weight: 800; text-decoration: underline; }
+.rules-toggle:hover:not(:disabled) { background: none; color: var(--accent-hover); }
+.rules-title { font-weight: 650; }
+.rules-kind { border: 1px solid var(--control-border); border-radius: 4px; padding: 0 .35rem; font-size: .78rem; white-space: nowrap; }
+.rules-row-open td { border-bottom: 0; }
+.rules-row-target td { background: var(--c-fff4d6); }
+.rules-detail-row > td { background: var(--page); padding-top: .2rem; border-top: 0; }
+.rules-detail { display: grid; grid-template-columns: max-content 1fr; gap: .4rem 1rem; margin: 0; }
+.rules-detail dt { font-weight: 700; }
+.rules-detail dd { margin: 0; }
+.rules-detail ul { margin: 0; padding-left: 1.1rem; }
+.rules-label { display: inline-block; border: 1px solid var(--control-border); border-radius: 4px; padding: 0 .3rem; margin-right: .2rem; font-size: .78rem; font-weight: 700; background: var(--surface); }
+.rules-label-fact { border-color: var(--accent); color: var(--accent); }
+.rules-label-guess { border-style: dashed; }
+.rules-label-unknown { color: var(--muted); border-style: dotted; }
+.rules-planned { color: var(--muted); }
+.rules-link { margin-left: .3rem; }
+@media (max-width: 720px) {
+  .rules-table thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+  .rules-table, .rules-table tbody { display: block; background: none; border: 0; }
+  .rules-row, .rules-detail-row { display: block; background: var(--surface); border: 1px solid var(--border); }
+  .rules-row { border-radius: var(--radius) var(--radius) 0 0; margin-top: .6rem; padding: .4rem .6rem; }
+  .rules-row:not(.rules-row-open) { border-radius: var(--radius); }
+  .rules-detail-row { border-top: 0; border-radius: 0 0 var(--radius) var(--radius); padding: 0 .6rem .5rem; background: var(--page); }
+  /* Long names with no break in them (stop_loss_close・take_profit_close…) are broken anywhere, not let push the page wider than a phone
+     (検証 2026-12-22: about 1.5 times the width of a phone). */
+  .rules-row td, .rules-detail-row > td { display: block; border: 0; padding: .2rem 0; overflow-wrap: anywhere; }
+  .rules-row td::before { content: attr(data-label); display: block; font-size: .75rem; color: var(--muted); }
+  .rules-row td.rules-id, .rules-row td:nth-child(2) { display: inline-block; margin-right: .5rem; }
+  .rules-row td.rules-id::before, .rules-row td:nth-child(2)::before, .rules-row td.rules-title::before { display: none; }
+  .rules-detail { grid-template-columns: 1fr; gap: .1rem; }
+  /* The ID that opens a row is a target a finger can hit (20-30px). */
+  .rules-toggle { display: inline-flex; align-items: center; min-height: 44px; min-width: 44px; }
+  .rules-detail dd { margin-bottom: .4rem; }
+}

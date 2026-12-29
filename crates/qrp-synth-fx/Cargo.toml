@@ -1,0 +1,13 @@
+# 合成の為替レートを流す Provider Spec 0.2 のプロバイダ synth-fx(撮影・動作確認・性能測定用)。
+# 外へ通信しない。値はすべて作りもので、実在の相場ではない。本体の隠しコマンド
+# `quantsdig __provider synth-fx` と、examples/provider-synth-fx の単体の実行ファイルが呼ぶ。
+[package]
+name = "qrp-synth-fx"
+version = "0.2.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+qrp-provider = { path = "../qrp-provider" }
+serde_json = "1.0.154"

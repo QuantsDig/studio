@@ -1,0 +1,5 @@
+/* The line a browser's AI leaves when it changed the screen (WebMcpNotice.tsx), above the page. */
+.ask-change { position: fixed; top: .6rem; left: 50%; transform: translateX(-50%); z-index: 36; display: flex; align-items: center; gap: .6rem; max-width: calc(100vw - 2rem); padding: .45rem .5rem .45rem .8rem; background: var(--surface); border: 1px solid #31507c66; border-radius: var(--radius); box-shadow: 0 4px 14px #18233833; font-size: .9rem; }
+.ask-change > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@media print { .ask-change { display: none; } }
+.ask-change .ask-change-close { padding: .3rem .55rem; border-color: transparent; }

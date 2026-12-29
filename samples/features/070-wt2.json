@@ -1,0 +1,6 @@
+{
+  "name": "wt2",
+  "description": "WaveTrend シグナル(WT2)。WT1のN3観測の単純平均（既定4）。WT1の定義は wt1。",
+  "purpose": "買われすぎ・売られすぎ",
+  "source": "$N1:10\n$N2:21\n$N3:4\ninput primary c: equity_bar\nrolling_mean(ema(((c.adj_high + c.adj_low + c.adj_close) / 3 - ema((c.adj_high + c.adj_low + c.adj_close) / 3, $N1, start=first)) / (0.015 * ema(abs((c.adj_high + c.adj_low + c.adj_close) / 3 - ema((c.adj_high + c.adj_low + c.adj_close) / 3, $N1, start=first)), $N1, start=first)), $N2, start=first), $N3)"
+}

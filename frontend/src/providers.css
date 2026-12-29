@@ -1,0 +1,71 @@
+/* 設定 > プロバイダー (Providers.tsx). Shared visuals live in styles.css and setup.css. */
+.provider-list, .provider-detail, .provider-approve { display: grid; gap: 0.7rem; }
+.provider-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.6rem; }
+.provider-pre {
+  margin: 0;
+  overflow-x: auto;
+  white-space: pre;
+  padding: 0.7rem;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-size: 0.85rem;
+}
+.provider-states { display: grid; grid-template-columns: max-content 1fr; gap: 0.3rem 1rem; margin: 0; }
+.provider-states dt { color: var(--muted); font-size: 0.85rem; }
+.provider-states dd { margin: 0; }
+.provider-states small, .provider-table small { font-size: 0.78rem; }
+.provider-table small { display: block; margin-top: 0.2rem; }
+.provider-new { font-weight: 600; }
+.provider-field { display: grid; gap: 0.25rem; max-width: 24rem; }
+.provider-secret > button.link { justify-self: start; }
+.provider-fingerprint code { word-break: break-all; font-size: 0.8rem; }
+.provider-approve code { word-break: break-all; font-size: 0.8rem; }
+.provider-target { display: grid; gap: 0.6rem; }
+.provider-facts p, .provider-check p { margin: 0.15rem 0; }
+@media (max-width: 700px), (pointer: coarse) {
+  /* The operation's name is a link a finger can hit (18px). */
+  .account-operations a { display: inline-flex; align-items: center; min-height: 44px; }
+  .provider-field input, .provider-field select { font-size: 16px; min-height: 44px; }
+  .provider-actions button, .provider-detail > button.link { min-height: 44px; min-width: 44px; }
+}
+
+/* 口座の画面: 実口座の残高を見る (ProviderPicker.tsx) */
+.provider-picker { display: grid; gap: 0.7rem; margin-bottom: 1.5rem; }
+.provider-picker h2 { margin: 0; }
+.provider-accounts { display: grid; gap: 0.35rem; border: 1px solid var(--border); border-radius: 6px; padding: 0.6rem 0.8rem; }
+.provider-accounts label { display: flex; align-items: center; flex-wrap: wrap; gap: 0.4rem; min-height: 44px; }
+.provider-env { font-weight: 600; }
+.provider-result { display: grid; gap: 0.5rem; }
+.provider-picker p { margin: 0; }
+
+/* 口座の画面: QRPの口座のカード (Accounts.tsx) */
+.account-card { display: grid; gap: 0.5rem; border: 1px solid var(--border); border-radius: 6px; padding: 0.8rem 1rem; margin-bottom: 0.8rem; }
+.account-card h3, .account-card p { margin: 0; }
+.account-rows { display: grid; grid-template-columns: max-content 1fr; gap: 0.3rem 1rem; margin: 0; }
+.account-rows dt { color: var(--muted); font-size: 0.85rem; }
+.account-rows dd { margin: 0; display: grid; gap: 0.2rem; }
+.account-rows dd p { margin: 0; }
+.account-edit { display: grid; gap: 0.6rem; }
+.account-edit p { margin: 0; }
+@media (max-width: 700px), (pointer: coarse) {
+  .account-edit input, .account-edit select { font-size: 16px; min-height: 44px; }
+  .account-card .provider-actions button { min-height: 44px; }
+  .account-rows { grid-template-columns: 1fr; }
+}
+
+/* 準備と起動 (Providers.tsx): what the approval allows, and what is still lacking */
+.provider-plan { border-left: 3px solid var(--border); padding-left: .8rem; display: grid; gap: .4rem; }
+.provider-plan h4, .provider-plan ol, .provider-plan p { margin: 0; }
+.provider-plan ol { padding-left: 1.2rem; display: grid; gap: .4rem; }
+.provider-lacking { margin: .4rem 0 .2rem; }
+.provider-operate { display: grid; gap: .4rem; }
+.provider-operate .provider-actions { margin: 0; }
+.provider-doctor ul { margin: 0; padding-left: 1.2rem; display: grid; gap: .2rem; }
+.provider-doctor p { margin: 0; }
+.provider-history { display: grid; gap: 0.5rem; margin-top: 1rem; }
+.provider-history-ask { display: flex; flex-wrap: wrap; gap: 0.75rem; }
+.provider-history .provider-history-ask label { margin: 0; display: grid; gap: 0.25rem; }
+.provider-terms { border: 1px solid var(--border); border-radius: 6px; padding: 0.5rem 0.75rem; }
+.provider-terms ul { margin: 0.25rem 0 0.5rem; padding-left: 1.25rem; }
+.provider-terms label.provider-terms-ok { margin: 0; display: flex; gap: 0.5rem; align-items: center; }
+.provider-synthetic { margin-left: .2rem; color: var(--warn-text); font-weight: 600; }

@@ -1,0 +1,1382 @@
+//! Orders sent for the signals of a binding a person marked `auto` (design
+//! 2026-12-04-fx-auto-orders; the user's permission 2026-12-05).
+//!
+//! - **Only a marked binding orders.** The mark ([`Auto`]: the account, the size, how far the
+//!   limit crosses the rate) is on a binding of `fx/watch.json` and is set only by a person's
+//!   press at this machine's own screen (fx_watch.rs `mark`). A binding with no mark writes
+//!   its calls down as before, and nothing is sent.
+//! - **The same steps as the orders pressed for by hand.** An entry is one limit order put
+//!   across the rate with its stop (and take-profit) in the same order (IFD・IFDOCO), so that
+//!   no position is ever without the stop its rules give it; an exit takes the resting stop
+//!   off and closes at the market. The steps are taken by [`advance`]: written `SENT` before
+//!   the call, never sent twice, an answer that did not come looked up by its `client_id`.
+//! - **The ledger and the broker are the state.** `<data root>/fx/auto/<account>/<YYYY-MM>.ndjson`
+//!   (appended only, apart from the ledger of the orders pressed for) holds every signal
+//!   taken up, every order and why one was not sent. Nothing is kept in memory between looks:
+//!   after a start or a reconnection the same look ([`look`]) reads the ledger, asks the
+//!   broker for the orders it left open, and goes on (design §11).
+//! - **Only its own.** What is cancelled or closed is an order of this ledger (`client_id`
+//!   beginning `a`) and the position its fill opened. A position opened by hand or elsewhere
+//!   is never touched (design §11.7).
+//! - **No limit of count or loss** (the user 2026-12-04): what holds a loss is the stop left
+//!   with the broker and the account's margin. The checks before an entry (the rate's age and
+//!   the spread, when the mark sets them) compare what the Service holds and ask nobody.
+//! - A position is kept only while the last call written down of its Strategy is the entry
+//!   it was sent for: a record that has moved on (an exit, a stop the bars saw) closes it.
+//!
+//! The ledger holds prices: it is read only where the orders pressed for are. The currency
+//! log gets codes, times and pips.
+
+use serde::{Deserialize, Serialize};
+
+use super::*;
+
+/// How far across the rate an entry's limit is put when the mark does not say, in pips: at
+/// the rate itself one of two was not filled, 0.1 and 0.2 across both were (the manual
+/// ledger, 2026-12-04).
+const CROSS_PIPS: &str = "0.3";
+/// An exit (or the taking off of a limit) that did not go through is tried again after this
+/// long, twice as long after each one that did not, an hour at most.
+const AGAIN_MS: i64 = 10_000;
+const AGAIN_MOST_MS: i64 = 3_600_000;
+/// The orders that rest at the broker are read again this often (a stop reached there is
+/// seen then; each is one call of the broker).
+const REREAD_EVERY_MS: i64 = 30_000;
+/// How long the record of an entry sent with no answer is still asked for after its plan
+/// stopped (an order the broker took after all is taken up as it stands).
+const LOST_FOR_MS: i64 = 86_400_000;
+
+/// The mark of a binding that orders: set and taken off by a person's press only.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Auto {
+    /// The QRP account the orders are sent for.
+    pub account: String,
+    /// The size of every entry, of the base currency (a decimal text). The person's figure:
+    /// nothing here limits it.
+    pub size: String,
+    /// How far across the rate the entry's limit is put, in pips (a buy above the ASK, a
+    /// sell below the BID): what the order may pay beyond the rate, at most.
+    pub cross_pips: String,
+    /// An entry waits while the spread is wider than this many pips; none: not looked at.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spread_pips_most: Option<String>,
+    /// An entry waits while the newest rate is older than this; none: not looked at.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_age_ms_most: Option<i64>,
+    /// How long after its bar an entry may still be sent, in seconds; none: until the bar
+    /// after it has ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enter_within_s: Option<i64>,
+    /// A stop left with the entries of rules that give none, this many pips from the limit
+    /// sent (the person's figure; the trial of the rules knows nothing of it); none: such an
+    /// entry is sent with no stop. Rules that give a stop keep theirs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guard_stop_pips: Option<String>,
+    /// Where the rules came from, in the person's words (the ledger's `adopt` line).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+    pub marked_at: i64,
+}
+
+impl Auto {
+    /// The mark a person's press asks for (`{account, size, cross_pips?, …}`).
+    pub fn of(data_root: &Path, body: &Value, now: i64) -> Result<Auto, Response> {
+        let bad = |message: &str| refuse(400, "INVALID_FX_AUTO", message);
+        let account = body["account"]
+            .as_str()
+            .ok_or_else(|| bad("account（QuantsDig の口座の番号）が要ります"))?;
+        let bound = crate::accounts::bound(data_root, account)?;
+        if bound.stage < 2 {
+            return Err(refuse(
+                409,
+                "FX_AUTO_STAGE",
+                "この口座は注文の段階（2以上）になっていません",
+            ));
+        }
+        let size = dec(&body["size"])
+            .filter(|v| *v > Decimal::ZERO)
+            .ok_or_else(|| bad("size は 0 より大きい数です"))?;
+        let cross = match &body["cross_pips"] {
+            Value::Null => dec(&json!(CROSS_PIPS)),
+            value => dec(value).filter(|v| *v >= Decimal::ZERO),
+        }
+        .ok_or_else(|| bad("cross_pips は 0 以上の数です"))?;
+        let spread = match &body["spread_pips_most"] {
+            Value::Null => None,
+            value => Some(
+                dec(value)
+                    .filter(|v| *v > Decimal::ZERO)
+                    .ok_or_else(|| bad("spread_pips_most は 0 より大きい数か null です"))?,
+            ),
+        };
+        let guard = match &body["guard_stop_pips"] {
+            Value::Null => None,
+            value => Some(
+                dec(value)
+                    .filter(|v| *v > Decimal::ZERO)
+                    .ok_or_else(|| bad("guard_stop_pips は 0 より大きい数か null です"))?,
+            ),
+        };
+        let whole = |key: &str| match &body[key] {
+            Value::Null => Ok(None),
+            value => value
+                .as_i64()
+                .filter(|v| *v > 0)
+                .map(Some)
+                .ok_or_else(|| bad(&format!("{key} は 1 以上の整数か null です"))),
+        };
+        let origin = match &body["origin"] {
+            Value::Null => None,
+            Value::String(text) if text.chars().count() <= 80 => {
+                Some(text.trim().to_owned()).filter(|t| !t.is_empty())
+            }
+            _ => return Err(bad("origin は 80 字までの文字か null です")),
+        };
+        Ok(Auto {
+            account: account.to_owned(),
+            size: text(size),
+            cross_pips: text(cross),
+            spread_pips_most: spread.map(text),
+            rate_age_ms_most: whole("rate_age_ms_most")?,
+            enter_within_s: whole("enter_within_s")?,
+            guard_stop_pips: guard.map(text),
+            origin,
+            marked_at: now,
+        })
+    }
+}
+
+/// The last call written down of a Strategy (its id) of a pair: whether an entry, and when
+/// decided. None: no call, or a record that could not be read.
+pub(crate) type Record<'a> = &'a dyn Fn(&str, &str) -> Option<(bool, i64)>;
+
+/// A call handed over: the data root, the mark of its binding, and the call.
+type Handed = (PathBuf, Auto, Signal);
+
+/// A call of a marked binding, as the signals found it.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Signal {
+    pub pair: String,
+    pub strategy: (String, u32),
+    pub entry: bool,
+    /// `long` or `short`.
+    pub side: String,
+    /// The end of the bar that decided it, and that bar's length (UTC ms).
+    pub decided: i64,
+    pub bar_ms: i64,
+    /// An entry's stop and take-profit, as distances from the entry price (a ratio of it).
+    /// None with `waiting: false`: the entry was first seen once its bar had come.
+    pub stop: Option<f64>,
+    pub take: Option<f64>,
+    /// Whether the entry still waits for the bar it is filled at in the trial.
+    pub waiting: bool,
+    /// Of the lots (docs/spec/qql.md 2.11d): the quantity of the lot added (an entry) or of the
+    /// part closed (an exit), in firsts of the entry; none for the first entry of a trade and
+    /// the close that ends it.
+    pub qty: Option<f64>,
+    /// An exit's reason (`STOP`, `TAKE`, `MAX_BARS`, `SCALE_OUT`, …).
+    pub reason: Option<String>,
+}
+
+/// The ledger of the orders sent for the signals of `account_id`.
+pub(crate) fn ledger(data_root: &Path, account_id: &str) -> Ledger {
+    Ledger::at(data_root.join("fx").join("auto").join(account_id), "a")
+}
+
+/// What a call is for (the `call` of its ledger line; a line without one is an `enter`):
+/// the first entry of a trade, a lot added, a part closed, or the close that ends it.
+fn call_of(signal: &Signal) -> &'static str {
+    match (signal.entry, signal.qty.is_some()) {
+        (true, false) => "enter",
+        (true, true) => "add",
+        (false, true) => "part",
+        (false, false) => "exit",
+    }
+}
+
+/// The id of a call. An entry's is as it was before the lots; the id of a lot added or a part
+/// closed ends with its kind (a part and the close that ends the trade may be decided at the
+/// same moment).
+fn signal_id(strategy: &str, version: u64, pair: &str, decided: i64, call: &str) -> String {
+    match call {
+        "add" | "part" => format!("{strategy}/{version}:{pair}:{decided}:{call}"),
+        _ => format!("{strategy}/{version}:{pair}:{decided}"),
+    }
+}
+
+/// What the ledger's lines leave: the plans, and the signals taken up that have neither an
+/// order nor a reason written yet.
+struct Book {
+    plans: Vec<PlanState>,
+    /// The ids of every signal line, and of those done with (ordered for, or not sent).
+    taken: std::collections::BTreeSet<String>,
+    done: std::collections::BTreeSet<String>,
+    /// The signal lines not done with, in the order written. Only these are copied: a
+    /// ledger has a line for every signal ever taken up, and the book is made before every
+    /// order (copying 5,000 of them took 7.5 ms each time, as measured 2026-12-08 with
+    /// made-up lines).
+    waiting: Vec<Value>,
+    /// The entry plans whose position is no longer at the broker.
+    gone: std::collections::BTreeSet<String>,
+}
+
+impl Book {
+    fn of(lines: &[Value]) -> Book {
+        let (plans, _) = fold(lines);
+        let mut book = Book {
+            plans,
+            taken: Default::default(),
+            done: Default::default(),
+            waiting: Vec::new(),
+            gone: Default::default(),
+        };
+        let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+        let mut signals = Vec::new();
+        for line in lines {
+            match line["kind"].as_str() {
+                Some("signal") => {
+                    book.taken.insert(text(&line["id"]));
+                    // A part closed is done at once or not at all: it never waits.
+                    if line["call"] == "part" {
+                        book.done.insert(text(&line["id"]));
+                    } else {
+                        signals.push(line);
+                    }
+                }
+                Some("skip") => {
+                    book.done.insert(text(&line["id"]));
+                }
+                Some("plan") if line["auto"]["role"] == "entry" => {
+                    book.done.insert(text(&line["auto"]["signal"]));
+                }
+                Some("gone") => {
+                    book.gone.insert(text(&line["plan_id"]));
+                }
+                _ => {}
+            }
+        }
+        let waits = |s: &&&Value| !book.done.contains(s["id"].as_str().unwrap_or_default());
+        book.waiting = signals.iter().filter(waits).map(|s| (*s).clone()).collect();
+        book
+    }
+
+    fn role<'a>(&'a self, role: &'a str) -> impl Iterator<Item = &'a PlanState> + 'a {
+        self.plans
+            .iter()
+            .filter(move |p| p.plan["auto"]["role"] == role)
+    }
+
+    /// The plans sent because of the entry plan `of` (its exits, the cancels of its limit).
+    fn after<'a>(&'a self, role: &'a str, of: &'a str) -> impl Iterator<Item = &'a PlanState> + 'a {
+        self.role(role).filter(move |p| p.plan["auto"]["of"] == of)
+    }
+
+    /// Where the entry plan stands.
+    fn stands(&self, entry: &PlanState) -> Stands {
+        let step = &entry.steps[0];
+        // The stop or the take-profit left with the order was filled at the broker.
+        let left_at_broker = step["legs"].as_array().is_some_and(|legs| {
+            legs.iter()
+                .any(|leg| leg["role"] != "entry" && leg["status"] == "EXECUTED")
+        });
+        let closed = self.after("exit", entry.id()).any(|exit| {
+            exit.steps
+                .iter()
+                .any(|s| s["kind"] == "MARKET" && s["state"] == "FILLED")
+        });
+        // Its limit taken off unfilled (the step itself says so at the next reading).
+        let taken_off = self
+            .after("cancel", entry.id())
+            .any(|cancel| cancel.steps.iter().any(|s| s["state"] == "CANCELLED"));
+        match step["state"].as_str() {
+            Some("PENDING") if taken_off || self.gone.contains(entry.id()) => Stands::Over,
+            Some("FILLED" | "PARTIALLY_FILLED")
+                if closed || left_at_broker || self.gone.contains(entry.id()) =>
+            {
+                Stands::Over
+            }
+            Some("FILLED" | "PARTIALLY_FILLED") => Stands::Held,
+            Some("CANCELLED" | "REJECTED" | "EXPIRED" | "SKIPPED") => Stands::Over,
+            // Stopped before it was sent, or with no record of it at the broker in the time
+            // an answer is looked for (the look of every [`REREAD_EVERY_MS`] still asks for
+            // one sent: an order found later is taken up as it stands).
+            Some("PLANNED" | "SENT" | "UNKNOWN") if entry.stopped.is_some() => Stands::Over,
+            _ => Stands::Entering,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Stands {
+    /// The limit is not known to be filled or gone.
+    Entering,
+    /// Filled, and the position not known to be closed.
+    Held,
+    Over,
+}
+
+/// An entry sent whose answer never came and whose plan stopped for it, not long ago.
+fn lost(plan: &PlanState, now: i64) -> bool {
+    let step = &plan.steps[0];
+    plan.plan["auto"]["role"] == "entry"
+        && plan.stopped.is_some()
+        && matches!(step["state"].as_str(), Some("SENT" | "UNKNOWN"))
+        && now - plan.plan["at"].as_i64().unwrap_or(0) < LOST_FOR_MS
+}
+
+fn of_binding(plan: &PlanState, strategy: &str, pair: &str) -> bool {
+    plan.plan["auto"]["strategy"]["id"] == strategy && plan.plan["pair"] == pair
+}
+
+/// Whether an order sent for the binding still waits or its position is still held, in the
+/// ledger of any account (the mark may have been taken off or moved since).
+pub(crate) fn holds(data_root: &Path, pair: &str, strategy: &str) -> bool {
+    let Ok(accounts) = std::fs::read_dir(data_root.join("fx").join("auto")) else {
+        return false;
+    };
+    accounts.flatten().any(|account| {
+        let ledger = Ledger::at(account.path(), "a");
+        let book = Book::of(&ledger.lines());
+        book.role("entry")
+            .any(|p| of_binding(p, strategy, pair) && book.stands(p) != Stands::Over)
+    })
+}
+
+/// For the made-up venue alone (fx_synthetic.rs, 旧番号 1499): its orders and positions are in the
+/// memory of its process, so a Service that starts it again finds in the ledger of its account
+/// entries the venue no longer knows. A limit that rests would never be found filled or gone
+/// (the cancel after its time cannot be sent for the record it cannot read), and while one
+/// stands no entry of that Strategy on that pair is sent (`HELD`). Each entry that is not
+/// over and was sent (resting, or filled and held) gets the `gone` line a position found
+/// missing at the broker gets; an entry not yet answered is left to its own look. The caller
+/// holds the work. Returns how many were written. A real broker's and a paper account's ledger
+/// is never given here: a record they do not show is no proof that the broker lost it.
+pub(crate) fn forget_what_the_made_up_venue_lost(
+    data_root: &Path,
+    account_id: &str,
+    now: i64,
+) -> usize {
+    let ledger = ledger(data_root, account_id);
+    let book = Book::of(&ledger.lines());
+    let mut written = 0;
+    for entry in book.role("entry") {
+        let step = &entry.steps[0];
+        let sent = matches!(
+            step["state"].as_str(),
+            Some("PENDING" | "FILLED" | "PARTIALLY_FILLED")
+        );
+        if !sent || book.stands(entry) == Stands::Over {
+            continue;
+        }
+        let line = json!({"kind": "gone", "plan_id": entry.id(), "position": step["position"]});
+        if ledger.append(now, line).is_ok() {
+            written += 1;
+        }
+    }
+    written
+}
+
+/// The plans of the ledger of the orders sent for signals, of the account whose ledger of
+/// the orders pressed for by hand is `manual` (none when that one is not under `fx/manual`).
+pub(crate) fn plans_beside(manual: &Ledger) -> Vec<PlanState> {
+    let auto = manual.dir.file_name().zip(
+        manual
+            .dir
+            .parent()
+            .and_then(Path::parent)
+            .map(|fx| fx.join("auto")),
+    );
+    auto.map_or_else(Vec::new, |(account, auto)| {
+        let ledger = Ledger::at(auto.join(account), "a");
+        fold(&ledger.lines()).0
+    })
+}
+
+/// The entry sent for a signal whose fill opened `position`, among `plans`.
+pub(crate) fn entry_of<'a>(plans: &'a [PlanState], position: &str) -> Option<&'a PlanState> {
+    plans
+        .iter()
+        .find(|p| p.plan["auto"]["role"] == "entry" && p.steps[0]["position"] == position)
+}
+
+fn code_of(response: &Response) -> String {
+    serde_json::from_slice::<Value>(&response.body)
+        .ok()
+        .and_then(|body| body["error"]["code"].as_str().map(str::to_owned))
+        .unwrap_or_else(|| "ERROR".to_owned())
+}
+
+/// A person marked a binding, changed its mark or took it off (`auto: None`): one line of the
+/// account's ledger, so that what was sent can be read beside what was set then.
+pub(crate) fn adopted(
+    data_root: &Path,
+    account_id: &str,
+    (pair, strategy): (&str, &Value),
+    auto: Option<&Auto>,
+    now: i64,
+) -> Result<(), Response> {
+    ledger(data_root, account_id).append(
+        now,
+        json!({"kind": "adopt", "pair": pair, "strategy": strategy, "auto": auto}),
+    )
+}
+
+/// A call of a marked binding was just written down: an entry is taken up (and sent at once
+/// when its checks pass), an exit closes the position the binding's entry opened. Never
+/// twice for one call: the ledger has the signal before anything is sent for it.
+pub(crate) fn called(
+    data_root: &Path,
+    account: &BoundAccount,
+    venue: &dyn Venue,
+    auto: &Auto,
+    signal: &Signal,
+    record: Record<'_>,
+    log: &dyn Fn(Value),
+) -> Result<(), Response> {
+    let ledger = ledger(data_root, &account.account_id);
+    let _work = lock(&WORK);
+    let now = venue.now();
+    // The call itself is the last of its Strategy's record (its file may not be written yet),
+    // unless it is a lot added or a part closed: the record's last is the trade's entry or the
+    // close that ended it. Unless the record has a call after it (decided later, or at the same
+    // time and after it in the record's order): a call that is not the last (it came late, the
+    // bars that gave it were judged again) is not what the position held is closed for, and
+    // does not take back the record's.
+    let record = &|pair: &str, id: &str| {
+        let written = record(pair, id);
+        if pair == signal.pair && id == signal.strategy.0 && signal.qty.is_none() {
+            // (The record puts the exit of a bar before the entry that turns it over.)
+            written
+                .filter(|(entry, decided)| (*decided, *entry) > (signal.decided, signal.entry))
+                .or(Some((signal.entry, signal.decided)))
+        } else {
+            written
+        }
+    };
+    let call = call_of(signal);
+    if signal.entry || call == "part" {
+        let (strategy, version) = (&signal.strategy.0, u64::from(signal.strategy.1));
+        let id = signal_id(strategy, version, &signal.pair, signal.decided, call);
+        let book = Book::of(&ledger.lines());
+        if book.taken.contains(&id) {
+            return Ok(());
+        }
+        let within = auto
+            .enter_within_s
+            .map_or(signal.bar_ms, |seconds| seconds * 1_000);
+        let line = json!({
+            "kind": "signal", "id": id, "call": call, "pair": signal.pair,
+            "strategy": {"id": strategy, "version": version},
+            "side": if signal.side == "long" { "BUY" } else { "SELL" },
+            "decided": signal.decided, "until": signal.decided + within,
+            "stop": signal.stop, "take": signal.take, "waiting": signal.waiting,
+            "qty": signal.qty, "reason": signal.reason,
+            "size": auto.size, "cross_pips": auto.cross_pips,
+            "spread_pips_most": auto.spread_pips_most,
+            "rate_age_ms_most": auto.rate_age_ms_most,
+            "guard_stop_pips": auto.guard_stop_pips,
+            // The rate held when the signal is written down (the judgement has just ended):
+            // how far the fill is from what was seen when it was decided, and how late.
+            "quote_decided": venue.quote(&signal.pair).map(|q| q.json()),
+        });
+        // Written behind: an entry sent now is written `SENT` at once, and that sync makes
+        // this line durable with it; one that waits is made durable when the ledger is let
+        // go of, at the end of this call.
+        ledger.append_behind(now, line.clone())?;
+        wake_auto();
+        if call == "part" {
+            part(account, &ledger, venue, &book, &line, now, log)?;
+        } else {
+            attempt(account, &ledger, venue, &book, (&line, true), now, log)?;
+        }
+    }
+    // An exit, and an entry too: the position of a record that has moved on is closed first.
+    settle(account, &ledger, venue, record, venue.now(), log)
+}
+
+/// Why an entry is not sent now, when it may still be later.
+enum Hold {
+    Wait,
+    Skip(&'static str),
+}
+
+/// The entry of a signal taken up: sent when its checks pass now; left for the next look
+/// while a check that may pass later does not; written as not sent when it never can.
+fn attempt(
+    account: &BoundAccount,
+    ledger: &Ledger,
+    venue: &dyn Venue,
+    book: &Book,
+    (signal, marked): (&Value, bool),
+    now: i64,
+    log: &dyn Fn(Value),
+) -> Result<(), Response> {
+    let pair = signal["pair"].as_str().unwrap_or_default();
+    let strategy = signal["strategy"]["id"].as_str().unwrap_or_default();
+    let decided = signal["decided"].as_i64().unwrap_or(0);
+    let quote = venue.quote(pair);
+    let pip = pip_of(pair);
+    let spread = quote.map(|q| ((q.ask - q.bid) / pip).round_dp(2));
+    let age = quote.map(|q| now - q.at);
+    let add = signal["call"] == "add";
+    let held = book
+        .role("entry")
+        .any(|p| of_binding(p, strategy, pair) && book.stands(p) != Stands::Over);
+    // A lot is added to the trade held: the first entry of it filled, and still held. The
+    // trade it is of is told by the first entry's moment (`series`).
+    let series = book
+        .role("entry")
+        .filter(|p| of_binding(p, strategy, pair) && book.stands(p) == Stands::Held)
+        .map(|p| {
+            p.plan["auto"]["series"]
+                .as_i64()
+                .or(p.plan["auto"]["decided"].as_i64())
+        })
+        .next()
+        .flatten();
+    // An account that does not hedge: an entry the other way of one this ledger holds or
+    // waits for (of another Strategy of the pair) is not sent. The broker would not refuse
+    // it (it opens a second position, the other way), and what was opened by hand is not
+    // looked at: nothing is asked of the broker before an entry.
+    let against = book.role("entry").any(|p| {
+        p.plan["pair"] == pair
+            && p.steps[0]["side"] != signal["side"]
+            && book.stands(p) != Stands::Over
+    });
+    // What keeps it from being sent now and may not later: looked at until its time ends.
+    let waits = if crate::fx_live::pair_closed_for_the_weekend(pair, now) {
+        // The source goes on sending the last rate through the weekend: it is not a rate an
+        // order can be sent at.
+        Some("MARKET_CLOSED")
+    } else if quote.is_none() {
+        Some("NO_RATE")
+    } else if signal["rate_age_ms_most"]
+        .as_i64()
+        .zip(age)
+        .is_some_and(|(most, age)| age > most)
+    {
+        Some("RATE_OLD")
+    } else if dec(&signal["spread_pips_most"])
+        .zip(spread)
+        .is_some_and(|(most, spread)| spread > most)
+    {
+        Some("SPREAD_WIDE")
+    } else {
+        None
+    };
+    let hold = if !marked {
+        // The mark was taken off, or moved to another account, while the entry waited.
+        Some(Hold::Skip("UNMARKED"))
+    } else if signal["waiting"] != true {
+        // First seen once its bar had come: the levels of that bar were not read.
+        Some(Hold::Skip("SEEN_LATE"))
+    } else if add && series.is_none() {
+        // The trial added to a position it held; here the first entry is not (or no longer)
+        // held, so there is nothing to add to.
+        Some(Hold::Skip("SERIES_NOT_HELD"))
+    } else if held && !add {
+        Some(Hold::Skip("HELD"))
+    } else if !account.hedging && against && !add {
+        Some(Hold::Skip("HEDGE"))
+    } else if account.stage < 2 {
+        Some(Hold::Skip("STAGE"))
+    } else if now > signal["until"].as_i64().unwrap_or(0) {
+        // Its time ended: for what it waited to the end, when it did.
+        Some(Hold::Skip(waits.unwrap_or("LATE")))
+    } else if waits.is_some() {
+        Some(Hold::Wait)
+    } else {
+        None
+    };
+    let facts =
+        json!({"spread_pips": spread.map(text), "rate_age_ms": age, "late_ms": now - decided});
+    let skip = |reason: &str| {
+        log(
+            json!({"event": "fx_auto_skip", "pair": pair, "strategy": strategy,
+            "decided": decided, "reason": reason, "rate_age_ms": age,
+            "late_ms": now - decided}),
+        );
+        ledger.append(
+            now,
+            json!({"kind": "skip", "id": signal["id"], "reason": reason, "at_send": facts}),
+        )
+    };
+    match hold {
+        Some(Hold::Skip(reason)) => return skip(reason),
+        // Left for the next look.
+        Some(Hold::Wait) => return Ok(()),
+        None => {}
+    }
+    let Some(q) = quote else {
+        return Ok(());
+    };
+    let ratio = |key: &str| {
+        signal[key]
+            .as_f64()
+            .and_then(|d| Decimal::from_str(&d.to_string()).ok())
+    };
+    let (Some(size), Some(cross)) = (dec(&signal["size"]), dec(&signal["cross_pips"])) else {
+        return skip("INVALID_MARK");
+    };
+    // A lot added is `qty` times the first entry's size, in whole units of the venue.
+    let size = match signal["qty"].as_f64().filter(|_| add) {
+        None => size,
+        Some(qty) => {
+            let lot = Decimal::from_str(&qty.to_string())
+                .ok()
+                .map(|qty| size * qty);
+            let unit = venue.spec().ok().map(|spec| terms(&spec).unit);
+            match (lot, unit) {
+                (Some(lot), Some(unit)) if lot > Decimal::ZERO && (lot % unit).is_zero() => lot,
+                _ => return skip("UNIT"),
+            }
+        }
+    };
+    let buy = signal["side"] == "BUY";
+    let one = Decimal::from(1);
+    // Across the rate, toward the side that is worse for the one who orders: the limit is
+    // the most the order pays. The stop and the take-profit by the rules' distances from it.
+    let limit = price_of(
+        pair,
+        if buy {
+            q.ask + cross * pip
+        } else {
+            q.bid - cross * pip
+        },
+    );
+    let level = |distance: Decimal, below: bool| {
+        price_of(
+            pair,
+            if below {
+                limit * (one - distance)
+            } else {
+                limit * (one + distance)
+            },
+        )
+    };
+    // The rules' own stop; with none, the one the person's mark leaves (pips from the limit).
+    let guard = dec(&signal["guard_stop_pips"]).filter(|_| signal["stop"].is_null());
+    let stop = ratio("stop").map(|d| level(d, buy)).or(guard.map(|pips| {
+        price_of(
+            pair,
+            if buy {
+                limit - pips * pip
+            } else {
+                limit + pips * pip
+            },
+        )
+    }));
+    let take = ratio("take").map(|d| level(d, !buy));
+    // A stop the rate has already reached, where the position would be closed from (the
+    // bid for a buy): the venue's answer to such a second leg is not written, so not sent.
+    if stop.is_some_and(|stop| if buy { stop >= q.bid } else { stop <= q.ask }) {
+        return skip("STOP_TOO_CLOSE");
+    }
+    // A take-profit the tick size rounds onto the limit: the venue refuses the pair.
+    if take.is_some_and(|take| if buy { take <= limit } else { take >= limit }) {
+        return skip("TAKE_TOO_CLOSE");
+    }
+    // A take-profit with no stop goes as a limit left with the new order: only to a
+    // provider that says it takes one (gmo-fx takes a stop, or a stop and a limit). Sent to
+    // one that does not, every such entry would be refused without a word.
+    if stop.is_none()
+        && take.is_some()
+        && !venue
+            .spec()
+            .is_ok_and(|spec| terms(&spec).at_entry.iter().any(|kind| kind == "LIMIT"))
+    {
+        return skip("TAKE_WITHOUT_STOP");
+    }
+    let (stop, take) = (stop.map(text), take.map(text));
+    let mut step = json!({
+        "n": 1, "kind": "LIMIT", "position_effect": "OPEN",
+        "side": signal["side"], "size": text(size), "price": text(limit),
+        "when": "NOW", "state": "PLANNED",
+    });
+    if stop.is_some() || take.is_some() {
+        let kind = match (&stop, &take) {
+            (Some(_), Some(_)) => "OCO",
+            (Some(_), None) => "STOP",
+            _ => "LIMIT",
+        };
+        let mut protect = json!({"kind": kind});
+        if let Some(price) = &stop {
+            protect["stop_price"] = json!(price);
+            step["stop_price"] = json!(price);
+            if guard.is_some() {
+                step["stop_from"] = json!("GUARD");
+            }
+        }
+        if let Some(price) = &take {
+            protect["limit_price"] = json!(price);
+            step["take_price"] = json!(price);
+        }
+        step["protect"] = protect;
+        step["entry"] = json!(if take.is_some() { "IFDOCO" } else { "IFD" });
+    }
+    let plan_id = new_plan_id(now);
+    step["client_id"] = json!(client_id(ledger.head, &plan_id, 1, 0));
+    let line = json!({
+        "kind": "plan", "plan_id": plan_id, "account": account.account_id, "pair": pair,
+        "action": "open", "pressed_at": now, "confirmed_at": now,
+        "quote_pressed": q.json(),
+        // The rate when the signal was written down: what the fill is measured against too.
+        "quote_decided": signal["quote_decided"],
+        "steps": [step],
+        "auto": {"role": "entry", "signal": signal["id"], "strategy": signal["strategy"],
+            "decided": decided, "until": signal["until"],
+            "series": if add { json!(series) } else { json!(decided) },
+            "lot": if add { signal["qty"].clone() } else { Value::Null }},
+        "at_send": facts,
+    });
+    send(account, ledger, venue, line, now, log)
+}
+
+/// Writes a plan to the ledger and takes its steps.
+fn send(
+    account: &BoundAccount,
+    ledger: &Ledger,
+    venue: &dyn Venue,
+    mut line: Value,
+    now: i64,
+    log: &dyn Fn(Value),
+) -> Result<(), Response> {
+    plan_line(ledger, now, &line)?;
+    line["at"] = json!(now);
+    log(
+        json!({"event": "fx_auto_plan", "pair": line["pair"], "role": line["auto"]["role"],
+        "strategy": line["auto"]["strategy"]["id"], "decided": line["auto"]["decided"],
+        "late_ms": line["at_send"]["late_ms"], "rate_age_ms": line["at_send"]["rate_age_ms"]}),
+    );
+    let mut plan = PlanState {
+        steps: line["steps"].as_array().cloned().unwrap_or_default(),
+        plan: line,
+        stopped: None,
+    };
+    wake_auto();
+    advance(account, ledger, venue, &mut plan, now, log)?;
+    failed(&plan, log);
+    Ok(())
+}
+
+/// Says so (once, when its steps were taken) when an exit's market order did not close the
+/// position: the stop that rested was taken off before it, so the position may have none.
+fn failed(plan: &PlanState, log: &dyn Fn(Value)) {
+    let not_closed = plan.plan["auto"]["role"] == "exit"
+        && (plan.stopped.is_some()
+            || plan.steps.iter().any(|s| {
+                s["kind"] == "MARKET"
+                    && matches!(
+                        s["state"].as_str(),
+                        Some("REJECTED" | "EXPIRED" | "UNKNOWN")
+                    )
+            }));
+    if not_closed {
+        log(json!({
+            "event": "fx_auto_exit_failed", "pair": plan.plan["pair"],
+            "strategy": plan.plan["auto"]["strategy"]["id"],
+            "code": plan.stopped.as_ref().map(|s| s["code"].clone()),
+        }));
+    }
+}
+
+/// Brings what is at the broker to what the calls written down say: the limit of an entry
+/// whose time has ended, or whose record has moved on, is taken off (only while it is not
+/// filled); a position whose record has moved on is closed at the market, its resting stop
+/// taken off first. `record`: the last call written down of a Strategy of a pair (whether an
+/// entry, and when decided). The caller holds the work.
+fn settle(
+    account: &BoundAccount,
+    ledger: &Ledger,
+    venue: &dyn Venue,
+    record: Record<'_>,
+    now: i64,
+    log: &dyn Fn(Value),
+) -> Result<(), Response> {
+    let book = Book::of(&ledger.lines());
+    let mut held_now: Option<Vec<Position>> = None;
+    for entry in book.role("entry") {
+        let stands = book.stands(entry);
+        if stands == Stands::Over {
+            continue;
+        }
+        let pair = entry.plan["pair"].as_str().unwrap_or_default();
+        let strategy = entry.plan["auto"]["strategy"]["id"]
+            .as_str()
+            .unwrap_or_default();
+        let decided = entry.plan["auto"]["decided"].as_i64().unwrap_or(0);
+        // A record that cannot be read says nothing: the position is kept (its stop is with
+        // the broker), and only a last call that is another one moves it on.
+        // (A lot added is of the trade whose first entry was decided at its `series`: it is
+        // kept while that entry is still the record's last, as the first entry itself is.)
+        let series = entry.plan["auto"]["series"].as_i64().unwrap_or(decided);
+        let kept = record(pair, strategy).is_none_or(|last| last == (true, series));
+        let step = &entry.steps[0];
+        let auto = |role: &str| {
+            json!({"role": role, "of": entry.id(), "strategy": entry.plan["auto"]["strategy"],
+                "decided": decided, "series": series})
+        };
+        // One at a time, and after one that did not go through, only after a while.
+        let busy = |role: &'static str| {
+            let before = book.after(role, entry.id()).count() as u32;
+            let gap = AGAIN_MS
+                .saturating_mul(1_i64 << before.saturating_sub(1).min(20))
+                .min(AGAIN_MOST_MS);
+            book.after(role, entry.id())
+                .any(|p| p.state() == "RUNNING" || now - p.plan["at"].as_i64().unwrap_or(0) < gap)
+        };
+        if stands == Stands::Entering {
+            let over = now > entry.plan["auto"]["until"].as_i64().unwrap_or(i64::MAX);
+            // Sent and resting: taken off when its time has ended or its record moved on.
+            let resting = matches!(step["state"].as_str(), Some("PENDING"));
+            if !resting || !(over || !kept) || busy("cancel") {
+                continue;
+            }
+            // What it is at the broker now: one filled meanwhile is held, not taken off.
+            if let Some(record) = looked_up(venue, account, &step["client_id"])
+                && record["state"] != "PENDING"
+            {
+                let mut entry = entry.clone();
+                seen(ledger, &mut entry, 1, now, of_record(&record))?;
+                wake_auto();
+                continue;
+            }
+            let plan_id = new_plan_id(now);
+            let line = json!({
+                "kind": "plan", "plan_id": plan_id, "account": account.account_id,
+                "pair": pair, "action": "cancel", "pressed_at": now, "confirmed_at": now,
+                "steps": [{"n": 1, "kind": "CANCEL", "cancel": step["client_id"],
+                    "entry_only": step["protect"].is_object(), "when": "NOW",
+                    "state": "PLANNED",
+                    "client_id": client_id(ledger.head, &plan_id, 1, 0)}],
+                "auto": auto("cancel"),
+                "at_send": {"why": if kept { "TIME_ENDED" } else { "RECORD_MOVED_ON" }},
+            });
+            send(account, ledger, venue, line, now, log)?;
+            continue;
+        }
+        // While the market is closed for the weekend the position stays as it is, its stop
+        // with the broker: taking the stop off for a close that cannot be filled would leave
+        // the position without it until the market opens. The first look after the open
+        // closes it.
+        if kept || busy("exit") || crate::fx_live::pair_closed_for_the_weekend(pair, now) {
+            continue;
+        }
+        let Some(id) = step["position"].as_str() else {
+            // Filled, and the record came without its fill: the position is asked for at the
+            // reading of every [`REREAD_EVERY_MS`]. Nothing can be closed until it is known,
+            // which is said once since the Service started.
+            let told = {
+                let mut told = lock(&NO_POSITION_TOLD);
+                if told.len() > NO_POSITION_TOLD_MOST {
+                    told.clear();
+                }
+                told.insert(format!("{}/{}", account.account_id, entry.id()))
+            };
+            if told {
+                log(json!({
+                    "event": "fx_auto_exit_failed", "pair": pair, "strategy": strategy,
+                    "code": "NO_POSITION",
+                }));
+            }
+            continue;
+        };
+        // What is left of the position at the broker (one call, shared by the exits of a look).
+        if held_now.is_none() {
+            held_now = Some(positions(venue, account)?);
+        }
+        let left = held_now
+            .iter()
+            .flatten()
+            .find(|p| p.id == id && p.pair == pair);
+        let Some(position) = left else {
+            ledger.append(
+                now,
+                json!({"kind": "gone", "plan_id": entry.id(), "position": id}),
+            )?;
+            log(json!({"event": "fx_auto_gone", "pair": pair, "strategy": strategy}));
+            continue;
+        };
+        let plan_id = new_plan_id(now);
+        let mut steps: Vec<Value> = Vec::new();
+        for guard in guards(&book.plans, id) {
+            steps.push(json!({
+                "n": steps.len() + 1, "kind": "CANCEL", "cancel": guard["client_id"],
+                "position": id, "when": "NOW", "state": "PLANNED",
+            }));
+        }
+        steps.push(json!({
+            "n": steps.len() + 1, "kind": "MARKET", "position_effect": "CLOSE",
+            "side": opposite(&position.side), "size": text(position.size), "position": id,
+            "when": "NOW", "state": "PLANNED",
+        }));
+        for step in &mut steps {
+            let n = step["n"].as_u64().unwrap_or(0);
+            step["client_id"] = json!(client_id(ledger.head, &plan_id, n, 0));
+        }
+        let quote = venue.quote(pair);
+        let line = json!({
+            "kind": "plan", "plan_id": plan_id, "account": account.account_id,
+            "pair": pair, "action": "close", "pressed_at": now, "confirmed_at": now,
+            "quote_pressed": quote.map(|q| q.json()),
+            "steps": steps, "auto": auto("exit"),
+            "at_send": {
+                "spread_pips": quote.map(|q| text(((q.ask - q.bid) / pip_of(pair)).round_dp(2))),
+                "rate_age_ms": quote.map(|q| now - q.at),
+                "record": record(pair, strategy).map(|(entry, decided)| json!({"entry": entry, "decided": decided})),
+            },
+        });
+        send(account, ledger, venue, line, now, log)?;
+    }
+    Ok(())
+}
+
+/// A part of the trade closed (`scale_out`, a lot's `max_bars`): `qty` times the first
+/// entry's size, from the oldest lot on, at the market, as the close by hand is (the lot's
+/// resting stop and take-profit taken off first, and put again, at the same prices, on what is
+/// left of it). A lot that was closed by the stop or the take-profit left with the broker is
+/// not closed again: the order that rests there did it. A part that cannot be sent now is
+/// written off, not tried again: the next calls are counted from the trade as the trial has
+/// it, and a part sent late would be one the trial did not make. The caller holds the work.
+fn part(
+    account: &BoundAccount,
+    ledger: &Ledger,
+    venue: &dyn Venue,
+    book: &Book,
+    signal: &Value,
+    now: i64,
+    log: &dyn Fn(Value),
+) -> Result<(), Response> {
+    let pair = signal["pair"].as_str().unwrap_or_default();
+    let strategy = signal["strategy"]["id"].as_str().unwrap_or_default();
+    let decided = signal["decided"].as_i64().unwrap_or(0);
+    let skip = |reason: &str| {
+        log(
+            json!({"event": "fx_auto_skip", "pair": pair, "strategy": strategy,
+            "decided": decided, "reason": reason, "call": "part", "late_ms": now - decided}),
+        );
+        ledger.append(
+            now,
+            json!({"kind": "skip", "id": signal["id"], "reason": reason}),
+        )
+    };
+    // A level of a lot left with the broker (the stop, the take-profit) is its own to fill.
+    if matches!(signal["reason"].as_str(), Some("STOP" | "TAKE")) {
+        return skip("BROKER_LEVEL");
+    }
+    if crate::fx_live::pair_closed_for_the_weekend(pair, now) {
+        return skip("MARKET_CLOSED");
+    }
+    let (Some(size), Some(qty)) = (
+        dec(&signal["size"]),
+        signal["qty"]
+            .as_f64()
+            .and_then(|qty| Decimal::from_str(&qty.to_string()).ok()),
+    ) else {
+        return skip("INVALID_MARK");
+    };
+    let unit = venue.spec().ok().map(|spec| terms(&spec).unit);
+    let mut rest = size * qty;
+    if unit.is_none_or(|unit| rest <= Decimal::ZERO || !(rest % unit).is_zero()) {
+        return skip("UNIT");
+    }
+    let held = positions(venue, account)?;
+    // The lots held of the binding, the oldest first (the plans are in the order written).
+    let mut lots: Vec<&PlanState> = book
+        .role("entry")
+        .filter(|p| of_binding(p, strategy, pair) && book.stands(p) == Stands::Held)
+        .collect();
+    lots.sort_by_key(|p| p.plan["auto"]["decided"].as_i64().unwrap_or(0));
+    let mut sent = false;
+    for lot in lots {
+        if rest <= Decimal::ZERO {
+            break;
+        }
+        let Some(id) = lot.steps[0]["position"].as_str() else {
+            continue;
+        };
+        let Some(position) = held.iter().find(|p| p.id == id && p.pair == pair) else {
+            continue;
+        };
+        let size = rest.min(position.size);
+        rest -= size;
+        let plan_id = new_plan_id(now);
+        let mut steps: Vec<Value> = Vec::new();
+        let resting = guards(&book.plans, id);
+        for guard in &resting {
+            steps.push(json!({
+                "n": steps.len() + 1, "kind": "CANCEL", "cancel": guard["client_id"],
+                "position": id, "when": "NOW", "state": "PLANNED",
+            }));
+        }
+        let close = steps.len() as u64 + 1;
+        steps.push(json!({
+            "n": close, "kind": "MARKET", "position_effect": "CLOSE",
+            "side": opposite(&position.side), "size": text(size), "position": id,
+            "when": "NOW", "state": "PLANNED",
+        }));
+        // What guarded the lot guards what is left of it, at the same prices.
+        if let Some(guard) = resting.first().filter(|_| size < position.size) {
+            let price = |key: &str| guard[key].as_str().map(|price| json!({"price": price}));
+            let mut step = guard_step(
+                close + 1,
+                &position.side,
+                position.size - size,
+                price("stop_price"),
+                price("take_price"),
+            );
+            step["position"] = json!(id);
+            step["when"] = json!("AFTER");
+            step["of"] = json!(close);
+            steps.push(step);
+        }
+        for step in &mut steps {
+            let n = step["n"].as_u64().unwrap_or(0);
+            step["client_id"] = json!(client_id(ledger.head, &plan_id, n, 0));
+        }
+        let quote = venue.quote(pair);
+        let line = json!({
+            "kind": "plan", "plan_id": plan_id, "account": account.account_id,
+            "pair": pair, "action": "close", "pressed_at": now, "confirmed_at": now,
+            "quote_pressed": quote.map(|q| q.json()),
+            "steps": steps,
+            "auto": {"role": "part", "of": lot.id(), "signal": signal["id"],
+                "strategy": signal["strategy"], "decided": decided,
+                "series": lot.plan["auto"]["series"], "qty": signal["qty"]},
+            "at_send": {
+                "spread_pips": quote.map(|q| text(((q.ask - q.bid) / pip_of(pair)).round_dp(2))),
+                "rate_age_ms": quote.map(|q| now - q.at),
+                "late_ms": now - decided, "reason": signal["reason"],
+            },
+        });
+        send(account, ledger, venue, line, now, log)?;
+        sent = true;
+    }
+    if !sent {
+        return skip("NO_LOT");
+    }
+    if rest > Decimal::ZERO {
+        // More was to be closed than the lots held (one was closed at the broker already).
+        log(
+            json!({"event": "fx_auto_part_short", "pair": pair, "strategy": strategy,
+            "decided": decided}),
+        );
+    }
+    Ok(())
+}
+
+/// The entries whose exit could not be sent for want of their position, as told since the
+/// Service started (account and plan; emptied when it has grown past any use).
+static NO_POSITION_TOLD: Mutex<std::collections::BTreeSet<String>> =
+    Mutex::new(std::collections::BTreeSet::new());
+const NO_POSITION_TOLD_MOST: usize = 4_096;
+
+/// Whether anything of the ledger still needs a look: a signal neither ordered for nor
+/// written off, a plan on its way, a limit resting, a position held.
+fn open(book: &Book, now: i64) -> bool {
+    !book.waiting.is_empty()
+        || book.plans.iter().any(|p| p.state() == "RUNNING")
+        || book
+            .role("entry")
+            .any(|p| book.stands(p) != Stands::Over || lost(p, now))
+}
+
+/// One look at an account's ledger: the next steps of its plans, the orders that rest read
+/// again (every [`REREAD_EVERY_MS`], and at once the first time since the Service started:
+/// what was left open when it stopped is found here), the entries that waited, and
+/// [`settle`]. Whether anything is still open, and whether a plan stopped in this look.
+pub(crate) fn tick(
+    data_root: &Path,
+    account: &BoundAccount,
+    venue: &dyn Venue,
+    record: Record<'_>,
+    log: &dyn Fn(Value),
+) -> Result<bool, Response> {
+    let ledger = ledger(data_root, &account.account_id);
+    let _work = lock(&WORK);
+    let now = venue.now();
+    if !open(&Book::of(&ledger.lines()), now) {
+        return Ok(false);
+    }
+    let due = {
+        let mut read = lock(&REREAD);
+        let last = read.get(&ledger.dir).copied();
+        let due = last.is_none_or(|at| now - at >= REREAD_EVERY_MS);
+        if due {
+            read.insert(ledger.dir.clone(), now);
+        }
+        due
+    };
+    let (mut plans, _) = fold(&ledger.lines());
+    if due {
+        reread(account, &ledger, venue, now)?;
+        // An entry sent with no answer in the time one is looked for: its record may show
+        // later (the broker took it after all), and is taken up then.
+        for plan in &mut plans {
+            let step = plan.steps[0].clone();
+            let lost = lost(plan, now);
+            if lost && let Some(record) = looked_up(venue, account, &step["client_id"]) {
+                seen(&ledger, plan, 1, now, of_record(&record))?;
+            }
+        }
+        plans = fold(&ledger.lines()).0;
+    }
+    for plan in plans.iter_mut().filter(|p| p.state() == "RUNNING") {
+        advance(account, &ledger, venue, plan, now, log)?;
+        if let Some(stopped) = &plan.stopped {
+            log(json!({
+                "event": "fx_plan_stopped", "auto": true, "pair": plan.plan["pair"],
+                "action": plan.plan["action"], "code": stopped["code"],
+            }));
+        }
+        if plan.state() != "RUNNING" {
+            failed(plan, log);
+        }
+    }
+    // The entries that waited, each against the ledger as the one before left it.
+    let waiting: Vec<Value> = Book::of(&ledger.lines()).waiting;
+    // The marks as they are now: an entry that waited is not sent once its mark is off.
+    let watch = (!waiting.is_empty())
+        .then(|| crate::fx_watch::read_watch(data_root).ok())
+        .flatten();
+    for signal in &waiting {
+        let book = Book::of(&ledger.lines());
+        let marked = watch.as_ref().is_some_and(|watch| {
+            watch
+                .pairs
+                .get(signal["pair"].as_str().unwrap_or_default())
+                .into_iter()
+                .flatten()
+                .any(|b| {
+                    signal["strategy"]["id"] == b.strategy.id.as_str()
+                        && b.auto
+                            .as_ref()
+                            .is_some_and(|auto| auto.account == account.account_id)
+                })
+        });
+        attempt(account, &ledger, venue, &book, (signal, marked), now, log)?;
+    }
+    settle(account, &ledger, venue, record, venue.now(), log)?;
+    Ok(open(&Book::of(&ledger.lines()), now))
+}
+
+/// When the resting orders of each ledger were last read again, since the Service started.
+static REREAD: Mutex<BTreeMap<PathBuf, i64>> = Mutex::new(BTreeMap::new());
+/// Whether a ledger may have something open (true at the start: every ledger is looked at
+/// once, which is how what was left open is taken up again).
+static AWAKE: AtomicBool = AtomicBool::new(true);
+static AUTO_WAKES: AtomicU64 = AtomicU64::new(0);
+
+/// The calls of marked bindings written down and not yet looked at, and who waits for one.
+static SIGNALS: (Mutex<Vec<Handed>>, std::sync::Condvar) =
+    (Mutex::new(Vec::new()), std::sync::Condvar::new());
+
+/// A call of a marked binding was written down: the worker looks at it at once
+/// ([`wait`]). Nothing is asked of the broker on the caller's thread.
+pub(crate) fn signalled(data_root: &Path, auto: &Auto, signal: Signal) {
+    lock(&SIGNALS.0).push((data_root.to_path_buf(), auto.clone(), signal));
+    wake_auto();
+    SIGNALS.1.notify_all();
+}
+
+/// The calls handed over and not yet looked at, taken out.
+#[cfg(test)]
+pub(crate) fn taken() -> Vec<(Auto, Signal)> {
+    std::mem::take(&mut *lock(&SIGNALS.0))
+        .into_iter()
+        .map(|(_, auto, signal)| (auto, signal))
+        .collect()
+}
+
+/// Waits until a call is there to look at, `most` at the longest.
+pub(crate) fn wait(most: std::time::Duration) {
+    let waiting = lock(&SIGNALS.0);
+    if waiting.is_empty() {
+        drop(
+            SIGNALS
+                .1
+                .wait_timeout(waiting, most)
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+    }
+}
+
+/// Something a look reads has changed (a call written down by a rate): the worker looks now.
+pub(crate) fn nudge() {
+    wake_auto();
+    SIGNALS.1.notify_all();
+}
+
+/// What the worker keeps for the process ([`AWAKE`], the calls handed over) is one for the
+/// Service; the tests of one process run together, and a test that wakes the worker (a mark
+/// written down, an entry sent) would put another's look at "nothing open" off. Each test that
+/// wakes it, or looks at whether it sleeps, takes this first.
+#[cfg(test)]
+pub(crate) fn one_worker() -> std::sync::MutexGuard<'static, ()> {
+    static ONE: Mutex<()> = Mutex::new(());
+    ONE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Whether the worker looks at the ledgers at its next turn (for the tests).
+#[cfg(test)]
+pub(crate) fn awake() -> bool {
+    AWAKE.load(Ordering::SeqCst)
+}
+
+fn wake_auto() {
+    AUTO_WAKES.fetch_add(1, Ordering::SeqCst);
+    AWAKE.store(true, Ordering::SeqCst);
+}
+
+const STOPPED_AUTO_SUBJECT: &str = "QuantsDig 為替の自動の注文が途中で止まりました";
+const STOPPED_AUTO_TEXT: &str = "為替の自動の注文の並びが、終わる前に止まりました。その並びはこれ以上送りません。損切りのない建玉や、かかったままの注文が残っているかもしれません。QuantsDig を動かしている機械の画面で、建玉と注文を確かめてください。";
+
+/// One look of the worker at every account that has a ledger of its signals' orders, of
+/// each data root of the Service (its own, and the made-up pair's place). The worker sleeps
+/// only when none of them has anything open.
+pub(crate) fn look(desks: &[Looked<'_>], live: &crate::fx_live::FxLive) {
+    if !AWAKE.load(Ordering::SeqCst) && lock(&SIGNALS.0).is_empty() {
+        return;
+    }
+    let wakes = AUTO_WAKES.load(Ordering::SeqCst);
+    let mut still = false;
+    for (data_root, hub, tell) in desks {
+        still |= look_at(data_root, hub, live, tell);
+    }
+    if !still {
+        let _work = lock(&WORK);
+        if AUTO_WAKES.load(Ordering::SeqCst) == wakes {
+            AWAKE.store(false, Ordering::SeqCst);
+        }
+    }
+}
+
+/// The look at one data root; whether it is to be looked at again.
+fn look_at(
+    data_root: &Path,
+    hub: &crate::provider_hub::Hub,
+    live: &crate::fx_live::FxLive,
+    tell: &dyn Fn(&str, &str),
+) -> bool {
+    let Ok(accounts) = qrp_strategy::live::AccountStore::new(data_root).list() else {
+        return true;
+    };
+    let mut still = false;
+    for account in accounts {
+        let qrp_strategy::live::Account::Bound(account) = account else {
+            continue;
+        };
+        if !ledger(data_root, &account.account_id).dir.is_dir() {
+            continue;
+        }
+        let venue = HubVenue {
+            hub,
+            live,
+            provider: &account.provider,
+            data_root,
+        };
+        let stopped = std::cell::Cell::new(false);
+        let log = |line: Value| {
+            let told = matches!(
+                line["event"].as_str(),
+                Some("fx_plan_stopped" | "fx_auto_exit_failed")
+            );
+            stopped.set(stopped.get() || told);
+            crate::fx_view::fx_log(data_root, line);
+        };
+        let record = |pair: &str, id: &str| crate::fx_watch::last_call(data_root, pair, id);
+        // The calls of marked bindings written down since the last look, first.
+        let mine: Vec<(Auto, Signal)> = {
+            let mut waiting = lock(&SIGNALS.0);
+            let (mine, others) =
+                std::mem::take(&mut *waiting)
+                    .into_iter()
+                    .partition(|(root, auto, _)| {
+                        root == data_root && auto.account == account.account_id
+                    });
+            *waiting = others;
+            mine.into_iter()
+                .map(|(_, auto, signal)| (auto, signal))
+                .collect()
+        };
+        for (auto, signal) in &mine {
+            if let Err(error) = called(data_root, &account, &venue, auto, signal, &record, &log) {
+                log(json!({"event": "fx_auto_error", "pair": signal.pair,
+                    "strategy": signal.strategy.0, "code": code_of(&error)}));
+            }
+        }
+        // A look that failed (the ledger not written, the broker not reached) is made again.
+        still |= tick(data_root, &account, &venue, &record, &log).unwrap_or(true);
+        // No pair, price or size goes out with it.
+        if stopped.get() {
+            tell(STOPPED_AUTO_SUBJECT, STOPPED_AUTO_TEXT);
+        }
+    }
+    // A call for an account that is not there (unbound since the mark): nothing is sent.
+    let orphans: Vec<Handed> = {
+        let mut waiting = lock(&SIGNALS.0);
+        let (orphans, others) = std::mem::take(&mut *waiting)
+            .into_iter()
+            .partition(|(root, _, _)| root == data_root);
+        *waiting = others;
+        orphans
+    };
+    for (_, _, signal) in orphans {
+        crate::fx_view::fx_log(
+            data_root,
+            json!({"event": "fx_auto_error", "pair": signal.pair,
+                "strategy": signal.strategy.0, "code": "ACCOUNT_NOT_FOUND"}),
+        );
+    }
+    still
+}
+
+#[path = "fx_auto_outcomes.rs"]
+mod outcomes;
+pub(crate) use outcomes::read as outcomes;
+
+/// `GET /api/fx/auto?account=&day=`: what the signals' orders of the account stand at (the
+/// positions held and the limits resting), and the signals, plans and reasons of `day` (UTC).
+pub(crate) fn read(
+    data_root: &Path,
+    account: &BoundAccount,
+    day: Option<&str>,
+    now: i64,
+) -> Answer {
+    let lines = ledger(data_root, &account.account_id).lines();
+    let book = Book::of(&lines);
+    let day = day.map_or_else(|| day_of(now), str::to_owned);
+    let on_day = |line: &Value| line["at"].as_i64().is_some_and(|at| day_of(at) == day);
+    let standing: Vec<Value> = book
+        .role("entry")
+        .filter_map(|p| {
+            let stands = book.stands(p);
+            (stands != Stands::Over).then(|| {
+                json!({"plan_id": p.id(), "pair": p.plan["pair"],
+                    "strategy": p.plan["auto"]["strategy"],
+                    "decided": p.plan["auto"]["decided"],
+                    "stands": if stands == Stands::Held { "HELD" } else { "ENTERING" },
+                    "step": p.steps[0]})
+            })
+        })
+        .collect();
+    let kinds = |kind: &str| -> Vec<&Value> {
+        lines
+            .iter()
+            .filter(|l| l["kind"] == kind && on_day(l))
+            .collect()
+    };
+    Ok(Response::json(
+        200,
+        &json!({
+            "account": account.account_id, "day": day, "standing": standing,
+            "signals": kinds("signal"), "skips": kinds("skip"), "adopts": kinds("adopt"),
+            "plans": book.plans.iter().filter(|p| on_day(&p.plan)).map(|p| {
+                let mut plan = p.json();
+                plan["auto"] = p.plan["auto"].clone();
+                plan["at_send"] = p.plan["at_send"].clone();
+                plan
+            }).collect::<Vec<_>>(),
+        }),
+    ))
+}

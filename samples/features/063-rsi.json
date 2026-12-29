@@ -1,0 +1,6 @@
+{
+  "name": "rsi",
+  "description": "RSI(Period)。Wilder平滑（調整後終値）。0〜100。",
+  "purpose": "買われすぎ・売られすぎ",
+  "source": "$Period:14\ninput primary c: equity_bar\n100 * wilder_mean(max(difference(c.adj_close, 1), 0), $Period, start=first) / (wilder_mean(max(difference(c.adj_close, 1), 0), $Period, start=first) + wilder_mean(max(-difference(c.adj_close, 1), 0), $Period, start=first))"
+}

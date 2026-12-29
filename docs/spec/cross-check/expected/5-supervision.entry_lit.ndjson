@@ -1,0 +1,17 @@
+{"format": "entry_lit/v1", "strategy": {"id": "x5", "version": 1}, "parameters": {"w": 3}, "from": "2024-06-03", "to": "2024-06-24", "threshold": 1.0, "build_id": "example", "view": "fixture"}
+{"date": "2024-06-03", "universe": 2, "lit": []}
+{"date": "2024-06-04", "universe": 2, "lit": []}
+{"date": "2024-06-05", "universe": 2, "lit": []}
+{"date": "2024-06-06", "universe": 2, "lit": ["JP_1301", "JP_1302"]}
+{"date": "2024-06-07", "universe": 1, "lit": []}
+{"date": "2024-06-10", "universe": 2, "lit": ["JP_1302"]}
+{"date": "2024-06-11", "universe": 2, "lit": []}
+{"date": "2024-06-12", "universe": 2, "lit": []}
+{"date": "2024-06-13", "universe": 2, "lit": ["JP_1301", "JP_1302"]}
+{"date": "2024-06-14", "universe": 2, "lit": ["JP_1301", "JP_1302"]}
+{"date": "2024-06-17", "universe": 2, "lit": ["JP_1302"]}
+{"date": "2024-06-18", "universe": 2, "lit": []}
+{"date": "2024-06-19", "universe": 2, "lit": ["JP_1302"]}
+{"date": "2024-06-20", "universe": 2, "lit": []}
+{"date": "2024-06-21", "universe": 2, "lit": ["JP_1301"]}
+{"date": "2024-06-24", "universe": 2, "lit": ["JP_1301"]}

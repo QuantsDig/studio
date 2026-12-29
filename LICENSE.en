@@ -1,0 +1,61 @@
+Quants Dig Studio Source License, Version 1.0
+
+Copyright (c) 2026 Squalo
+
+ENGLISH REFERENCE TRANSLATION. This is a translation for readers outside Japan. The Japanese text of this license is the original.
+If the Japanese text and this translation differ in any way, the Japanese text prevails.
+
+
+1. Subject matter and terms
+   (1) "Software" means the source code, documents and samples of this repository, and executables made from them (including the distributed app and builds that a User makes on their own). Third-party components (libraries depended on, bundled materials) are covered by their own licenses, and this license does not extend to them.
+   (2) "Author" means the person named in the Copyright line above. "User" means an individual, or a corporation or other organization, that agrees to this license and uses the Software.
+   (3) "Another person" means any individual, corporation or organization other than the User, and includes the User's parent company, subsidiaries and affiliates.
+   (4) "Own account" means trading or investing with funds that the User has the authority to dispose of, where the profit or loss belongs to the User.
+   (5) "Compensation" means money or any other benefit, whether direct or indirect.
+
+2. Agreement, and what is permitted
+   (1) A person who does not agree to this license may not use the Software. A person who obtains and uses the Software is deemed to have agreed to this license (in the distributed app that has an agreement screen, they also agree on that screen). The contents of this license are promises that the User keeps, and also conditions of the permission.
+   (2) The Author permits the following Users, without royalty, to copy (including copies needed to run and build), modify and run the Software for verification, research and trading on their own account. This includes reading the source and modifying and using it on their own machine.
+       (a) An individual. (b) A corporation or other organization, but only when it acts on its own account.
+   (3) The Author grants, within the same scope, the patents that the Author is able to license and that are necessary to use the Software within the scope of (2).
+
+3. What is prohibited
+   (a) Providing Strategies, expressions, samples or other definitions for the Software in return for Compensation (including sale, limited publication to paid members, and incorporation into a paid service or product), and soliciting such provision.
+   (b) Using the Software for another person in return for Compensation (including paid analysis, advice or management on behalf of others, and providing a paid service that uses the Software).
+       However, use by an officer or employee of a corporation or organization in 2(2)(b), for that corporation's or organization's own account, is not covered by this.
+   (c) Using the Author's name, logo or product name to make it appear that the Author provides something.
+
+4. Redistribution
+   (i) Viewing within GitHub, and forking by GitHub's fork feature (a copy within GitHub), are not hindered, to the extent that GitHub's terms allow.
+   (ii) Other than that, giving copies of the Software to other people, publishing them (including taking them out of GitHub, and putting the contents of a fork somewhere else), and distributing modified versions are not permitted.
+
+5. What belongs to the User
+   Strategies, Features, results of trials or operation, and data that the User creates belong to the User, and the Author claims no rights in them.
+   However, samples included in the Software (such as `samples/`) are part of the Software and are subject to 3(a).
+   That the Software may be used under this license, and that a data provider's data may be used, are separate matters. The User checks and observes the provider's terms on their own.
+
+6. No warranty, limitation of liability, and relation to law
+   The Software is provided as it is, with no warranty of correctness or of fitness for a particular purpose.
+   Except where the Author acts intentionally or with gross negligence, the Author is not liable, to the extent permitted by law, for damage arising from the use of the Software
+   (including losses from the results of trading or operation).
+   This license does not hinder ways of using the Software that the law allows.
+
+7. Contact from outside
+   Contact from outside people is accepted by Issue for the time being. A person who writes in an Issue agrees that the Author may use what is written to improve the Software.
+   Contributions other than Issues (such as pull requests) are not accepted for the time being.
+
+8. Termination
+   (1) A person who is told by the Author that they are acting against this license (including using the Software in a way this license does not cover) shall stop the act without delay, and correct past violations,
+       such as withdrawing copies already given or published. For a person who has stopped and corrected, the license continues.
+   (2) For a person who does not stop, the license ends at that time. After it ends, they do not use the Software, and delete the copies they have.
+   (3) The telling is done by a means that reaches the person, such as an Issue, or a message to the contact point written in this repository.
+   (4) For a person who repeats the same violation after having been told and having corrected it, the license ends at that time.
+
+9. Governing law and jurisdiction
+   Japanese law governs. For suits concerning this license, the district court that has jurisdiction over the Author's address is the court of jurisdiction, for the first instance only.
+   This does not, however, hinder the jurisdiction that law gives a User (including the courts of the country of a consumer's residence).
+
+10. Other
+   (1) This license cannot be assigned to, or sublicensed to, another person. It does not hinder the Author from licensing the Software to other people. Rights not written in this license are not granted.
+   (2) The Author may issue a new version of the license. The license of the version a person obtained continues as that version even after a new version is issued. A person who obtains a new version of the Software is subject to the license of that version.
+   (3) The Japanese text of this license is the original. The English translation is for reference only; if the two differ, the Japanese text prevails.

@@ -1,0 +1,25 @@
+[package]
+name = "qrp-strategy"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+memmap2 = "0.9.11"
+qrp-data = { path = "../qrp-data" }
+qrp-dsl = { path = "../qrp-dsl" }
+qrp-engine = { path = "../qrp-engine" }
+qrp-feature = { path = "../qrp-feature" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.10"
+
+[features]
+# 試験専用: 判断の停止を注入する入口(`fail_decision_on`)。本番のビルドには入れない。
+test-hooks = []
+
+[dev-dependencies]
+tempfile = "3"
+# 結合試験(tests/)にだけ test-hooks を有効にする(自分自身を dev-dependency に取る)。
+qrp-strategy = { path = ".", features = ["test-hooks"] }

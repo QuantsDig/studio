@@ -1,0 +1,6 @@
+{
+  "name": "near_52w_rank",
+  "description": "52週高値への近さの百分位（終値 ÷ 直近250観測の最高値 の rank）",
+  "purpose": "銘柄を絞る条件の部品（順位・相場の向き）",
+  "source": "input primary c: equity_bar\nrank(c.adj_close / rolling_max(c.adj_close, 250))"
+}

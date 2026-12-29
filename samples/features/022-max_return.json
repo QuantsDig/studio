@@ -1,0 +1,6 @@
+{
+  "name": "max_return",
+  "description": "期間内最大日次リターン",
+  "purpose": "期間の中でいちばん大きく上がった日の上げ幅",
+  "source": "$Window:20\ninput primary s: equity_bar\n\nrolling_max(pct_change(s.adj_close,1),$Window)"
+}

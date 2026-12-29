@@ -1,0 +1,50 @@
+[
+  {
+    "name": "rsi",
+    "description": "RSI(Period)。Wilder平滑（調整後終値）。0〜100。",
+    "purpose": "買われすぎ・売られすぎ",
+    "source": "$Period:14\ninput primary c: equity_bar\n100 * wilder_mean(max(difference(c.adj_close, 1), 0), $Period, start=first) / (wilder_mean(max(difference(c.adj_close, 1), 0), $Period, start=first) + wilder_mean(max(-difference(c.adj_close, 1), 0), $Period, start=first))"
+  },
+  {
+    "name": "rci_100",
+    "description": "RCI(Period)。順位相関指数（調整後終値）を100倍した-100〜100。組み込み関数 rci と同じ計算。",
+    "purpose": "買われすぎ・売られすぎ、トレンドの強さ",
+    "source": "$Period:9\ninput primary c: equity_bar\n100 * rci(c.adj_close, $Period)"
+  },
+  {
+    "name": "cci",
+    "description": "CCI(Period)。典型価格(高値+安値+終値)/3 の窓平均からの差を、0.015×平均絶対偏差で割る（調整後の値）。",
+    "purpose": "買われすぎ・売られすぎ",
+    "source": "$Period:20\ninput primary c: equity_bar\n(((c.adj_high + c.adj_low + c.adj_close) / 3) - rolling_mean((c.adj_high + c.adj_low + c.adj_close) / 3, $Period)) / (0.015 * rolling_mean_abs_dev((c.adj_high + c.adj_low + c.adj_close) / 3, $Period))"
+  },
+  {
+    "name": "plus_di",
+    "description": "+DI(Period)。Wilderの方向性指標（調整後の値）。0〜100。",
+    "purpose": "トレンドの向き",
+    "source": "$Period:14\ninput primary c: equity_bar\n100 * wilder_mean(if(difference(c.adj_high, 1) > -difference(c.adj_low, 1) & difference(c.adj_high, 1) > 0, difference(c.adj_high, 1), 0), $Period, start=first) / wilder_mean(max(c.adj_high - c.adj_low, max(abs(c.adj_high - lag(c.adj_close, 1)), abs(c.adj_low - lag(c.adj_close, 1)))), $Period, start=first)"
+  },
+  {
+    "name": "minus_di",
+    "description": "-DI(Period)。Wilderの方向性指標（調整後の値）。0〜100。",
+    "purpose": "トレンドの向き",
+    "source": "$Period:14\ninput primary c: equity_bar\n100 * wilder_mean(if(-difference(c.adj_low, 1) > difference(c.adj_high, 1) & -difference(c.adj_low, 1) > 0, -difference(c.adj_low, 1), 0), $Period, start=first) / wilder_mean(max(c.adj_high - c.adj_low, max(abs(c.adj_high - lag(c.adj_close, 1)), abs(c.adj_low - lag(c.adj_close, 1)))), $Period, start=first)"
+  },
+  {
+    "name": "adx",
+    "description": "ADX(Period)。+DIと-DIの差の比（DX）のWilder平均（調整後の値）。向きに関わらずトレンドの強さ。0〜100。",
+    "purpose": "トレンドの強さ",
+    "source": "$Period:14\ninput primary c: equity_bar\nwilder_mean(100 * abs((100 * wilder_mean(if(difference(c.adj_high, 1) > -difference(c.adj_low, 1) & difference(c.adj_high, 1) > 0, difference(c.adj_high, 1), 0), $Period, start=first) / wilder_mean(max(c.adj_high - c.adj_low, max(abs(c.adj_high - lag(c.adj_close, 1)), abs(c.adj_low - lag(c.adj_close, 1)))), $Period, start=first)) - (100 * wilder_mean(if(-difference(c.adj_low, 1) > difference(c.adj_high, 1) & -difference(c.adj_low, 1) > 0, -difference(c.adj_low, 1), 0), $Period, start=first) / wilder_mean(max(c.adj_high - c.adj_low, max(abs(c.adj_high - lag(c.adj_close, 1)), abs(c.adj_low - lag(c.adj_close, 1)))), $Period, start=first))) / ((100 * wilder_mean(if(difference(c.adj_high, 1) > -difference(c.adj_low, 1) & difference(c.adj_high, 1) > 0, difference(c.adj_high, 1), 0), $Period, start=first) / wilder_mean(max(c.adj_high - c.adj_low, max(abs(c.adj_high - lag(c.adj_close, 1)), abs(c.adj_low - lag(c.adj_close, 1)))), $Period, start=first)) + (100 * wilder_mean(if(-difference(c.adj_low, 1) > difference(c.adj_high, 1) & -difference(c.adj_low, 1) > 0, -difference(c.adj_low, 1), 0), $Period, start=first) / wilder_mean(max(c.adj_high - c.adj_low, max(abs(c.adj_high - lag(c.adj_close, 1)), abs(c.adj_low - lag(c.adj_close, 1)))), $Period, start=first))), $Period, start=first)"
+  },
+  {
+    "name": "wt1",
+    "description": "WaveTrend 波(WT1)。LazyBear定義: ap=(高値+安値+終値)/3、esa=ema(ap,N1)、d=ema(|ap-esa|,N1)、ci=(ap-esa)/(0.015×d)、WT1=ema(ci,N2)。調整後の値。emaは最初のspan個の単純平均をseedとする（TradingViewは最初の値）。",
+    "purpose": "買われすぎ・売られすぎ",
+    "source": "$N1:10\n$N2:21\ninput primary c: equity_bar\nema(((c.adj_high + c.adj_low + c.adj_close) / 3 - ema((c.adj_high + c.adj_low + c.adj_close) / 3, $N1, start=first)) / (0.015 * ema(abs((c.adj_high + c.adj_low + c.adj_close) / 3 - ema((c.adj_high + c.adj_low + c.adj_close) / 3, $N1, start=first)), $N1, start=first)), $N2, start=first)"
+  },
+  {
+    "name": "wt2",
+    "description": "WaveTrend シグナル(WT2)。WT1のN3観測の単純平均（既定4）。WT1の定義は wt1。",
+    "purpose": "買われすぎ・売られすぎ",
+    "source": "$N1:10\n$N2:21\n$N3:4\ninput primary c: equity_bar\nrolling_mean(ema(((c.adj_high + c.adj_low + c.adj_close) / 3 - ema((c.adj_high + c.adj_low + c.adj_close) / 3, $N1, start=first)) / (0.015 * ema(abs((c.adj_high + c.adj_low + c.adj_close) / 3 - ema((c.adj_high + c.adj_low + c.adj_close) / 3, $N1, start=first)), $N1, start=first)), $N2, start=first), $N3)"
+  }
+]

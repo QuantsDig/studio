@@ -1,0 +1,6 @@
+{
+  "name": "range_pct",
+  "description": "値幅率",
+  "purpose": "1日の値幅（高値と安値の差）の株価に対する割合",
+  "source": "input primary s: equity_bar\n\n(s.adj_high-s.adj_low)/s.adj_close"
+}

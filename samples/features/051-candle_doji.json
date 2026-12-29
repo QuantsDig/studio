@@ -1,0 +1,6 @@
+{
+  "name": "candle_doji",
+  "description": "十字: 実体が当日の値幅の10%以下（値幅0の日は除く）",
+  "purpose": "ローソク足の形の定義。ほかの条件と組み合わせて使う部品",
+  "source": "input primary c: equity_bar\nabs(c.close - c.open) <= 0.1 * (c.high - c.low) & c.high > c.low"
+}
