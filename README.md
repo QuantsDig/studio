@@ -22,11 +22,12 @@ clone から起動と動作確認まで、上から順にコマンドを打て�
 
 ```
 git --version
-cargo --version     # rustup の cargo（入っていなければ https://rustup.rs ）
-node --version      # v22.12 以上（Node.js 24 を勧める。入っていなければ https://nodejs.org ）
+cargo --version
+node --version
 npm --version
 ```
 
+- `cargo` は rustup のものです（入っていなければ https://rustup.rs ）。`node` は v22.12 以上です（Node.js 24 を勧めます。入っていなければ https://nodejs.org ）。
 - Rust の版は、clone したフォルダの `rust-toolchain.toml` が決め、初回の `cargo` が自動で入れます（ここでは入っていることだけ確かめます）。Homebrew の `rust` はこのファイルを読みません。`which cargo`（Windows は `Get-Command cargo`）が、rustup の `~/.cargo/bin/cargo` を指すことを確かめてください。
 - Windows では、Rust のビルドに C++ のビルドツールも要ります（rustup が案内します）。
 - 空きディスクは、配布物を作るだけなら Linux の実測で約3GB です。検査（`scripts/check.sh`）まで流すなら、cargo-nextest・cargo-deny・Python 3.9 以上も要り、約35GB（Windows での実測）使います。検査の道具は [CONTRIBUTING.md](CONTRIBUTING.md) にあります。
@@ -34,14 +35,32 @@ npm --version
 ### 1. clone して、ビルド・導入・起動・確認まで
 
 ```
-git clone https://github.com/QuantsDig/studio.git studio     # fork したなら、自分の fork の URL
+git clone https://github.com/QuantsDig/studio.git studio
 cd studio
 ```
+
+fork したなら、`git clone` の URL を自分の fork のものに替えます。
+
+すでに `quantsdig` を動かしている環境（既定の home と port 8000）と並べて試すなら、`install` の前に、別の home と空いている port を環境変数で決めます。以後のコマンドは、同じターミナルで打ちます。この README の `8000` は既定の port の例なので、`QUANTSDIG_PORT` を入れたなら、その値に読み替えます。何も入れなければ、既定の home と port 8000 を使います。入れたら、`install` の出力の `installed build … in <home>` の `<home>` が、決めた場所であることを確かめます（`install` の前に確かめるなら、ビルドが済んだ後に `status` を打ちます。`not installed in <QUANTSDIG_HOME の値>` と返れば、その home が使われています）。
 
 macOS・Linux:
 
 ```
-D="$PWD/../dist-$(git rev-parse --short HEAD)"      # 出力先（作業ツリーの外の、まだ無い場所）
+export QUANTSDIG_HOME="$HOME/quantsdig-try" QUANTSDIG_PORT=18000
+```
+
+Windows（PowerShell）:
+
+```
+$env:QUANTSDIG_HOME = "$HOME\quantsdig-try"; $env:QUANTSDIG_PORT = "18000"
+```
+
+出力先を決めて、ビルド・導入・起動・確認をします。`D` は出力先で、作業ツリーの外の、まだ無い場所です。
+
+macOS・Linux:
+
+```
+D="$PWD/../dist-$(git rev-parse --short HEAD)"
 scripts/make-dist.sh "$D" &&
   "$D/quantsdig" install "$D" &&
   "$D/quantsdig" start &&
@@ -82,8 +101,10 @@ if ($LASTEXITCODE -ne 0) { throw "Health check failed" }
 macOS・Linux:
 
 ```
-curl -s http://127.0.0.1:8000/api/alive          # {"build_id":"<コミットの40桁の ID>"} が返る
+curl -s http://127.0.0.1:8000/api/alive
 ```
+
+`{"build_id":"<コミットの40桁の ID>"}` が返ります。
 
 Windows（PowerShell。`curl` は別のコマンドの別名なので使いません）:
 
@@ -99,7 +120,7 @@ Invoke-RestMethod http://127.0.0.1:8000/api/alive      # build_id に、コミ�
 > Quants Dig Studio の取説で「銘柄別」を検索して、銘柄別の評価と口座全体のバックテストの違いを教えて。
 
 - 停止するには、同じ端末で、macOS・Linux は `"$D/quantsdig" stop`、Windows は `& $Q stop` を実行します。
-- データと設定の保存先（home）は、既定で `~/.qrp-rs`（Windows は `%USERPROFILE%\.qrp-rs`）です。変えるには、`install` の前に環境変数 `QUANTSDIG_HOME` を入れます。別の環境と並べて試すなら、`QUANTSDIG_HOME` に新しい場所、`QUANTSDIG_PORT`（既定は 8000）に空きの port を入れ、以後も同じ値で打ちます。`install` の前に `status`（macOS・Linux は `"$D/quantsdig" status`、Windows は `& $Q status`）を打ち、`not installed in <QUANTSDIG_HOME の値>` と返れば、その home が使われています。待ち受けは `127.0.0.1` だけです。
+- データと設定の保存先（home）は、既定で `~/.qrp-rs`（Windows は `%USERPROFILE%\.qrp-rs`）です。変えるには、`install` の前に環境変数 `QUANTSDIG_HOME` を入れます。別の環境と並べて試すなら、`QUANTSDIG_HOME` に新しい場所、`QUANTSDIG_PORT`（既定は 8000）に空きの port を入れ、以後も同じ値で打ちます。待ち受けは `127.0.0.1` だけです。
 - 開発中の名前（QRP）の名残が、保存の場所と互換のために残っています: `.qrp-rs`、前のコマンド `qrp`（`quantsdig` と同じように動く）、前の環境変数 `QRP_HOME`・`QRP_PORT`（`QUANTSDIG_HOME`・`QUANTSDIG_PORT` が空のときだけ読む。両方あって値が違うと止まる）、`crates/qrp-*`。名前を変えると、すでに取り込んだデータ・キーの置き場が変わるため、そのままにしてあります。
 
 **うまくいかないとき**
@@ -152,12 +173,12 @@ Invoke-RestMethod http://127.0.0.1:8000/api/alive      # build_id に、コミ�
 ターミナルを開き直したときは、clone したフォルダ（`studio`）の中で、まず出力先を入れ直します。macOS・Linux は「1.」と同じ式の `D=…` の行（更新の後は、新しい出力先を指します）、Windows は「1.」の先頭2行（`$D`・`$Q`）です。以下の `quantsdig` は、macOS・Linux では `"$D/quantsdig"`、Windows では `& $Q` に読み替えてください。home の既定は `~/.qrp-rs`（Windows は `%USERPROFILE%\.qrp-rs`）で、以下では `<home>` と書きます。
 
 - 再起動するには、`quantsdig stop` の後に `quantsdig start` を実行します。現在の版は `quantsdig status` で確認できます（`current:` が今の版、`previous:` が戻せる版です）。
-- 更新するには、clone したフォルダの中で、次を実行します。稼働中の Service は、同じ port で新しい版に起動し直されます。実行中のデータ取得はそのとき中断されるので、終わるのを待ってから実行してください。
+- 更新するには、clone したフォルダの中で、次を実行します。`git pull` の前に、作業ツリーに変更が無いこと（`git status` が clean）を確かめます。稼働中の Service は、同じ port で新しい版に起動し直されます。実行中のデータ取得はそのとき中断されるので、終わるのを待ってから実行してください。
 
 macOS・Linux:
 
 ```
-git pull                                           # 作業ツリーは clean のまま
+git pull
 D="$PWD/../dist-$(git rev-parse --short HEAD)"
 scripts/make-dist.sh "$D" &&
   "$D/quantsdig" update "$D" &&
