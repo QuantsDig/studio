@@ -394,7 +394,7 @@ fn paged_open(script: &std::path::Path, now: i64) -> Session {
 }
 
 /// One fetch (up to twenty answers) of the paged provider at `at`.
-fn paged_once(
+pub(super) fn paged_once(
     script: &std::path::Path,
     plane: &DataPlane,
     progress: &Progress,

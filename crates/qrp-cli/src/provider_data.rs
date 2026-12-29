@@ -586,6 +586,8 @@ mod story_restart_test;
 #[cfg(test)]
 mod story_test;
 #[cfg(test)]
+mod unstamped_test;
+#[cfg(test)]
 mod usdjpy_series_test;
 #[cfg(test)]
 mod verdict_table_test;

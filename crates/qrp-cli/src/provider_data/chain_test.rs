@@ -27,7 +27,7 @@ use crate::provider_hub::progress_after_a_restart;
 /// The Data Plane builders and the evaluation helper of the tests of `qrp-dsl` (`import alt`
 /// is tested there with rows made by hand; here the rows come through the host).
 #[path = "../../../qrp-dsl/tests/common/mod.rs"]
-mod world;
+pub(super) mod world;
 
 #[test]
 fn the_rows_taken_in_are_read_by_a_question_but_not_by_an_expression() {
@@ -136,7 +136,7 @@ fn program(max_age: &str) -> String {
     )
 }
 
-fn decisions(view: &View, max_age: &str) -> world::Out {
+pub(super) fn decisions(view: &View, max_age: &str) -> world::Out {
     let source = program(max_age);
     let compiled = Program::compile(&source, Mode::Strategy, &[]).unwrap();
     world::run_with(
