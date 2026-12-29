@@ -1001,15 +1001,38 @@ fn serve(inner: &Inner, rx: &Receiver<Cmd>, session: Session) -> Flow {
         }
         if Instant::now() >= next_ping {
             next_ping = Instant::now() + inner.config.ping_every;
+            // A long read is being waited for (and is within its own time, which the provider's owing an answer for a call time
+            // ends at the latest): no `ping` now, and none counted. A provider that handles one request at a time answers the
+            // ping only after the read, so asking would make it end the connection (and the read with it). Only while no ping
+            // has been missed: after one, a provider that stopped is found at the next, as it always was. So a provider that
+            // stopped is found at most about 45 s after (one call time, one ping interval, one ping's wait) when a read was
+            // already waiting, and about 55 s when the read came within the ping interval after; with no read, as before.
+            if missed == 0 && session.busy() {
+                continue;
+            }
+            let sent = Instant::now();
             match session.call_with("ping", &json!({}), inner.config.ping_timeout) {
                 Ok(_) => missed = 0,
                 Err(CallError::Closed(reason)) => {
                     break lost(inner, rx, format!("connection lost: {reason}"));
                 }
                 Err(e) => {
+                    // The ping stood behind a long read that was already waiting when it was sent: not a miss (the read
+                    // is still within its time; see above).
+                    if missed == 0 && session.excused_since(Some(sent)) {
+                        continue;
+                    }
                     missed += 1;
-                    if missed >= inner.config.ping_failures {
-                        break lost(inner, rx, format!("ping failed {missed} times: {e}"));
+                    // After a call that passed its time with nothing heard, one miss is enough (see `Session::silent`).
+                    let enough = if session.silent() {
+                        1
+                    } else {
+                        inner.config.ping_failures
+                    };
+                    if missed >= enough {
+                        let message = format!("ping failed {missed} times: {e}");
+                        session.closing_because(&message);
+                        break lost(inner, rx, message);
                     }
                 }
             }
@@ -1017,7 +1040,14 @@ fn serve(inner: &Inner, rx: &Receiver<Cmd>, session: Session) -> Flow {
     };
     lock(&inner.status).last_rx_at = session.last_rx_at();
     *lock(&inner.session) = None;
-    session.close();
+    // What a call still in flight is told: why QuantsDig ends this connection (not the end of the provider's output that follows).
+    session.close_because(match &flow {
+        Flow::Restart(_) | Flow::Stop { .. } => {
+            "the connection is ended or made again (a stop, or new settings or stage)"
+        }
+        Flow::Shutdown => "the Service is ending",
+        Flow::Elapsed => "the connection was lost",
+    });
     flow
 }
 

@@ -190,7 +190,34 @@ pub struct Counters {
     pub unexpected_responses: u64,
 }
 
-type Pending = HashMap<u64, Sender<Result<Value, ProviderError>>>;
+/// A request that has been sent and not answered.
+struct Waiting {
+    reply: Sender<Result<Value, ProviderError>>,
+    /// Whether this call excuses the `ping`s that cannot be answered meanwhile (see [`Session::busy`]).
+    excuses: bool,
+    /// When the call's own time is up.
+    deadline: Instant,
+    /// An order (sent, cancelled or amended): while one is in flight, nothing is excused.
+    order: bool,
+    /// When it was sent, and whether it is a call that counts as evidence about the provider (every call but `ping`).
+    sent: Instant,
+    counts: bool,
+}
+
+/// The calls that take long by their nature (they read a stretch of data, page by page: the provider cuts them at a time of
+/// its own and answers with a cursor), and so excuse the `ping`s that a provider handling one request at a time cannot answer
+/// meanwhile. No other call does: a provider that stopped is found in the time it always was, and a call after it is refused
+/// at once and not sent into it (an order above all).
+fn excuses_ping(method: &str) -> bool {
+    matches!(method, "data.read" | "market.history")
+}
+
+/// A call that sends, cancels or amends an order.
+fn is_order(method: &str) -> bool {
+    matches!(method, "orders.place" | "orders.cancel" | "orders.amend")
+}
+
+type Pending = HashMap<u64, Waiting>;
 
 #[derive(Default)]
 struct Tracking {
@@ -201,6 +228,15 @@ struct Tracking {
 struct Shared {
     pending: Mutex<Pending>,
     closed: Mutex<Option<String>>,
+    /// Why QuantsDig itself is closing this connection (set when [`Session::close_because`] starts). The end of the
+    /// provider's output that follows is then the effect of that, and is not told as the provider's own doing.
+    closing: Mutex<Option<String>>,
+    /// Until when the provider is given to answer: the time of the oldest call (not a `ping`) that has not been answered, kept
+    /// after that call timed out. Only a response (the answer to a request, a `ping`'s included) moves it on, to the
+    /// oldest call still waiting, or to none. A call sent while it is set does not renew it, and a notification from the
+    /// provider (which a thread of its own may keep sending whatever else is stuck) does not touch it: so what is excused
+    /// has an end that does not depend on how the provider behaves or on what calls follow (see [`Session::busy`]).
+    owed_until: Mutex<Option<Instant>>,
     events: Mutex<VecDeque<Event>>,
     tracking: Mutex<Tracking>,
     stale: Mutex<bool>,
@@ -258,6 +294,16 @@ impl Shared {
             *closed = Some(reason);
         }
         pending.clear();
+    }
+
+    /// The provider's output ended (or could not be read). If QuantsDig is closing the connection, that is the reason; the end
+    /// of the output is only what followed (the provider's process leaves when it is asked to, or killed after the grace).
+    fn ended(&self, what: String) {
+        let by_us = lock(&self.closing).clone();
+        self.close(match by_us {
+            Some(why) => format!("closed by QuantsDig: {why}"),
+            None => what,
+        });
     }
 
     fn event(&self, event: Event) {
@@ -345,6 +391,8 @@ impl Session {
         let shared = Arc::new(Shared {
             pending: Mutex::new(HashMap::new()),
             closed: Mutex::new(None),
+            closing: Mutex::new(None),
+            owed_until: Mutex::new(None),
             events: Mutex::new(VecDeque::new()),
             tracking: Mutex::new(Tracking::default()),
             stale: Mutex::new(false),
@@ -618,7 +666,23 @@ impl Session {
             if let Some(reason) = lock(&self.shared.closed).clone() {
                 return Err(CallError::Closed(reason));
             }
-            pending.insert(id, tx);
+            let sent = Instant::now();
+            let deadline = sent + timeout;
+            let counts = method != "ping";
+            if counts {
+                lock(&self.shared.owed_until).get_or_insert(deadline);
+            }
+            pending.insert(
+                id,
+                Waiting {
+                    reply: tx,
+                    excuses: excuses_ping(method),
+                    deadline,
+                    order: is_order(method),
+                    sent,
+                    counts,
+                },
+            );
         }
         let mut line = encode_request(id, method, params);
         line.push('\n');
@@ -651,6 +715,38 @@ impl Session {
         lock(&self.shared.closed)
             .clone()
             .unwrap_or_else(|| "closed".into())
+    }
+
+    /// Whether the pings are to be excused now: a long read ([`excuses_ping`]) has been sent, is not answered and is still within
+    /// its own time, no order is in flight, and the time of the oldest call the provider has not answered is not up ([`Session::silent`]).
+    /// A provider that handles one request at a time cannot answer a `ping` meanwhile, and that is not a fault of the
+    /// connection. The excuse ends at the latest one call time after the provider began to owe an answer, whatever it does
+    /// meanwhile (it may go on sending notifications) and whatever calls follow.
+    pub fn busy(&self) -> bool {
+        self.excused_since(None)
+    }
+
+    /// [`Session::busy`] for a `ping` that was sent at `sent`: it is excused only if a long read was already waiting then
+    /// (the `ping` stood behind it in the provider's input). `None` asks about now.
+    pub fn excused_since(&self, sent: Option<Instant>) -> bool {
+        let now = Instant::now();
+        let pending = lock(&self.shared.pending);
+        if self.silent_at(now) || pending.values().any(|w| w.order) {
+            return false;
+        }
+        pending
+            .values()
+            .any(|w| w.excuses && w.deadline > now && sent.is_none_or(|sent| w.sent <= sent))
+    }
+
+    /// Whether the time of the oldest call the provider has not answered is up, and it has given no answer since. Then one `ping`
+    /// that is not answered is enough to end the connection: the time that passed is the evidence the second would have given.
+    pub fn silent(&self) -> bool {
+        self.silent_at(Instant::now())
+    }
+
+    fn silent_at(&self, now: Instant) -> bool {
+        lock(&self.shared.owed_until).is_some_and(|until| now >= until)
     }
 
     /// 切れていれば、その理由。
@@ -694,6 +790,19 @@ impl Session {
 
     /// 閉じる。`shutdown` を送り、標準入力を閉じ(EOF)、待って、終わらなければ強制終了する。何度呼んでもよい。
     pub fn close(&self) {
+        self.close_because("the connection is closed");
+    }
+
+    /// Notes why QuantsDig is going to close this connection, before it does (the connection may be kept a moment after the
+    /// decision). The first reason noted is kept.
+    pub fn closing_because(&self, why: &str) {
+        lock(&self.shared.closing).get_or_insert_with(|| why.to_owned());
+    }
+
+    /// [`Session::close`] with the reason, which a call that is in flight is told (`closed by QuantsDig: <why>`) instead of
+    /// the end of the provider's output that follows from closing.
+    pub fn close_because(&self, why: &str) {
+        self.closing_because(why);
         if self.closed().is_none() {
             let _ = self.call_with("shutdown", &json!({}), self.options.close_grace);
         }
@@ -722,7 +831,8 @@ impl Session {
             }
             None => {}
         }
-        self.shared.close("closed by QuantsDig".into());
+        let why = lock(&self.shared.closing).clone().unwrap_or_default();
+        self.shared.close(format!("closed by QuantsDig: {why}"));
         // 子プロセスが終われば標準出力・標準エラーも閉じる。最後の行まで読み切ってから診断に渡す。
         // 孫プロセスがパイプを握ったままでも固まらないよう、待つのは限られた時間だけ。
         for slot in [&self.reader, &self.stderr_thread] {
@@ -781,10 +891,20 @@ fn read_loop(mut reader: BufReader<Box<dyn Read + Send>>, shared: &Shared) {
                 shared.last_rx.store(now_unix(), Ordering::Relaxed);
                 match parse_line(&line) {
                     Ok(Incoming::Response { id, result }) => {
-                        let sender = lock(&shared.pending).remove(&id);
-                        match sender {
-                            Some(tx) => {
-                                let _ = tx.send(result);
+                        let waiting = {
+                            let mut pending = lock(&shared.pending);
+                            let waiting = pending.remove(&id);
+                            // An answer: the provider owes since the oldest call still waiting, or owes nothing.
+                            *lock(&shared.owed_until) = pending
+                                .values()
+                                .filter(|w| w.counts)
+                                .map(|w| w.deadline)
+                                .min();
+                            waiting
+                        };
+                        match waiting {
+                            Some(waiting) => {
+                                let _ = waiting.reply.send(result);
                             }
                             None => lock(&shared.counters).unexpected_responses += 1,
                         }
@@ -797,11 +917,11 @@ fn read_loop(mut reader: BufReader<Box<dyn Read + Send>>, shared: &Shared) {
                 }
             }
             Ok(None) => {
-                shared.close("the provider closed the connection (EOF)".into());
+                shared.ended("the provider closed the connection (EOF)".into());
                 return;
             }
             Err(e) => {
-                shared.close(format!("read failed: {e}"));
+                shared.ended(format!("read failed: {e}"));
                 return;
             }
         }
