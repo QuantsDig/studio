@@ -1,15 +1,51 @@
 #!/usr/bin/env node
 // Check a running public demo (docs/spec/runtime.md 1.6.3) from the outside.
-// Usage: node deploy/web-demo/check.mjs <base URL>
+// Usage: node deploy/web-demo/check.mjs <base URL> [--expect-build-id <commit>]
 //   local container:  node deploy/web-demo/check.mjs http://127.0.0.1:8080
+//   --expect-build-id: the commit (40 digits) the demo is meant to be built from. `/api/alive` has to say it; another
+//   build_id (a demo built from another tree, or labelled `rehearsal`) is a failure. Without it the build_id is only shown.
 //   Exit: 0 all passed, 1 something failed.
 // CHECK_AUTHORIZATION, when set, is sent as the Authorization header of every call
 // (whether IAP takes a token this way is not confirmed).
 // Reads and runs unsaved trials only: it saves nothing and touches no account.
 import { pathToFileURL } from "node:url";
 
+const COMMIT = /^[0-9a-f]{40}$/;
+
+/** `<base URL> [--expect-build-id <commit>]` as the command line gives it: `{base, expectBuildId}`, or `{error}`. */
+export function parseArgs(argv) {
+  let base = "";
+  let expectBuildId;
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--expect-build-id") {
+      if (i + 1 >= argv.length) return { error: "--expect-build-id needs a commit" };
+      expectBuildId = argv[++i];
+      if (!COMMIT.test(expectBuildId)) return { error: `--expect-build-id ${expectBuildId} is not a 40-digit commit` };
+    } else if (a.startsWith("--")) return { error: `unknown option ${a} (usage: node check.mjs <base URL> [--expect-build-id <commit>])` };
+    else if (base === "") base = a.replace(/\/$/, "");
+    else return { error: `a second address ${a}` };
+  }
+  if (!base) return { error: "usage: node check.mjs <base URL> [--expect-build-id <commit>]" };
+  return { base, expectBuildId };
+}
+
+/** What `/api/alive` says of the build, against the commit it is meant to be: `{ok, text}`. `expected` undefined: shown, not compared. */
+export async function checkBuildId(call, expected) {
+  let actual = null;
+  try {
+    const r = await call("/api/alive");
+    if (r.status === 200) actual = (await r.json()).build_id ?? null;
+  } catch {
+    actual = null;
+  }
+  if (expected === undefined) return { ok: true, text: `build_id ${actual ?? "(not read)"} (not compared: no --expect-build-id)`, shown: true };
+  if (actual === expected) return { ok: true, text: `build_id ${actual} is the one expected` };
+  return { ok: false, text: `build_id ${actual ?? "(not read)"}; ${expected} was expected` };
+}
+
 /** The whole check of the demo itself. `auth` is the headers every call carries (a token, or none). Returns how many failed. */
-export async function checkDemo(base, auth = {}) {
+export async function checkDemo(base, auth = {}, { expectBuildId } = {}) {
   let failed = 0;
   const say = (ok, what) => {
     if (!ok) failed += 1;
@@ -40,6 +76,11 @@ export async function checkDemo(base, auth = {}) {
   if (trialWhileStarting !== null) say(trialWhileStarting === 503, `a trial while starting: ${trialWhileStarting}`);
   else console.log("--   the demo was ready before the first look (no trial while starting tried)");
   say(health?.status === 200, `health 200 after ${((Date.now() - t0) / 1000).toFixed(1)} s (503 with Retry-After seen ${starting} times)`);
+
+  // 1b. The build it says it is (`/api/alive`), against the commit the caller expects.
+  const built = await checkBuildId(call, expectBuildId);
+  if (built.shown) console.log(`--   ${built.text}`);
+  else say(built.ok, built.text);
 
   // 2. The demo says it is one, and the screen is served.
   const setup = await (await call("/api/setup")).json();
@@ -120,16 +161,11 @@ export async function checkDemo(base, auth = {}) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const arg = process.argv[2] ?? "";
-  if (arg.startsWith("--")) {
-    console.error(`unknown option ${arg} (usage: node check.mjs <base URL>)`);
-    process.exit(2);
-  }
-  const base = arg.replace(/\/$/, "");
-  if (!base) {
-    console.error("usage: node check.mjs <base URL>");
+  const parsed = parseArgs(process.argv.slice(2));
+  if (parsed.error) {
+    console.error(parsed.error);
     process.exit(2);
   }
   const auth = process.env.CHECK_AUTHORIZATION ? { authorization: process.env.CHECK_AUTHORIZATION } : {};
-  process.exit((await checkDemo(base, auth)) ? 1 : 0);
+  process.exit((await checkDemo(parsed.base, auth, { expectBuildId: parsed.expectBuildId })) ? 1 : 0);
 }

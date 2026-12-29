@@ -315,6 +315,93 @@ test("--os, --kind are held to what the dist shows: the executable's format, dem
   assert.match(checkLedger(f.dist, ledgerOf(f, []), { kind: "web", os: "linux" }).join("\n"), /kind web carries no connectors, and this dist does/);
 });
 
+const TREE_A = "a1".repeat(20);
+const TREE_B = "b2".repeat(20);
+
+test("the ledger's line carries host_tree and artifacts only when they are given (the line of a dist without them is as it was)", () => {
+  const f = fixture({ git: true });
+  recorded(f);
+  const plain = ledgerEntry(f.dist, KIND);
+  assert.equal("host_tree" in plain, false);
+  assert.equal("artifacts" in plain, false);
+  const installer = path.join(f.base, "QuantsDigStudio_x64-setup.exe");
+  fs.writeFileSync(installer, "installer bytes");
+  const run = (...args) => spawnSync(process.execPath, [script, "entry", f.dist, "--kind", "handed-out", "--os", "linux", ...args], { encoding: "utf8" });
+  const cmd = run("--host-tree", TREE_A, "--artifact", `installer=${installer}`, "--artifact-sha256", `web-image=qd-web-demo=${"c".repeat(64)}`);
+  assert.equal(cmd.status, 0, cmd.stderr);
+  const line = JSON.parse(cmd.stdout);
+  assert.equal(line.host_tree, TREE_A);
+  assert.deepEqual(line.artifacts, [
+    { kind: "installer", name: "QuantsDigStudio_x64-setup.exe", sha256: crypto.createHash("sha256").update("installer bytes").digest("hex") },
+    { kind: "web-image", name: "qd-web-demo", sha256: "c".repeat(64) },
+  ]);
+  assert.deepEqual({ ...line, host_tree: undefined, artifacts: undefined }, { ...plain, host_tree: undefined, artifacts: undefined });
+  // What is not a tree, a file or a sha256 is refused with 2, and nothing is printed.
+  for (const args of [["--host-tree", "abc"], ["--artifact", "installer"], ["--artifact", `installer=${path.join(f.base, "nothing")}`], ["--artifact-sha256", "web-image=x=zz"]]) {
+    const bad = run(...args);
+    assert.equal(bad.status, 2, args.join(" "));
+    assert.equal(bad.stdout, "");
+  }
+});
+
+test("the same BUILD_ID from another tree is stopped; a row without host_tree (written before) is read and not compared", () => {
+  const f = fixture({ git: true });
+  recorded(f);
+  const same = ledgerEntry(f.dist, KIND);
+  const withTree = (tree) => ({ ...same, host_tree: tree });
+  // The old row: no host_tree. It passes, with or without --host-tree.
+  assert.deepEqual(checkLedger(f.dist, ledgerOf(f, [same]), KIND), []);
+  assert.deepEqual(checkLedger(f.dist, ledgerOf(f, [same]), { ...KIND, hostTree: TREE_A }), []);
+  // A row with a tree.
+  assert.deepEqual(checkLedger(f.dist, ledgerOf(f, [withTree(TREE_A)]), { ...KIND, hostTree: TREE_A }), []);
+  const stopped = checkLedger(f.dist, ledgerOf(f, [withTree(TREE_A)]), { ...KIND, hostTree: TREE_B });
+  assert.equal(stopped.length, 1);
+  assert.match(stopped[0], new RegExp(`BUILD_ID ${HOST} \\(handed-out, linux\\) was handed out from the tree ${TREE_A}; this dist is from the tree ${TREE_B}`));
+  // The tree is not given: shown, not stopped.
+  const notes = [];
+  assert.deepEqual(checkLedger(f.dist, ledgerOf(f, [withTree(TREE_A)]), KIND, notes), []);
+  assert.match(notes.join("\n"), /--host-tree was not given, so the tree was not compared/);
+  // Another BUILD_ID, kind or OS is another build: its tree is not compared.
+  assert.deepEqual(checkLedger(f.dist, ledgerOf(f, [{ ...withTree(TREE_A), kind: "web" }]), { ...KIND, hostTree: TREE_B }), []);
+  assert.match(checkLedger(f.dist, ledgerOf(f, [withTree(TREE_A)]), { ...KIND, hostTree: "abc" }).join("\n"), /is not a 40-digit git tree/);
+  // The command: the same.
+  const run = spawnSync(process.execPath, [script, "check", f.dist, "--ledger", ledgerOf(f, [withTree(TREE_A)]), "--kind", "handed-out", "--os", "linux", "--host-tree", TREE_B], { encoding: "utf8" });
+  assert.equal(run.status, 1);
+  assert.match(run.stderr, /was handed out from the tree/);
+});
+
+test("another sha256 of an artifact under the same BUILD_ID is shown and does not stop; the same one is not mentioned", () => {
+  const f = fixture({ git: true });
+  recorded(f);
+  const was = { ...ledgerEntry(f.dist, KIND), artifacts: [{ kind: "installer", name: "setup.exe", sha256: "d".repeat(64) }] };
+  const quiet = [];
+  assert.deepEqual(checkLedger(f.dist, ledgerOf(f, [was]), { ...KIND, artifacts: [{ kind: "installer", name: "setup.exe", sha256: "d".repeat(64) }] }, quiet), []);
+  assert.deepEqual(quiet, []);
+  const notes = [];
+  assert.deepEqual(checkLedger(f.dist, ledgerOf(f, [was]), { ...KIND, artifacts: [{ kind: "installer", name: "setup.exe", sha256: "e".repeat(64) }] }, notes), []);
+  assert.equal(notes.length, 1);
+  assert.match(notes[0], /installer setup\.exe was handed out under BUILD_ID .* with the sha256 dddddddddddd; this one is eeeeeeeeeeee/);
+  // The command: the same note, and the end is 0.
+  const run = spawnSync(process.execPath, [script, "check", f.dist, "--ledger", ledgerOf(f, [was]), "--kind", "handed-out", "--os", "linux", "--artifact-sha256", `installer=setup.exe=${"e".repeat(64)}`], { encoding: "utf8" });
+  assert.equal(run.status, 0, run.stderr);
+  assert.match(run.stderr, /dist-check: note: installer setup\.exe was handed out under BUILD_ID/);
+  // Another name is another thing; a row from before has no artifacts.
+  assert.deepEqual(checkLedger(f.dist, ledgerOf(f, [was]), { ...KIND, artifacts: [{ kind: "installer", name: "other.exe", sha256: "e".repeat(64) }] }, []), []);
+  assert.deepEqual(checkLedger(f.dist, ledgerOf(f, [ledgerEntry(f.dist, KIND)]), { ...KIND, artifacts: [{ kind: "installer", name: "setup.exe", sha256: "e".repeat(64) }] }, []), []);
+});
+
+test("--ledger stops a BUILD_ID that is not a 40-digit commit (a label is for trying a build); the check without --ledger does not", () => {
+  const f = fixture({ git: true });
+  recorded(f);
+  fs.writeFileSync(path.join(f.dist, "BUILD_ID"), "rehearsal\n");
+  const problems = checkLedger(f.dist, ledgerOf(f, []), KIND);
+  assert.equal(problems.length, 1);
+  assert.match(problems[0], /BUILD_ID "rehearsal" is not a 40-digit commit/);
+  const g = fixture({ git: true });
+  recorded(g);
+  assert.deepEqual(checkLedger(g.dist, ledgerOf(g, []), KIND), []);
+});
+
 test("the same sources with another program are shown and do not stop; the same program is not mentioned", () => {
   const f = fixture({ git: true });
   recorded(f);

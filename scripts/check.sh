@@ -186,6 +186,14 @@ if [ "$what" != rust ] && [ "$what" != deps ]; then
     else
         echo "check: deploy/web-demo/front.test.mjs: no target (the file is not in this tree)" >&2
     fi
+    # What the Web demo's check and build take as the build id (check.mjs --expect-build-id, build.sh QDS_BUILD_ID).
+    for t in check build-id; do
+        if [ -f "$root/deploy/web-demo/$t.test.mjs" ]; then
+            step node --test "$root/deploy/web-demo/$t.test.mjs"
+        else
+            echo "check: deploy/web-demo/$t.test.mjs: no target (the file is not in this tree)" >&2
+        fi
+    done
 
     # The fields the readers of J-Quants answers ask for, against the fields the official data-spec lists (data.md §2.2).
     # The public side is the tests of qrp-data (the readers against the synthetic answers: they run in every tree). The

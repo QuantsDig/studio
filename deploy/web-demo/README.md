@@ -20,10 +20,12 @@ deploy/web-demo/build.sh qd-web-demo:local
 docker run --rm --memory 512m --cpus 1 -p 127.0.0.1:8080:8080 qd-web-demo:local
 # 3. 外から確かめる(起動中の 503、表の外の 403、保存しない試算が同じ答え)
 node deploy/web-demo/check.mjs http://127.0.0.1:8080
+# 置く物の確認では、作った commit を渡す(`/api/alive` の build_id が違えば失敗)。
+node deploy/web-demo/check.mjs http://127.0.0.1:8080 --expect-build-id <40桁の commit>
 ```
 
 `build.sh` が使う環境変数(どれも任意):
-- `QDS_BUILD_ID`: `dist/BUILD_ID` に書く値。無ければ、この木が自分の git リポジトリの根の時だけ `git rev-parse HEAD`(別のリポジトリの中に展開した木は、外側の commit を使わない)。どちらでもなければ、`unknown` で続けずに止まる(展開しただけのソースから作る時は必ず付ける)。イメージの名前の既定は、この値の先頭12字。
+- `QDS_BUILD_ID`: `dist/BUILD_ID` に書く値。無ければ、この木が自分の git リポジトリの根の時だけ `git rev-parse HEAD`(別のリポジトリの中に展開した木は、外側の commit を使わない)。どちらでもなければ、`unknown` で続けずに止まる(展開しただけのソースから作る時は必ず付ける)。イメージの名前の既定は、この値の先頭12字。**40桁の commit(小文字の16進)でない値**(`rehearsal`・木の番号・短い commit など)は、「試す作りの印」として受け、1行の知らせを出して続ける(止めない)。ただし配る物・置く物の検査(`dist-check check --ledger`、`check.mjs --expect-build-id`)は、その値を受けない。空白・`/`・引用符など1語として書けない値と、65字以上は、作る前に止まる。
 - `QDS_NO_DOCKER=1`: `dist/` を作って止まる(docker は呼ばない)。`dist/quantsdig serve-demo` をそのまま動かして `check.mjs` に掛けられる。
 - `CARGO_TARGET_DIR`: cargo の出力先(`target/` 以外にしている時)。
 
