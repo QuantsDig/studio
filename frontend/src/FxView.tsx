@@ -21,7 +21,7 @@ import { offerFxTrading } from "./fxAiSeat";
 import { fxBarsView, jstMinute } from "./screenView";
 import { FAMILIES, type ShapeFamily, bookWay, dowOf, familyFirsts, levelsOf, trendName, wayGlyph, type Dow, type Level, bundleOf, shapeLinesOf, nextOf, splitCandidates, stageName, candidatePoints, readShapes, shapeName, shapesPath, wideKOf, runName, runGlyph, type ShapeSegment, type ShapeBranch, type ShapeCandidate, type ShapeLine, type Shapes } from "./fxShapes";
 import {
-  DAY, FIRST_SPAN, FRAMES, FX_FRAMES, MINUTE, RANGES, RANGE_NAMES, SECOND_FRAMES, ago, autoFrame, isSecondFrame, secondsOf, miniSpan, tradedFrame, tradedFrameWithSeconds, blankBars, rightPad, covers, cutShown, KEEP, frameOf, join, jstText, lastBarsFrom, markRoom, pairNumbers, PICK_KEY, assetOfPair, fxMarket, sideOf, sortRows, tradeMarks, wanted, callsBeside, trialWithoutCall,
+  DAY, FIRST_SPAN, FRAMES, FX_FRAMES, MINUTE, RANGES, RANGE_NAMES, SECOND_FRAMES, ago, autoFrame, isSecondFrame, secondsOf, miniSpan, tradedFrame, tradedFrameWithSeconds, blankBars, rightPad, covers, cutShown, KEEP, frameOf, join, jstText, lastBarsFrom, markRoom, pairNumbers, PICK_KEY, assetOfPair, fxMarket, sideOf, closeBefore, sortRows, tradeMarks, wanted, callsBeside, trialWithoutCall,
   type ChartFrameId, type FrameId, type Kept, type Side, type SortKey, type TradeMark,
   SPREAD_FULL, spreadFaint, tradeSummary, trialTotals, summaryText, faintOf, closeSpread,
 } from "./fxViewLogic";
@@ -2303,6 +2303,8 @@ export function useShapes({ keys, id, pathOf, keptFrame, drawnFrame, span, end, 
   // about 48÷k swing points per 100 bars, whatever the frame, so k ≒ bars × 0.04 keeps 10 to 15 points in view).
   const [shapeKHand, setShapeKHand] = useState<number | undefined>(() => { const v = Number(read(`${keys}.k`)); return v >= 1 && v <= 50 ? Math.round(v) : undefined; });
   const [shapes, setShapes] = useState<Shapes>();
+  // The right end of the span those shapes were read for: the price "now" of their support and resistance is the close of the bar there.
+  const [shapesTo, setShapesTo] = useState<number>();
   // A candidate picked from the list, none drawn ("none"), or by family ("top", where it starts): Dow's trend, support and resistance,
   // and the first listed of each family with its ways on.
   const [shapePick, setShapePick] = useState<number | "top" | "none">("top");
@@ -2340,7 +2342,8 @@ export function useShapes({ keys, id, pathOf, keptFrame, drawnFrame, span, end, 
     if (!shapesOn || !ready) return;
     let live = true;
     setShapeNote(t("fxh.reading"));
-    const path = pathOf(keptFrame, span.from, Math.min(span.to, end), shapeK, wideK);
+    const readTo = Math.min(span.to, end);
+    const path = pathOf(keptFrame, span.from, readTo, shapeK, wideK);
     if (asked.current?.path !== path || asked.current.ask !== shapeAsk) {
       const answer = fxViewApi.shapes(path);
       const mine = { path, ask: shapeAsk, answer };
@@ -2352,8 +2355,8 @@ export function useShapes({ keys, id, pathOf, keptFrame, drawnFrame, span, end, 
       if (!live) return;
       // (An answer that could not be read changes nothing drawn.)
       if (!r) { setShapeNote(""); return; }
-      setShapes(readShapes(r)); setShapePick(p => typeof p === "number" ? "top" : p); setShapeNote("");
-    }, e => { if (live) { setShapes(undefined); setShapeNote(messageOf(e)); } });
+      setShapes(readShapes(r)); setShapesTo(readTo); setShapePick(p => typeof p === "number" ? "top" : p); setShapeNote("");
+    }, e => { if (live) { setShapes(undefined); setShapesTo(undefined); setShapeNote(messageOf(e)); } });
     return () => { live = false; };
     // The span is read once a move has stopped (shapeSpan), not on every step of it.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -2364,12 +2367,13 @@ export function useShapes({ keys, id, pathOf, keptFrame, drawnFrame, span, end, 
     const firsts = familyFirsts(shapes.candidates, splitCandidates(shapes.candidates, shapeMinPoints, shapeMinScore).shown)
       .map(f => ({ family: f.family, cand: shapes.candidates[f.index], tag: `${f.family.short}${wayGlyph(bookWay(shapes.candidates[f.index].shape))}` }));
     const drawn = firsts.filter(f => shapeFamilies.includes(f.family.id));
-    const close = kept ? sideOf(kept, side)[3].at(-1) : undefined;
+    // The close at the right end of the window the shapes were read for, not the last bar held (a move into the past leaves later bars kept).
+    const close = shapesTo === undefined ? undefined : closeBefore(kept, side, shapesTo);
     return {
       ways: bundleOf(shapes.branches, drawn.map(f => f.cand.shape)), cands: drawn.map(f => f.cand), tags: drawn.map(f => f.tag), firsts,
       dow: dowOf(shapes.points), levels: close === undefined ? {} : levelsOf(shapes.points, close),
     };
-  }, [shapesOn, shapes, shapePick, shapeMinPoints, shapeMinScore, shapeFamilies, kept, side]);
+  }, [shapesOn, shapes, shapesTo, shapePick, shapeMinPoints, shapeMinScore, shapeFamilies, kept, side]);
   const panel = {
     segmentsOn, setSegmentsOn, wideK, on: shapesOn, setOn: setShapesOn, k: shapeK, auto: shapeKHand === undefined,
     setK: (k: number | undefined) => { setShapeKHand(k); write(`${keys}.k`, k === undefined ? "auto" : String(k)); },

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { DAY, frameOf, isSecondFrame, jstText, secondsOf, tradedFrame, tradedFrameWithSeconds, callsBeside, trialWithoutCall, HOUR, MINUTE, ago, autoFrame, closeSpread, covers, cutShown, summaryText, tradeSummary, trialTotals, join, lastBarsFrom, pairNumbers, sortRows, wanted, sideOf, type Kept } from "./fxViewLogic";
+import { DAY, frameOf, isSecondFrame, jstText, secondsOf, tradedFrame, tradedFrameWithSeconds, callsBeside, trialWithoutCall, HOUR, MINUTE, ago, autoFrame, closeSpread, covers, cutShown, summaryText, tradeSummary, trialTotals, join, lastBarsFrom, pairNumbers, sortRows, wanted, sideOf, closeBefore, type Kept } from "./fxViewLogic";
 import type { FxBarColumns, FxPairRow } from "./api";
 
 it("reads a span in the shortest frame that keeps about 600 bars or fewer", () => {
@@ -201,4 +201,21 @@ it("says a read was cut only while the bars kept begin after the left of the spa
   expect(cutShown(true, { from: first }, first - DAY, first)).toBe(false);
   expect(cutShown(true, undefined, from, first)).toBe(true);
   expect(cutShown(false, { from: to - DAY }, from, first)).toBe(false);
+});
+
+describe("closeBefore", () => {
+  const k: Kept = { from: 0, to: 50, t: [10, 20, 30, 40], bid: [[1, 1, 1, 1], [2, 2, 2, 2], [0, 0, 0, 0], [101, 102, 103, 104]], ask: [[1, 1, 1, 1], [2, 2, 2, 2], [0, 0, 0, 0], [111, 112, 113, 114]] };
+  it("is the close of the last bar that starts before the right end, not the last bar kept", () => {
+    expect(closeBefore(k, "bid", 41)).toBe(104);
+    expect(closeBefore(k, "bid", 40)).toBe(103);
+    expect(closeBefore(k, "bid", 25)).toBe(102);
+    expect(closeBefore(k, "bid", 11)).toBe(101);
+    expect(closeBefore(k, "ask", 25)).toBe(112);
+    expect(closeBefore(k, "mid", 25)).toBe(107);
+    expect(closeBefore(k, "bid", 1000)).toBe(104);
+  });
+  it("is undefined when no bar starts before it, or nothing is kept", () => {
+    expect(closeBefore(k, "bid", 10)).toBeUndefined();
+    expect(closeBefore(undefined, "bid", 10)).toBeUndefined();
+  });
 });

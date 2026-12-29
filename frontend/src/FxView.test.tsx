@@ -44,6 +44,10 @@ const shapesAnswer = {
 let liveBarsJoined: number[] = [];
 /** The bars' times in place of the three daily ones, for the test that pans across a gap. */
 let barTimes: number[] | undefined;
+/** The close of each bar by its time, in place of 150.5, for the test that moves into the past (the bars kept run on past the window). */
+let barClose: ((t: number) => number) | undefined;
+/** How long the Service takes to answer a read of the shapes (ms), for the test that moves while a read is out. */
+let shapesDelay = 0;
 /** The bars answered only inside the span asked (as the Service does), for the test that pans past the bars read so far. */
 let barsByRange = false;
 /** The ticker's answer while the market is closed: 200, closed, when it opens and the last rates kept. */
@@ -128,6 +132,7 @@ function serve(bound: Record<string, unknown> = {}, quotes?: { pair: string; bid
       const u = new URL(url, "http://x"), [, , , , pair, frame] = u.pathname.split("/");
       asked.push(`shapes ${JSON.stringify({ pair, frame, from: u.searchParams.get("from"), to: u.searchParams.get("to"), k: Number(u.searchParams.get("k")) })}`);
       asked.push(`k_wide ${u.searchParams.get("k_wide")}`);
+      if (shapesDelay) await new Promise(r => setTimeout(r, shapesDelay));
       return json(shapesAnswer);
     }
     if (url === "/api/qql/run") { asked.push(`trial ${JSON.stringify(JSON.parse(init!.body as string).query)}`); return json({ run_id: "r", query_id: "q", columns: trialColumns, rows: trialRows, total_rows: 12, truncated: false }); }
@@ -136,7 +141,7 @@ function serve(bound: Record<string, unknown> = {}, quotes?: { pair: string; bid
     if (barsDelay[asking]) await new Promise(r => setTimeout(r, barsDelay[asking]));
     const [, , , , , , from, to] = url.split("/");
     const t = (barTimes ?? [end - 3 * DAY, end - 2 * DAY, end - DAY, ...liveBarsJoined]).filter(x => !barsByRange || (x >= Number(from) && x < Number(to)));
-    return json({ pair, frame, pip_size: 0.01, t, bid: [t.map(() => 150), t.map(() => 151), t.map(() => 149), t.map(() => 150.5)], ask: [t.map(() => 150), t.map(() => 151), t.map(() => 149), t.map(() => 150.5)], minutes: t.map(() => 1440), total: 3, truncated: false, elapsed_ms: 4 });
+    return json({ pair, frame, pip_size: 0.01, t, bid: [t.map(() => 150), t.map(() => 151), t.map(() => 149), t.map(x => barClose?.(x) ?? 150.5)], ask: [t.map(() => 150), t.map(() => 151), t.map(() => 149), t.map(x => barClose?.(x) ?? 150.5)], minutes: t.map(() => 1440), total: 3, truncated: false, elapsed_ms: 4 });
   }));
   return asked;
 }
@@ -739,6 +744,61 @@ it("reads the shapes again at the new right end once a move to the past stops", 
   await new Promise(r => setTimeout(r, 900));
   expect(asked.filter(u => u.startsWith("shapes ")).length).toBe(2);
   } finally { barTimes = undefined; }
+});
+
+it.each([
+  // [the close at the window's right end, the close of the bars kept past it, what the summary says after the move]:
+  // support < close < resistance, or none below / above; and what lies past the window changes nothing.
+  [150, 152, /抵抗 150\.500/, /支持 149\.500/],
+  [150, 50, /抵抗 150\.500/, /支持 149\.500/],
+  [148, 152, /抵抗 150\.500/, /下に確定した谷なし/],
+  [151.5, 152, /上に確定した山なし/, /支持 149\.500/],
+])("works out support and resistance against the close at the right end of the window (%s, %s past it), not the last bar kept, after a move into the past", async (close, later, resistance, support) => {
+  // 8 hours of 1-minute bars; the last 20 minutes close at `later`, the rest at `close`. The points: valleys 149 and 149.5, peaks 150.5
+  // and 151 (shapesAnswer).
+  barTimes = Array.from({ length: 480 }, (_, i) => end - 60_000 - (479 - i) * 60_000);
+  barClose = x => x > end - 21 * 60_000 ? later : close;
+  try {
+    const asked = serve();
+    localStorage.setItem("qrp.fx-view.shapes", "on");
+    render(<FxView />);
+    const chart = await screen.findByRole("img", { name: /1分のローソク足/ });
+    const text = () => screen.getByLabelText("系統ごとのまとめ").textContent ?? "";
+    await waitFor(() => expect(text()).toContain("支持"));
+    // Moved into the past, the bars up to `later` are still kept (to the right of the window): the close is that of the window's right end.
+    const reads = asked.filter(u => u.startsWith("shapes ")).length;
+    for (let k = 0; k < 12; k++) fireEvent.keyDown(chart, { key: "ArrowLeft" });
+    await waitFor(() => expect(asked.filter(u => u.startsWith("shapes ")).length).toBeGreaterThan(reads));
+    const now = JSON.parse(asked.filter(u => u.startsWith("shapes ")).at(-1)!.slice(7));
+    expect(Date.parse(now.to)).toBeLessThan(end - 21 * 60_000);
+    await waitFor(() => expect(text()).toMatch(resistance));
+    expect(text()).toMatch(support);
+  } finally { barTimes = undefined; barClose = undefined; }
+});
+
+it("keeps the levels of the window the shapes were read for while the read of the next window is out: its points are not set against the new window's close", async () => {
+  barTimes = Array.from({ length: 480 }, (_, i) => end - 60_000 - (479 - i) * 60_000);
+  // Window A (at the latest bar) closes at 152 (no peak above it, support 149.5); window B (moved back) closes at 150 (resistance 150.5).
+  barClose = x => x > end - 21 * 60_000 ? 152 : 150;
+  try {
+    const asked = serve();
+    localStorage.setItem("qrp.fx-view.shapes", "on");
+    render(<FxView />);
+    const chart = await screen.findByRole("img", { name: /1分のローソク足/ });
+    const text = () => screen.getByLabelText("系統ごとのまとめ").textContent ?? "";
+    await waitFor(() => expect(text()).toContain("上に確定した山なし"));
+    expect(text()).toMatch(/支持 149\.500/);
+    shapesDelay = 1500;
+    const reads = asked.filter(u => u.startsWith("shapes ")).length;
+    for (let k = 0; k < 12; k++) fireEvent.keyDown(chart, { key: "ArrowLeft" });
+    await waitFor(() => expect(asked.filter(u => u.startsWith("shapes ")).length).toBeGreaterThan(reads));
+    // B's read is out and A's shapes are still the ones held: A's levels, not A's points with B's close (which would give 抵抗 150.500).
+    await new Promise(r => setTimeout(r, 300));
+    expect(text()).toContain("上に確定した山なし");
+    expect(text()).not.toMatch(/抵抗 150\.500/);
+    // Its answer comes: B's points with B's close.
+    await waitFor(() => expect(text()).toMatch(/抵抗 150\.500/), { timeout: 3000 });
+  } finally { barTimes = undefined; barClose = undefined; shapesDelay = 0; }
 });
 
 it("keeps the frame 自動 picked while panning, so a weekend coming into the span does not flip it to a longer frame mid-swipe", async () => {

@@ -138,6 +138,19 @@ export function sideOf(k: Kept, side: Side): number[][] {
 }
 
 /**
+ * The close of the last bar in a span (the bars that start before its right end `to`): what "the price now" is for the support and
+ * resistance drawn over that span. Not the last bar held: after a move into the past the bars kept run on past the right end of
+ * the window (up to months later), and a level picked against that close sat above the price on the screen. Undefined when no bar
+ * held starts before `to`.
+ */
+export function closeBefore(k: Kept | undefined, side: Side, to: number): number | undefined {
+  if (!k) return undefined;
+  let lo = 0, hi = k.t.length;
+  while (lo < hi) { const mid = (lo + hi) >> 1; if (k.t[mid] < to) lo = mid + 1; else hi = mid; }
+  return lo === 0 ? undefined : sideOf(k, side)[3][lo - 1];
+}
+
+/**
  * The middle price's bars from the BID's and the ASK's. The open and close are the middle of the two at the same moment. The high
  * and low are not: the BID's low and the ASK's high may come at another moment than the other side's, and when the spread widens
  * (New York's close) the BID falls and the ASK rises while the middle stays, so the plain middle of the two highs (lows) draws a
