@@ -1,7 +1,7 @@
-<!-- i18n: source=README.md sha256=ff04d86ccb96 -->
+<!-- i18n: source=README.md sha256=46b00d055e35 -->
 # Quants Dig Studio
 
-Quants Dig Studio (the command is `quantsdig`). A research platform where you write a trading idea, then check it by running a preview (a trial calculation) over a past period. It works on Japanese stocks (daily bars) and FX (minute bars). QRP (Quant Research Platform) is an internal name used during development; it remains in the repository name, in the home `~/.qrp-rs` and in the former command `qrp`.
+Quants Dig Studio (the command is `quantsdig`). A research platform where you write a trading idea, then check it by running a preview (a trial calculation) over a past period. It works on Japanese stocks (daily bars) and FX (minute bars). QRP (Quant Research Platform) is an internal name used during development; it remains in the home `~/.qrp-rs` and in the former command `qrp`.
 
 **Where to start**: to try it with no key and no real data, build a distribution with `--with-demo` (1.1) and install and start it (2); then you can run a preview on synthetic data right away. To use real J-Quants data, go through 1 and 2, then to 3 (fetching data on the screen and running a preview; not yet translated, see the Japanese README).
 
@@ -135,3 +135,5 @@ These sections are in the Japanese [README.md](README.md). You do not need them 
 - **3. Fetching data on the screen and running a preview** with a real J-Quants key: saving the key, the rate limit by plan, the plan check, the fetch, the Free plan, the daily fetch, and what to do after you stop a contract. The J-Quants terms apply to the data you fetch (it cannot be shared with other people), so read the Japanese text and the handbook pages it names ([`docs/handbook/02-data.md`](docs/handbook/02-data.md)).
 - **4. Updating to a new build and rolling back** (`quantsdig update`, `quantsdig rollback`). In short: build a new distribution as in step 1, run `quantsdig update <the new directory>`, and go back one build with `quantsdig rollback`. The data root (`~/.qrp-rs/data`) is not changed by either.
 - **Checks for development** (`scripts/check.sh`).
+
+> "former Issue N", "former PR N" and "former number N" in the text and comments are numbers of a private tracker used before this repository existed. They do not refer to issues or pull requests with the same numbers in this repository. Issues that were still open in that tracker are rewritten for the public and added to this repository's Issues as they are ready, under different numbers (the table of the correspondence is not published).
