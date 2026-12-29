@@ -370,6 +370,49 @@ test("the same BUILD_ID from another tree is stopped; a row without host_tree (w
   assert.match(run.stderr, /was handed out from the tree/);
 });
 
+test("--host-tree is held to git where git has the commit: another tree stops, no checkout or no commit is a note, no tree given is not asked", () => {
+  const f = fixture({ git: true });
+  fs.writeFileSync(path.join(f.dist, "BUILD_ID"), `${f.commit}\n`);
+  const tree = spawnSync("git", ["-C", f.src, "rev-parse", `${f.commit}^{tree}`], { encoding: "utf8" }).stdout.trim();
+  assert.match(tree, /^[0-9a-f]{40}$/);
+  const empty = path.join(f.base, "ledger-empty.json");
+  fs.writeFileSync(empty, JSON.stringify({ releases: [] }));
+  const REPO = { ...KIND, repo: f.src };
+  // The tree git has: nothing to say. Another one: stopped, with the value to give.
+  const notes = [];
+  assert.deepEqual(checkLedger(f.dist, empty, { ...REPO, hostTree: tree }, notes).filter((p) => /host-tree/.test(p)), []);
+  assert.deepEqual(notes.filter((n) => /host-tree/.test(n)), []);
+  const wrong = checkLedger(f.dist, empty, { ...REPO, hostTree: TREE_B }, notes).filter((p) => /host-tree/.test(p));
+  assert.equal(wrong.length, 1);
+  assert.ok(wrong[0].includes(`git has the tree ${tree} for the commit ${f.commit}`));
+  assert.ok(wrong[0].includes(`git rev-parse ${f.commit}^{tree}`));
+  // Not asked when no tree is given, or when the BUILD_ID is not a commit (a label has no tree).
+  const quiet = [];
+  checkLedger(f.dist, empty, REPO, quiet);
+  assert.deepEqual(quiet.filter((n) => /git/.test(n)), []);
+  // No checkout at --repo, or a checkout without the commit: a note, not a stop.
+  const none = [];
+  assert.deepEqual(checkLedger(f.dist, empty, { ...KIND, repo: f.base, hostTree: TREE_B }, none).filter((p) => /host-tree/.test(p)), []);
+  assert.match(none.join("\n"), /--host-tree was not checked against git: .* is not in a git checkout/);
+  fs.writeFileSync(path.join(f.dist, "BUILD_ID"), `${HOST}\n`);
+  const gone = [];
+  assert.deepEqual(checkLedger(f.dist, empty, { ...REPO, hostTree: TREE_B }, gone).filter((p) => /host-tree/.test(p)), []);
+  assert.match(gone.join("\n"), new RegExp(`--host-tree was not checked against git: the commit ${HOST} is not in the checkout`));
+  // The commands: entry prints nothing and ends with 2 for another tree; check ends with 1.
+  fs.writeFileSync(path.join(f.dist, "BUILD_ID"), `${f.commit}\n`);
+  const cmd = (command, ...args) => spawnSync(process.execPath, [script, command, f.dist, "--kind", "handed-out", "--os", "linux", "--repo", f.src, ...args], { encoding: "utf8" });
+  const bad = cmd("entry", "--host-tree", TREE_B);
+  assert.equal(bad.status, 2);
+  assert.equal(bad.stdout, "");
+  assert.match(bad.stderr, /git has the tree/);
+  const good = cmd("entry", "--host-tree", tree);
+  assert.equal(good.status, 0, good.stderr);
+  assert.equal(JSON.parse(good.stdout).host_tree, tree);
+  const check = cmd("check", "--ledger", empty, "--host-tree", TREE_B);
+  assert.equal(check.status, 1);
+  assert.match(check.stderr, /git has the tree/);
+});
+
 test("another sha256 of an artifact under the same BUILD_ID is shown and does not stop; the same one is not mentioned", () => {
   const f = fixture({ git: true });
   recorded(f);

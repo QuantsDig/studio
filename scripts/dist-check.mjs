@@ -5,8 +5,8 @@
 //                                      [--sources <connector-sources.json>]
 //   node scripts/dist-check.mjs check  <dist> [--require gmo-fx,gmo-coin] [--expect gmo-fx@0.6.6,...]
 //                                      [--build-id <sha>] [--connectors-commit <sha>] [--hello] [--require-sources]
-//                                      [--ledger <file> --kind <kind> --os <os> [--host-tree <sha>] [--artifact ...]...]
-//   node scripts/dist-check.mjs entry  <dist> --kind <kind> --os <os> [--host-tree <sha>]
+//                                      [--ledger <file> --kind <kind> --os <os> [--host-tree <sha> [--repo <dir>]] [--artifact ...]...]
+//   node scripts/dist-check.mjs entry  <dist> --kind <kind> --os <os> [--host-tree <sha> [--repo <dir>]]
 //                                      [--artifact <kind>=<file>]... [--artifact-sha256 <kind>=<name>=<sha256>]...
 //
 // `record` writes `<dist>/connectors.json` (make-dist.sh --connectors-dir does it): for each connector in the dist,
@@ -35,9 +35,13 @@
 //     does nothing then), so other connectors under it would never reach a home that has the first ones. A BUILD_ID the
 //     ledger does not have, or the same one with the same connectors, passes. `entry` prints the ledger's line for a dist
 //     (JSON, one line): what the process that hands a dist out appends once it has.
-//   - `--host-tree` (`entry`, and `check --ledger`): the git tree of the host's commit (`git rev-parse <commit>^{tree}`, 40
-//     digits). The line then carries `host_tree`; a dist whose BUILD_ID the ledger has with another tree is stopped (the
-//     same name for another tree). A row without `host_tree` (a line written before this) is read as it is, and not compared.
+//   - `--host-tree` (`entry`, and `check --ledger`): the git tree of the host's commit, i.e. what
+//     `git rev-parse <BUILD_ID>^{tree}` prints (40 digits). The line then carries `host_tree`; a dist whose BUILD_ID the
+//     ledger has with another tree is stopped (the same name for another tree). A row without `host_tree` (a line written
+//     before this) is read as it is, and not compared. The value is the caller's word, so it is held to git when git can
+//     tell: if `--repo <dir>` (default: the current directory) is a git checkout that has the BUILD_ID's commit and its
+//     tree is another one, `entry` prints nothing and `check` stops; if there is no such checkout or commit, a note says
+//     that the value was not checked against git (it does not stop: a dist is often looked at where the clone is not).
 //   - `--artifact <kind>=<file>` / `--artifact-sha256 <kind>=<name>=<sha256>` (`entry`, and `check --ledger`): the things that are handed out
 //     besides the dist (the installer, the image of the Web build: its digest, not a file), each with its sha256, in the
 //     line's `artifacts`. Another sha256 under the same BUILD_ID, kind and name is shown (a note) and does not stop: the
@@ -101,6 +105,20 @@ export function sourceOf(dir) {
   const commit = git(dir, "rev-parse", "HEAD");
   const status = git(dir, "status", "--porcelain", "--", ".");
   return { commit: commit ?? "none", dirty: status !== null && status !== "" };
+}
+
+/**
+ * `--host-tree` is the caller's word: held to git where git can tell. `ok`, `mismatch` (with `actual`: the tree git has for
+ * the commit), `unknown` (with `why`: no checkout at `repo`, or the commit is not in it), or `skipped` (no tree given, or a
+ * BUILD_ID that is not a 40-digit commit, which has no tree to ask for).
+ */
+export function hostTreeCheck(buildId, hostTree, repo) {
+  if (hostTree === undefined || !HEX40.test(buildId ?? "")) return { state: "skipped" };
+  const dir = repo ?? process.cwd();
+  if (git(dir, "rev-parse", "--git-dir") === null) return { state: "unknown", why: `${dir} is not in a git checkout` };
+  const actual = git(dir, "rev-parse", "--verify", "--quiet", `${buildId}^{tree}`);
+  if (actual === null) return { state: "unknown", why: `the commit ${buildId} is not in the checkout at ${dir}` };
+  return actual === hostTree ? { state: "ok" } : { state: "mismatch", actual };
 }
 
 /** The names of the connectors a dist carries a declaration of. */
@@ -295,7 +313,7 @@ const describe = (entry) =>
  * What the ledger says against this dist (empty: it may be handed out as it is). `notes` (an array) gets what is to be
  * shown and does not stop: the same sources with another program.
  */
-export function checkLedger(dist, ledgerFile, { kind, os, hostTree, artifacts }, notes = []) {
+export function checkLedger(dist, ledgerFile, { kind, os, hostTree, artifacts, repo }, notes = []) {
   const problems = [];
   let ledger;
   try {
@@ -310,6 +328,9 @@ export function checkLedger(dist, ledgerFile, { kind, os, hostTree, artifacts },
     return [error.message];
   }
   if (!entry.build_id) return ["the dist has no BUILD_ID"];
+  const held = hostTreeCheck(entry.build_id, hostTree, repo);
+  if (held.state === "mismatch") problems.push(`--host-tree is ${hostTree}, and git has the tree ${held.actual} for the commit ${entry.build_id} (the value to give is \`git rev-parse ${entry.build_id}^{tree}\`)`);
+  else if (held.state === "unknown") notes.push(`--host-tree was not checked against git: ${held.why}`);
   // What is handed out is told apart by its BUILD_ID: a label (`rehearsal`, `unknown`) is for trying a build.
   if (!HEX40.test(entry.build_id)) problems.push(`BUILD_ID ${JSON.stringify(entry.build_id)} is not a 40-digit commit: a dist that is handed out says which commit it is`);
   if (entry.connectors_source === "unknown") {
@@ -568,7 +589,7 @@ function main(argv) {
   }
   const dist = f._[0];
   if (!["record", "check", "entry"].includes(command) || !dist) {
-    console.error("usage: dist-check.mjs record <dist> --host-build <sha> --connectors-dir <dir> [--from-tree name=dir]... [--overlay name=dir]... [--sources file] | check <dist> [--require a,b] [--expect a@v,b@v] [--build-id sha] [--connectors-commit sha] [--hello] [--require-sources] [--ledger file --kind k --os o] | entry <dist> --kind k --os o");
+    console.error("usage: dist-check.mjs record <dist> --host-build <sha> --connectors-dir <dir> [--from-tree name=dir]... [--overlay name=dir]... [--sources file] | check <dist> [--require a,b] [--expect a@v,b@v] [--build-id sha] [--connectors-commit sha] [--hello] [--require-sources] [--ledger file --kind k --os o] | entry <dist> --kind k --os o [--host-tree sha [--repo dir]]");
     return 2;
   }
   if (command === "entry") {
@@ -577,7 +598,14 @@ function main(argv) {
       return 2;
     }
     try {
-      console.log(JSON.stringify(ledgerEntry(path.resolve(dist), { kind: f.kind, os: f.os, hostTree: f["host-tree"], artifacts: artifactsOf(f) })));
+      const line = ledgerEntry(path.resolve(dist), { kind: f.kind, os: f.os, hostTree: f["host-tree"], artifacts: artifactsOf(f) });
+      const held = hostTreeCheck(line.build_id, f["host-tree"], f.repo);
+      if (held.state === "mismatch") {
+        console.error(`dist-check: --host-tree is ${f["host-tree"]}, and git has the tree ${held.actual} for the commit ${line.build_id} (the value to give is \`git rev-parse ${line.build_id}^{tree}\`)`);
+        return 2;
+      }
+      if (held.state === "unknown") console.error(`dist-check: note: --host-tree was not checked against git: ${held.why}`);
+      console.log(JSON.stringify(line));
     } catch (error) {
       console.error(`dist-check: ${error.message}`);
       return 2;
@@ -636,7 +664,7 @@ function main(argv) {
       console.error(`dist-check: ${error.message}`);
       return 2;
     }
-    problems.push(...checkLedger(path.resolve(dist), path.resolve(f.ledger), { kind: f.kind, os: f.os, hostTree: f["host-tree"], artifacts }, notes));
+    problems.push(...checkLedger(path.resolve(dist), path.resolve(f.ledger), { kind: f.kind, os: f.os, hostTree: f["host-tree"], artifacts, repo: f.repo }, notes));
     for (const n of notes) console.error(`dist-check: note: ${n}`);
   }
   for (const p of problems) console.error(`dist-check: ${p}`);
