@@ -5,8 +5,9 @@
 //                                      [--sources <connector-sources.json>]
 //   node scripts/dist-check.mjs check  <dist> [--require gmo-fx,gmo-coin] [--expect gmo-fx@0.6.6,...]
 //                                      [--build-id <sha>] [--connectors-commit <sha>] [--hello] [--require-sources]
-//                                      [--ledger <file> --kind <kind> --os <os>]
-//   node scripts/dist-check.mjs entry  <dist> --kind <kind> --os <os>
+//                                      [--ledger <file> --kind <kind> --os <os> [--host-tree <sha>] [--artifact ...]...]
+//   node scripts/dist-check.mjs entry  <dist> --kind <kind> --os <os> [--host-tree <sha>]
+//                                      [--artifact <kind>=<file>]... [--artifact-sha256 <kind>=<name>=<sha256>]...
 //
 // `record` writes `<dist>/connectors.json` (make-dist.sh --connectors-dir does it): for each connector in the dist,
 // its version and protocol (from its declaration), the sha256 of its program and of its declaration, the sha256 of its
@@ -34,6 +35,15 @@
 //     does nothing then), so other connectors under it would never reach a home that has the first ones. A BUILD_ID the
 //     ledger does not have, or the same one with the same connectors, passes. `entry` prints the ledger's line for a dist
 //     (JSON, one line): what the process that hands a dist out appends once it has.
+//   - `--host-tree` (`entry`, and `check --ledger`): the git tree of the host's commit (`git rev-parse <commit>^{tree}`, 40
+//     digits). The line then carries `host_tree`; a dist whose BUILD_ID the ledger has with another tree is stopped (the
+//     same name for another tree). A row without `host_tree` (a line written before this) is read as it is, and not compared.
+//   - `--artifact <kind>=<file>` / `--artifact-sha256 <kind>=<name>=<sha256>` (`entry`, and `check --ledger`): the things that are handed out
+//     besides the dist (the installer, the image of the Web build: its digest, not a file), each with its sha256, in the
+//     line's `artifacts`. Another sha256 under the same BUILD_ID, kind and name is shown (a note) and does not stop: the
+//     same sources need not give the same bytes, as for the connectors' programs.
+//   - `--ledger` also stops a BUILD_ID that is not a 40-digit commit (a label such as `rehearsal` is for trying a build, not for
+//     what is handed out).
 //   - `--hello`: a program that, started and sent `hello`, does not answer with its declaration's name and version, or
 //     whose protocol is not one the declaration names. Nothing else is sent: no request to any server. A declaration that
 //     names secret parameters (gmo-fx with the account part: the key is optional) gets made-up values for them in `hello`
@@ -234,7 +244,7 @@ function sourceCommitOf(c) {
  * and no `connectors.json`: built from the host's own tree, so the host's commit is their commit), `external` (a
  * `connectors.json`), or `unknown` (none of these, or marks that contradict each other).
  */
-export function ledgerEntry(dist, { kind, os }) {
+export function ledgerEntry(dist, { kind, os, hostTree, artifacts }) {
   const buildIdFile = path.join(dist, "BUILD_ID");
   const buildId = fs.existsSync(buildIdFile) ? fs.readFileSync(buildIdFile, "utf8").trim() : null;
   const recordFile = path.join(dist, "connectors.json");
@@ -261,7 +271,21 @@ export function ledgerEntry(dist, { kind, os }) {
     });
   }
   connectors.sort((a, b) => a.name.localeCompare(b.name));
-  return { build_id: buildId, kind, os, connectors_source: connectorsSource, connectors };
+  const entry = { build_id: buildId, kind, os, connectors_source: connectorsSource, connectors };
+  // Both are only in the line when given: a line written without them stays as it was.
+  if (hostTree !== undefined) {
+    if (!HEX40.test(hostTree)) throw new Error(`--host-tree ${hostTree} is not a 40-digit git tree`);
+    entry.host_tree = hostTree;
+  }
+  if (artifacts?.length) {
+    for (const a of artifacts) {
+      if (typeof a?.kind !== "string" || a.kind === "" || typeof a?.name !== "string" || a.name === "" || !HEX64.test(a?.sha256 ?? "")) {
+        throw new Error(`an artifact is {kind, name, sha256 (64 digits)}: ${JSON.stringify(a)}`);
+      }
+    }
+    entry.artifacts = artifacts.map(({ kind: k, name, sha256: h }) => ({ kind: k, name, sha256: h })).sort((a, b) => a.kind.localeCompare(b.kind) || a.name.localeCompare(b.name));
+  }
+  return entry;
 }
 
 const describe = (entry) =>
@@ -271,7 +295,7 @@ const describe = (entry) =>
  * What the ledger says against this dist (empty: it may be handed out as it is). `notes` (an array) gets what is to be
  * shown and does not stop: the same sources with another program.
  */
-export function checkLedger(dist, ledgerFile, { kind, os }, notes = []) {
+export function checkLedger(dist, ledgerFile, { kind, os, hostTree, artifacts }, notes = []) {
   const problems = [];
   let ledger;
   try {
@@ -279,8 +303,15 @@ export function checkLedger(dist, ledgerFile, { kind, os }, notes = []) {
   } catch (error) {
     return [`the ledger ${ledgerFile} cannot be read (${error.message})`];
   }
-  const entry = ledgerEntry(dist, { kind, os });
+  let entry;
+  try {
+    entry = ledgerEntry(dist, { kind, os, hostTree, artifacts });
+  } catch (error) {
+    return [error.message];
+  }
   if (!entry.build_id) return ["the dist has no BUILD_ID"];
+  // What is handed out is told apart by its BUILD_ID: a label (`rehearsal`, `unknown`) is for trying a build.
+  if (!HEX40.test(entry.build_id)) problems.push(`BUILD_ID ${JSON.stringify(entry.build_id)} is not a 40-digit commit: a dist that is handed out says which commit it is`);
   if (entry.connectors_source === "unknown") {
     problems.push("the dist says neither that it carries the connectors (connectors.json, or their declarations) nor that it does not (connectors-not-included.txt), or says both: what it carries is not known");
   }
@@ -296,6 +327,22 @@ export function checkLedger(dist, ledgerFile, { kind, os }, notes = []) {
   }
   for (const past of ledger.releases ?? []) {
     if (past.build_id !== entry.build_id || past.kind !== entry.kind || past.os !== entry.os) continue;
+    // The tree of the host: the same BUILD_ID from another tree is another build under one name. A row without host_tree is not compared.
+    if (past.host_tree !== undefined) {
+      if (entry.host_tree === undefined) notes.push(`BUILD_ID ${entry.build_id} (${kind}, ${os}) is in the ledger with the tree ${past.host_tree.slice(0, 12)}; --host-tree was not given, so the tree was not compared`);
+      else if (past.host_tree !== entry.host_tree) {
+        problems.push(
+          `BUILD_ID ${entry.build_id} (${kind}, ${os}) was handed out from the tree ${past.host_tree}; this dist is from the tree ${entry.host_tree}. ` +
+            "The same BUILD_ID is the same build for `update`: make the dist from the commit the BUILD_ID names, or give it the BUILD_ID of the commit it is made from.",
+        );
+      }
+    }
+    for (const a of entry.artifacts ?? []) {
+      const was = (past.artifacts ?? []).find((b) => b.kind === a.kind && b.name === a.name);
+      if (was?.sha256 && was.sha256 !== a.sha256) {
+        notes.push(`${a.kind} ${a.name} was handed out under BUILD_ID ${entry.build_id} (${kind}, ${os}) with the sha256 ${was.sha256.slice(0, 12)}; this one is ${a.sha256.slice(0, 12)}. The same sources need not give the same bytes, so this does not stop: is it the same build again?`);
+      }
+    }
     const before = { ...past, connectors: [...(past.connectors ?? [])].sort((a, b) => a.name.localeCompare(b.name)) };
     if (describe(before) !== describe(entry)) {
       problems.push(
@@ -474,7 +521,7 @@ export function check(dist, options = {}) {
 }
 
 /** Flags that may be given more than once (`name=dir`): their values are collected in a list. */
-const REPEATED = new Set(["--from-tree", "--overlay"]);
+const REPEATED = new Set(["--from-tree", "--overlay", "--artifact", "--artifact-sha256"]);
 
 function flags(argv) {
   const out = { _: [] };
@@ -488,6 +535,24 @@ function flags(argv) {
       if (REPEATED.has(a)) (out[a.slice(2)] ??= []).push(value);
       else out[a.slice(2)] = value;
     } else out._.push(a);
+  }
+  return out;
+}
+
+/** `--artifact <kind>=<file>` (the sha256 of the file, named by its file name) and `--artifact-sha256 <kind>=<name>=<sha256>`. */
+function artifactsOf(f) {
+  const out = [];
+  for (const v of f.artifact ?? []) {
+    const at = v.indexOf("=");
+    if (at < 1 || at === v.length - 1) throw new Error(`--artifact ${v}: this is kind=file`);
+    const file = path.resolve(v.slice(at + 1));
+    if (!fs.existsSync(file) || !fs.statSync(file).isFile()) throw new Error(`--artifact ${v}: ${file} is not a file`);
+    out.push({ kind: v.slice(0, at), name: path.basename(file), sha256: sha256(file) });
+  }
+  for (const v of f["artifact-sha256"] ?? []) {
+    const m = /^([^=]+)=([^=]+)=(?:sha256:)?([0-9a-f]{64})$/.exec(v);
+    if (!m) throw new Error(`--artifact-sha256 ${v}: this is kind=name=<64 hex digits>`);
+    out.push({ kind: m[1], name: m[2], sha256: m[3] });
   }
   return out;
 }
@@ -511,7 +576,12 @@ function main(argv) {
       console.error("dist-check: entry needs --kind and --os");
       return 2;
     }
-    console.log(JSON.stringify(ledgerEntry(path.resolve(dist), { kind: f.kind, os: f.os })));
+    try {
+      console.log(JSON.stringify(ledgerEntry(path.resolve(dist), { kind: f.kind, os: f.os, hostTree: f["host-tree"], artifacts: artifactsOf(f) })));
+    } catch (error) {
+      console.error(`dist-check: ${error.message}`);
+      return 2;
+    }
     return 0;
   }
   if (command === "record") {
@@ -559,7 +629,14 @@ function main(argv) {
       return 2;
     }
     const notes = [];
-    problems.push(...checkLedger(path.resolve(dist), path.resolve(f.ledger), { kind: f.kind, os: f.os }, notes));
+    let artifacts;
+    try {
+      artifacts = artifactsOf(f);
+    } catch (error) {
+      console.error(`dist-check: ${error.message}`);
+      return 2;
+    }
+    problems.push(...checkLedger(path.resolve(dist), path.resolve(f.ledger), { kind: f.kind, os: f.os, hostTree: f["host-tree"], artifacts }, notes));
     for (const n of notes) console.error(`dist-check: note: ${n}`);
   }
   for (const p of problems) console.error(`dist-check: ${p}`);

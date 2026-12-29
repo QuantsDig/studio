@@ -6,9 +6,10 @@ set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
 cd "$root"
-# BUILD_ID: QDS_BUILD_ID if set; else the commit of this checkout, but only when this tree is the root of its own
-# git repository (real paths compared, so a symlink does not matter, and an unpacked archive placed inside some
-# other repository does not take that repository's commit). Otherwise stop: an unknown BUILD_ID cannot be traced later.
+# BUILD_ID: QDS_BUILD_ID if set (a 40-digit commit; another word is taken as a label for a build to try, with a line);
+# else the commit of this checkout, but only when this tree is the root of its own git repository (real paths compared,
+# so a symlink does not matter, and an unpacked archive placed inside some other repository does not take that
+# repository's commit). Otherwise stop: an unknown BUILD_ID cannot be traced later.
 commit=${QDS_BUILD_ID:-}
 if [ -z "$commit" ]; then
   real=$(pwd -P)
@@ -19,6 +20,11 @@ if [ -z "$commit" ]; then
     echo "build.sh: this tree is not the root of a git checkout; set QDS_BUILD_ID=<the version being built>" >&2
     exit 1
   fi
+else
+  # A value that is not a 40-digit commit goes on with a line (a label such as `rehearsal` is for trying a build); one that
+  # cannot be one word stops here, before the build.
+  . "$here/build-id.sh"
+  qds_check_build_id "$commit" || exit 1
 fi
 tag=${1:-qd-web-demo:$(printf '%.12s' "$commit")}
 target=${CARGO_TARGET_DIR:-target}
