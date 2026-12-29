@@ -546,7 +546,7 @@ export const ja = {
   "mcp.body": "AIのアプリに、次の設定をそのまま貼ると、AIが{name}を読み取り専用で使えます（データを直接は読まず、検索はQQL、定義の確認と試算はStrategyのtoolを通ります）。この画面のデータの場所は {home} です。AIが使う検索と試算は動いているServiceに頼るので、アプリ（または {start}）を起動しておきます。",
   "mcp.json": "Claude Desktop など（JSON）",
   "mcp.toml": "Codex・ChatGPTのデスクトップアプリ（TOML）",
-  "mcp.unstable": "この設定は今の版の {qrp} を直接指します。アプリを更新して版が替わったら、ここからコピーし直してください。",
+  "mcp.unstable": "この設定は今の版の {command} を直接指します。アプリを更新して版が替わったら、ここからコピーし直してください。",
   "ntf.mail": "メール",
   "ntf.state.configured": "設定済み",
   "ntf.state.notPrivate": "資格情報ファイルの権限を直してください",
