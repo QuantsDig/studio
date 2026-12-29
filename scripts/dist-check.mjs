@@ -116,7 +116,8 @@ export function readSources(file) {
   const problems = [];
   let ledger = null;
   try {
-    ledger = JSON.parse(fs.readFileSync(file, "utf8"));
+    // A ledger saved by a Windows editor can start with a byte order mark (U+FEFF); JSON.parse refuses it, so it is skipped.
+    ledger = JSON.parse(fs.readFileSync(file, "utf8").replace(/^\uFEFF/, ""));
   } catch (error) {
     return { problems: [`${SOURCES_FILE}: ${error.message}`], ledger: null };
   }
@@ -183,6 +184,8 @@ export function record(dist, { hostBuild, connectorsDir, fromTree = {}, overlay 
   if (sources !== undefined) {
     // The ledger of where the sources come from: a connector that is not built from the host's tree alone has to be in it.
     const { problems, ledger } = readSources(sources);
+    // A ledger that could not be read says so once; it is not also reported as missing every connector.
+    if (ledger === null) throw new Error(problems.join("; "));
     const listed = new Set((ledger?.connectors ?? []).map((c) => c?.name));
     for (const e of entries) {
       const own = e.source.origin === "host-tree" && !e.overlay;
@@ -389,7 +392,7 @@ export function check(dist, options = {}) {
           const listedInLedger = new Set((read.ledger?.connectors ?? []).map((c) => c?.name));
           for (const c of recorded.connectors ?? []) {
             const own = c.source?.origin === "host-tree" && !c.overlay;
-            if (!own && !listedInLedger.has(c.name)) problems.push(`${c.name}: is not in ${SOURCES_FILE}`);
+            if (read.ledger !== null && !own && !listedInLedger.has(c.name)) problems.push(`${c.name}: is not in ${SOURCES_FILE}`);
           }
         }
       } else if (fs.existsSync(path.join(dist, SOURCES_FILE))) {

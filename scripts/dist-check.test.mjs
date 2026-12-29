@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
@@ -533,6 +534,34 @@ test("the check finds a ledger that was changed, taken out, or put in without be
   recorded(g);
   fs.writeFileSync(path.join(g.dist, SOURCES_FILE), "{}\n");
   assert.match(check(g.dist, { require: REQUIRE, buildId: HOST }).join("\n"), /is in the dist and connectors\.json does not record it/);
+});
+
+test("a ledger that starts with a byte order mark is read; one that cannot be read is reported once, not as every connector missing", () => {
+  const f = fixture({ git: true });
+  const bom = path.join(f.base, "connector-sources-bom.json");
+  fs.writeFileSync(bom, `\uFEFF${JSON.stringify(provenanceOf(["gmo-fx", "gmo-coin"]), null, 2)}\n`);
+  assert.deepEqual(readSources(bom).problems, []);
+  record(f.dist, { hostBuild: HOST, connectorsDir: f.src, sources: bom });
+  assert.deepEqual(check(f.dist, { require: REQUIRE, buildId: HOST, requireSources: true }), []);
+
+  const broken = path.join(f.base, "connector-sources-broken.json");
+  fs.writeFileSync(broken, "{ not json\n");
+  const g = fixture({ git: true });
+  assert.throws(
+    () => record(g.dist, { hostBuild: HOST, connectorsDir: g.src, sources: broken }),
+    (error) => /connector-sources\.json: /.test(error.message) && !/is not in it/.test(error.message),
+  );
+
+  const h = fixture({ git: true });
+  record(h.dist, { hostBuild: HOST, connectorsDir: h.src, sources: writeLedger(h, provenanceOf(["gmo-fx", "gmo-coin"])) });
+  fs.copyFileSync(broken, path.join(h.dist, SOURCES_FILE));
+  const recordFile = path.join(h.dist, "connectors.json");
+  const recordedJson = JSON.parse(fs.readFileSync(recordFile, "utf8"));
+  recordedJson.sources.sha256 = crypto.createHash("sha256").update(fs.readFileSync(broken)).digest("hex");
+  fs.writeFileSync(recordFile, `${JSON.stringify(recordedJson, null, 2)}\n`);
+  const problems = check(h.dist, { require: REQUIRE, buildId: HOST, requireSources: true });
+  assert.equal(problems.length, 1, problems.join("\n"));
+  assert.match(problems[0], /connector-sources\.json: /);
 });
 
 test("the command: record --sources and check --require-sources; a wrong ledger stops record with 1", () => {
