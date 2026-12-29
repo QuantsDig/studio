@@ -2431,9 +2431,16 @@ export function shapeLine(g: CanvasRenderingContext2D, l: { price: number; throu
     x0 = Math.max(0, xAt(l.from) ?? 0); y0 = y1 = y(l.price);
   }
   if (x0 >= plot || Math.max(y0, y1) < top || Math.min(y0, y1) > bottom) return;
-  // The words stand on the side of the line's end that the line leaves: above it for a line that rises to the edge, below it for one that falls
-  // (the line comes from above the end there, and would run through words set above it: the "↓" of the Dow's line was not to be read).
-  const w = g.measureText(text).width, at = room.place(plot - w - 3, Math.max(top + 10, Math.min(bottom - 2, falling ? y1 + 13 : y1 - 3)), w);
+  // The words stand on the side of the line that it leaves: above it for a line that rises to the edge, below it for one that falls (a falling line
+  // comes from above the end, and would run through words set above it: the "↓" of the Dow's line was not to be read). Where that side has no room
+  // (a line ending low on the chart, or high), the other side, set clear of the line over the words' whole width; and no place that touches it.
+  const w = g.measureText(text).width, xl = plot - w - 3;
+  const yAt = (x: number) => sloped ? y0 + (y1 - y0) * (x - x0) / (plot - x0) : y1;
+  const ys = [yAt(Math.max(x0, xl)), y1], lo = Math.min(...ys), hi = Math.max(...ys), half = (heavy ? 2.5 : width) / 2;
+  const fits = (b: number) => b >= top + 10 && b <= bottom - 2;
+  const ways = falling ? [hi + 13, lo - 4] : [lo - 4, hi + 13];
+  const want = ways.find(fits) ?? Math.max(top + 10, Math.min(bottom - 2, ways[0]));
+  const at = room.place(xl, want, w, 8, (t, b) => b <= lo - half || t >= hi + half);
   // A plate of the chart's own ground under the words, so the bars behind them do not cut the letters (the right end is where the bars are).
   // Drawn before the line, so the line runs on over it to the edge and is not hidden by it.
   if (at !== undefined) { g.globalAlpha = .85; g.fillStyle = groundOf(g.canvas); g.fillRect(plot - w - 5, at - 10, w + 4, 13); }
