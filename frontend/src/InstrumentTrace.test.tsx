@@ -68,6 +68,32 @@ it("asks the trace of the default instrument, shows its name, and steps to the n
   await vi.waitFor(() => expect(asked).toEqual(["JP_7203", "JP_1301"]), { timeout: WAIT });
 });
 
+it("shows another instrument over all its days, though the one before was zoomed and the days are the same", async () => {
+  const asked: string[] = [];
+  const date = Array.from({ length: 60 }, (_, i) => `2025-0${1 + Math.floor(i / 30)}-${String(1 + (i % 30)).padStart(2, "0")}`);
+  const col = (v: number) => date.map(() => v);
+  stubFetch(vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
+    const body = JSON.parse(init!.body as string);
+    if (String(url).endsWith("/earliest")) return answer({ from: date[0] });
+    asked.push(body.instrument_id);
+    return answer({
+      instrument_id: body.instrument_id, code: "x", name: "n", period: { from: date[0], to: date[59] },
+      days: { date, close: col(100), adj_open: col(50), adj_high: col(51), adj_low: col(49), adj_close: col(50), adj_volume: col(5), signal: col(0.2), condition: date.map(() => true), qualified: date.map(() => true) },
+      threshold: 0.5, levels: [], levels_omitted: 0, trades: [{ buy_date: date[50], buy_price: 100, sells: [] }],
+    });
+  }), ["JP_1301", "JP_7203"]);
+  render(<InstrumentTrace definition={definition} shape={shape} parameters={[]} context={{ ...context, sessions: date, first: date[0], last: date[59] }} />);
+  await screen.findByText(/売買は1回/);
+  const ranges = () => within(screen.getAllByRole("group", { name: "表示期間" })[0]);
+  fireEvent.click(ranges().getByRole("button", { name: "1か月" }));
+  expect(ranges().getByRole("button", { name: "1か月" })).toHaveAttribute("aria-pressed", "true");
+  await vi.waitFor(() => expect(screen.getByRole("button", { name: "次 ›" })).toBeEnabled(), { timeout: WAIT });
+  fireEvent.click(screen.getByRole("button", { name: "次 ›" }));
+  await vi.waitFor(() => expect(asked).toEqual(["JP_7203", "JP_1301"]), { timeout: WAIT });
+  await vi.waitFor(() => expect(ranges().getByRole("button", { name: "全期間" })).toHaveAttribute("aria-pressed", "true"), { timeout: WAIT });
+  expect(ranges().getByRole("button", { name: "1か月" })).toHaveAttribute("aria-pressed", "false");
+});
+
 it("shows an instrument that has an Entry first, when the one it opened with has none, and only once", async () => {
   const asked: string[] = [];
   stubFetch(vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {

@@ -111,6 +111,8 @@
 /* 印の見方: what each mark on the chart is, folded under the readout. */
 .fx-mark-key { font-size: .8rem; margin: .25rem 0 0; color: var(--muted); }
 .fx-mark-key summary { cursor: pointer; }
+/* The place of the key's line while nothing is drawn: one line of the same size as its summary. */
+.fx-mark-key-room::before { content: "\200b"; display: block; }
 .fx-mark-key ul { margin: .25rem 0 .35rem; padding-left: 1.1rem; display: grid; gap: .15rem; }
 .fx-key-glyph { font-family: system-ui, sans-serif; color: var(--text); white-space: nowrap; }
 .fx-key-trade { color: var(--win); }
@@ -209,3 +211,8 @@
 /* The frame with none above it (the day): the room of the row stays, so that a zoom that brings the row back does not move the chart. */
 .fx-upper-none { display: flex; align-items: center; justify-content: center; border: 1px dashed var(--border); border-radius: 8px; }
 .fx-upper-none p { margin: 0; font-size: .85rem; }
+
+/* No scroll anchoring in this screen. Opening 形の候補 reads the candidates and the fold grows by hundreds of px; the browser took what came after
+   the fold as the anchor and scrolled the page by the growth (measured 497px of 497px, the chart moved up with it, 2026-12-28). The fold
+   itself being left out is not enough: the next thing below it becomes the anchor. With this the page stays where it is. */
+.fx-view { overflow-anchor: none; }

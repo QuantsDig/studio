@@ -446,7 +446,7 @@ function PairChart({ row, watch, setWatch, overlay, setOverlay, onView, onTiming
   const bindings = watch ?? [];
   // The Strategy this device last showed; otherwise the first bound to the pair.
   const [strategyId, setStrategyId] = useState<string | undefined>(() => read(strategyKey) || bindings[0]?.strategy.id);
-  const [trial, setTrial] = useState<{ marks: TradeMark[]; frame: FrameId; name: string; id: string; version: number; total: number; truncated: boolean; summary?: unknown }>();
+  const [trial, setTrial] = useState<{ marks: TradeMark[]; frame: FrameId; name: string; id: string; version: number; total: number; truncated: boolean; through: string; summary?: unknown }>();
   // The trial's totals, over every mark and over the trades entered inside the span shown (numbers only, no verdict).
   // The year from the Service's own totals (summary.all: every trade, not only the newest 5,000 rows sent); the span from the rows,
   // and not counted when it starts before the oldest row sent (the trades there were not sent) (2026-11-28).
@@ -510,7 +510,7 @@ function PairChart({ row, watch, setWatch, overlay, setOverlay, onView, onTiming
       .then(r => {
         if (!live) return;
         const result = r as unknown as { columns: string[]; rows: unknown[][]; total_rows: number; truncated: boolean; summary?: unknown };
-        setTrial({ marks: tradeMarks(result.columns, result.rows), frame: market?.frame ?? "m1", name: drawn.name, id: drawn.strategy_id, version: drawn.version, total: result.total_rows, truncated: result.truncated, summary: result.summary });
+        setTrial({ marks: tradeMarks(result.columns, result.rows), frame: market?.frame ?? "m1", name: drawn.name, id: drawn.strategy_id, version: drawn.version, total: result.total_rows, truncated: result.truncated, through: jstText(end).slice(0, 10), summary: result.summary });
         setTrialNote("");
       }, e => { if (live) setTrialNote(messageOf(e)); });
     return () => { live = false; };
@@ -667,7 +667,7 @@ function PairChart({ row, watch, setWatch, overlay, setOverlay, onView, onTiming
     {mode !== "auto" && cutShown(cut, kept, span.from, barsFirst) && <p role="status" className="muted">{t("fxv.cut", { frame: label, read: num(5000), keep: num(KEEP) })}</p>}
     {trialNote && <p role="status" className="muted">{trialNote}</p>}
     {trial && chosen && trial.version !== chosen.version && <p className="fx-view-note">{t("fxv.trial.version", { bound: trial.version, latest: chosen.version })}</p>}
-    {trial && <p className="muted fx-view-note">{tn("fxv.trial.line", { name: trial.name, frame: frameOf(trial.frame).label, count: plural(trial.total, { one: t("fxv.trial.count.one"), other: t("fxv.trial.count") }, { n: num(trial.total) }), trunc: trial.truncated ? t("fxv.trial.trunc", { n: num(trial.marks.length) }) : "", term: <Term name={TERM.slippage} /> })}</p>}
+    {trial && <p className="muted fx-view-note">{tn("fxv.trial.line", { name: trial.name, frame: frameOf(trial.frame).label, through: trial.through, count: plural(trial.total, { one: t("fxv.trial.count.one"), other: t("fxv.trial.count") }, { n: num(trial.total) }), trunc: trial.truncated ? t("fxv.trial.trunc", { n: num(trial.marks.length) }) : "", term: <Term name={TERM.slippage} /> })}</p>}
     {trial && trialSums && <p className="fx-trial-sums" aria-label={t("fxv.sums.aria")}>
       <span>{trialSums.allLabel}: {trialSums.all ? summaryText(trialSums.all) : t("fxv.sums.none")}</span>
       <span>{t("fxv.sums.inView")}{trialSums.cut !== undefined ? t("fxv.sums.notCounted", { n: num(trial.marks.length), from: jstText(trialSums.cut) }) : trialSums.shown ? summaryText(trialSums.shown) : t("fxv.sums.none")}</span>
@@ -1677,10 +1677,18 @@ export function Candles({ kept, trails, holding, trial, calls, shapes, shapePick
 }
 
 /** What the marks on the chart are, only those drawn now (folded; the words say what a mark is, never what it means for a trade). */
-function MarkKey({ spread, live, trades, calls, shapes, top, pick, segments, trailsShown, holding }: { spread?: boolean; live: boolean; trades: boolean; calls: boolean; shapes: boolean; top: boolean; pick: boolean; segments?: boolean; trailsShown?: boolean; holding?: Side }) {
+export function MarkKey({ spread, live, trades, calls, shapes, top, pick, segments, trailsShown, holding }: { spread?: boolean; live: boolean; trades: boolean; calls: boolean; shapes: boolean; top: boolean; pick: boolean; segments?: boolean; trailsShown?: boolean; holding?: Side }) {
   useLang();
-  if (!spread && !live && !trades && !calls && !shapes && !trailsShown && !holding) return null;
-  return <details className="fx-mark-key">
+  // Once the key has been shown, its line keeps its place when nothing is drawn (the chart moved to the past, where there is no live bar and
+  // no mark in view): the chart under it does not move up by the line and down again when it is moved back (about 20px).
+  // The place is the height it last had, opened or folded, and an opened key comes back opened.
+  const seen = useRef(false), height = useRef(0), box = useRef<HTMLDetailsElement>(null);
+  const [open, setOpen] = useState(false);
+  const drawn = !(!spread && !live && !trades && !calls && !shapes && !trailsShown && !holding);
+  useLayoutEffect(() => { if (drawn && box.current) height.current = box.current.getBoundingClientRect().height; });
+  if (!drawn) return seen.current ? <div className="fx-mark-key fx-mark-key-room" aria-hidden="true" style={height.current ? { minHeight: height.current } : undefined} /> : null;
+  seen.current = true;
+  return <details className="fx-mark-key" ref={box} open={open} onToggle={e => setOpen(e.currentTarget.open)}>
     <summary>{t("fxk.title")}</summary>
     <ul>
       {spread && <li>{tn("fxk.spread", { glyph: <span className="fx-key-glyph fx-key-spread">▮</span>, spread: <Term name={TERM.spread} />, full: SPREAD_FULL, pips: <Term name={TERM.pips} /> })}</li>}
@@ -2395,24 +2403,38 @@ type ShapeTop = {
   ways: { branch: ShapeBranch; places: number[] }[]; cands: ShapeCandidate[]; tags: string[];
   firsts: { family: (typeof FAMILIES)[number]; cand: ShapeCandidate; tag: string }[]; dow?: Dow; levels: { resistance?: Level; support?: Level } };
 
+/** The colour the chart is drawn on: the first background up the page from the canvas that is not transparent (the canvas itself is cleared, not painted). */
+function groundOf(canvas: HTMLCanvasElement): string {
+  for (let e: Element | null = canvas; e; e = e.parentElement) {
+    const c = getComputedStyle(e).backgroundColor;
+    if (c && c !== "transparent" && !/^rgba\(.*,\s*0\)$/.test(c)) return c;
+  }
+  return tone("#fff");
+}
+
 /**
  * A line of a shape across the chart, from its start to the right edge: a slope through its two points (drawn solid, as a line drawn
  * by hand through the tops or bottoms), a level dashed. `xAt` gives the x of a time even off the view, so a slope keeps its angle.
  */
-function shapeLine(g: CanvasRenderingContext2D, l: { price: number; through: ShapeLine["through"]; from: number }, complete: boolean, text: string,
-  xAt: (t: number) => number | undefined, y: (v: number) => number, plot: number, top: number, bottom: number, width: number, room: LabelRoom) {
+export function shapeLine(g: CanvasRenderingContext2D, l: { price: number; through: ShapeLine["through"]; from: number }, complete: boolean, text: string,
+  xAt: (t: number) => number | undefined, y: (v: number) => number, plot: number, top: number, bottom: number, width: number, room: LabelRoom, heavy = false) {
   const ends = l.through?.map(e => ({ x: xAt(e.t), v: e.price }));
-  let x0: number, y0: number, y1: number, sloped = false;
+  let x0: number, y0: number, y1: number, sloped = false, falling = false;
   if (ends && ends[0].x !== undefined && ends[1].x !== undefined && ends[1].x !== ends[0].x) {
     const slope = (y(ends[1].v) - y(ends[0].v)) / (ends[1].x - ends[0].x);
-    x0 = Math.max(0, ends[0].x); y0 = y(ends[0].v) + slope * (x0 - ends[0].x); y1 = y0 + slope * (plot - x0); sloped = true;
+    x0 = Math.max(0, ends[0].x); y0 = y(ends[0].v) + slope * (x0 - ends[0].x); y1 = y0 + slope * (plot - x0); sloped = true; falling = slope > 0;
   } else {
     x0 = Math.max(0, xAt(l.from) ?? 0); y0 = y1 = y(l.price);
   }
   if (x0 >= plot || Math.max(y0, y1) < top || Math.min(y0, y1) > bottom) return;
-  g.globalAlpha = complete ? .85 : .5; g.strokeStyle = tone(SHAPE_INK); g.lineWidth = width; g.setLineDash(sloped ? [] : [6, 4]);
+  // The words stand on the side of the line's end that the line leaves: above it for a line that rises to the edge, below it for one that falls
+  // (the line comes from above the end there, and would run through words set above it: the "↓" of the Dow's line was not to be read).
+  const w = g.measureText(text).width, at = room.place(plot - w - 3, Math.max(top + 10, Math.min(bottom - 2, falling ? y1 + 13 : y1 - 3)), w);
+  // A plate of the chart's own ground under the words, so the bars behind them do not cut the letters (the right end is where the bars are).
+  // Drawn before the line, so the line runs on over it to the edge and is not hidden by it.
+  if (at !== undefined) { g.globalAlpha = .85; g.fillStyle = groundOf(g.canvas); g.fillRect(plot - w - 5, at - 10, w + 4, 13); }
+  g.globalAlpha = complete ? (heavy ? 1 : .85) : .5; g.strokeStyle = tone(SHAPE_INK); g.lineWidth = heavy ? 2.5 : width; g.setLineDash(sloped ? [] : [6, 4]);
   g.beginPath(); g.moveTo(x0, y0); g.lineTo(plot, y1); g.stroke(); g.setLineDash([]);
-  const w = g.measureText(text).width, at = room.place(plot - w - 3, Math.max(top + 10, Math.min(bottom - 2, y1 - 3)), w);
   if (at !== undefined) { g.fillStyle = tone(SHAPE_INK); g.fillText(text, plot - w - 3, at); }
   g.globalAlpha = 1;
 }
@@ -2569,7 +2591,7 @@ function drawShapes(g: CanvasRenderingContext2D, s: Shapes, pick: ShapeCandidate
     // Keyed by the price as written (直近の山 and 抵抗 at 160.601 were two keys a hair apart, two labels on one line).
     const level = (raw: number, from: number, name: string) => { const price = Number(raw.toFixed(digits)), had = levels.get(price); if (had) { if (!had.names.includes(name)) had.names.push(name); had.from = Math.min(had.from, from); } else levels.set(price, { from, names: [name] }); };
     const d = shown.dow;
-    if (d?.line) shapeLine(g, { price: d.line[1].price, through: d.line, from: d.line[0].t }, true, t("fxd.dow", { arrow: d.trend === "up" ? "↑" : "↓" }), xAt, y, plot, top, bottom, 1.5, room);
+    if (d?.line) shapeLine(g, { price: d.line[1].price, through: d.line, from: d.line[0].t }, true, t("fxd.dow", { arrow: d.trend === "up" ? "↑" : "↓" }), xAt, y, plot, top, bottom, 1.5, room, true);
     for (const e of d?.ends ?? []) level(e.price, e.t, d!.trend === "neither" ? t(e.side === "peak" ? keyOf("fxh.lvl.peak") : keyOf("fxh.lvl.valley")) : t(d!.trend === "up" ? keyOf("fxh.lvl.endUp") : keyOf("fxh.lvl.endDown")));
     if (shown.levels.resistance) level(shown.levels.resistance.price, shown.levels.resistance.t, t("fxh.lvl.resistance"));
     if (shown.levels.support) level(shown.levels.support.price, shown.levels.support.t, t("fxh.lvl.support"));

@@ -17,7 +17,7 @@
 //! the same bars whichever such beginning. A read with another beginning, and the 4-hour
 //! and daily frames, make their bars from the rows as before.
 //!
-//! A file: `QDSFXFR2`, then as 8-byte little-endian numbers the frame's minutes, the
+//! A file: `QDSFXFR3`, then as 8-byte little-endian numbers the frame's minutes, the
 //! segment's rows, the bytes of the lineage, the lineage (padded to 8 bytes), the pairs
 //! and the bars in all; then for each pair its code, the bars before its first and its
 //! bars; then pair after pair the columns of the pair's bars, one after another: the
@@ -36,11 +36,11 @@ use std::time::{Duration, Instant};
 use arrow_buffer::ScalarBuffer;
 
 use crate::fx_frame::{FxBars, FxBarsRef, FxFrame};
-use crate::relation::{FX_PAIRS, FxBarM1, Relation, fx_bar_rows};
+use crate::relation::{FxBarM1, Relation, fx_bar_rows};
 use crate::store::{Segment, SegmentMeta, map_buffer, map_file};
 use std::sync::OnceLock;
 
-const MAGIC: &[u8; 8] = b"QDSFXFR2";
+const MAGIC: &[u8; 8] = b"QDSFXFR3";
 
 /// The directory of the files, under the derived root.
 pub(crate) const DIR: &str = "fx-frames";
@@ -89,12 +89,30 @@ impl Of<'_> {
     }
 }
 
+/// The pair codes `segment` holds, in order: the rows are in `(pair, time)` order, so each
+/// code is found by a jump over its run.
+fn codes_of(segment: &Segment) -> Vec<u32> {
+    let pairs = crate::relation::fx_bar_pairs(segment);
+    let mut codes = Vec::new();
+    let mut at = 0;
+    while at < pairs.len() {
+        let code = pairs[at];
+        codes.push(code);
+        at += pairs[at..].partition_point(|p| *p <= code);
+    }
+    codes
+}
+
+/// The most pairs a file of frames may name (a guard against a damaged file; a registry holds
+/// far fewer).
+const MOST_PAIRS: usize = 4096;
+
 /// The bars of `frame` of every pair `segment` holds (a segment of `fx_bar_m1`), each
 /// with its pair's code, in the codes' order: the bars a read makes of every minute the
 /// segment holds of the pair, of a day that begins on an edge of the frame.
 pub(crate) fn make(segment: &Segment, frame: FxFrame) -> Vec<(u32, FxBars)> {
-    (0u32..)
-        .take(FX_PAIRS.len())
+    codes_of(segment)
+        .into_iter()
         .filter_map(|pair| {
             let rows = fx_bar_rows(segment, pair, i64::MIN, i64::MAX);
             if rows.is_empty() {
@@ -194,7 +212,7 @@ fn laid(file: &mut File, of: Of<'_>, frame: FxFrame) -> Option<Laid> {
     }
     let pairs = number(&begins, head.len())?;
     let bars = number(&begins, head.len() + 8)?;
-    if pairs > FX_PAIRS.len() {
+    if pairs > MOST_PAIRS {
         return None;
     }
     let mut table = vec![0u8; pairs * 24];
@@ -301,7 +319,7 @@ impl Mapped {
         }
         let pairs = number(begins, head.len())?;
         let bars = number(begins, head.len() + 8)?;
-        if pairs > FX_PAIRS.len() {
+        if pairs > MOST_PAIRS {
             return None;
         }
         let table = head.len() + 16;

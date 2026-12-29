@@ -212,6 +212,47 @@ test("--connectors-dir: a tree with the declarations only builds from the source
   assert.match(r.stderr, /dist-check: ok \(gmo-coin, gmo-fx, connectors\.json\)/);
 });
 
+function sourcesFile(f, names) {
+  const file = path.join(f.dir, "connector-sources.json");
+  const ledger = {
+    studio_commit: null,
+    assembled_in: { kind: "work-dir", commit: "work-dir-commit" },
+    connectors: names.map((name) => ({ name, parts: [{ part: "public", repo: "providers", commit: "b".repeat(40), tree_sha256: "c".repeat(64) }] })),
+  };
+  fs.writeFileSync(file, `${JSON.stringify(ledger, null, 2)}\n`);
+  return file;
+}
+
+test("--connector-sources: the dist carries the ledger, connectors.json records its hash, and the check asks for it", () => {
+  const f = split();
+  const r = run(f, ["--connectors-dir", f.src, "--connector-sources", sourcesFile(f, ["gmo-fx", "gmo-coin"])]);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.log, /dist-check\.mjs check .* --require gmo-fx,gmo-coin --build-id .* --require-sources/);
+  const recorded = JSON.parse(fs.readFileSync(path.join(r.out, "connectors.json"), "utf8"));
+  assert.equal(recorded.sources.file, "connector-sources.json");
+  assert.ok(fs.existsSync(path.join(r.out, "connector-sources.json")));
+  assert.match(r.stderr, /dist-check: ok/);
+  // Without the flag the dist is the one it was.
+  const g = split();
+  const plain = run(g, ["--connectors-dir", g.src]);
+  assert.equal(plain.status, 0, plain.stderr);
+  assert.equal("sources" in JSON.parse(fs.readFileSync(path.join(plain.out, "connectors.json"), "utf8")), false);
+  assert.equal(fs.existsSync(path.join(plain.out, "connector-sources.json")), false);
+});
+
+test("--connector-sources goes only with --connectors-dir, needs a file, and a ledger that leaves a connector out stops the make", () => {
+  const f = split();
+  const file = sourcesFile(f, ["gmo-fx", "gmo-coin"]);
+  const alone = run(f, ["--connector-sources", file]);
+  assert.equal(alone.status, 2);
+  assert.match(alone.stderr, /goes with --connectors-dir/);
+  assert.equal(run(f, ["--connectors-dir", f.src, "--connector-sources", path.join(f.dir, "nowhere.json")]).status, 2);
+  assert.equal(run(f, ["--connectors-dir", f.src, "--connector-sources"]).status, 2);
+  const short = run(f, ["--connectors-dir", f.src, "--connector-sources", sourcesFile(f, ["gmo-fx"])]);
+  assert.equal(short.status, 1);
+  assert.match(short.stderr, /gmo-coin is built from the connectors' sources and is not in it/);
+});
+
 test("--connectors-dir: a source that is not there stops before any build", () => {
   const f = split();
   fs.rmSync(path.join(f.src, "provider-gmo-coin"), { recursive: true });

@@ -1,6 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { setLang } from "./i18n";
+import { screenHandle } from "./screenBridge";
 import Strategies, { ANALYZE_TIMEOUT, STRATEGIES_REFRESH_MS, lineDiff } from "./Strategies";
 import { forgetRuns, jumpToResult } from "./StrategyPreview";
 import { setHistoryScope } from "./previewHistory";
@@ -1975,6 +1976,23 @@ it("leaves an edit without asking on the public demo, which saves nothing (to �
     fireEvent.click(screen.getByRole("link", { name: "← 一覧へ戻る" }));
     expect(ask).not.toHaveBeenCalled();
     expect(location.pathname).toBe("/strategies");
+    unmount();
+  } finally { setPublicDemo(false); }
+});
+
+it("tells the AI that the public demo saves nothing, whatever the script and the name (read_screen's save and the save ask)", async () => {
+  const { setPublicDemo } = await import("./publicDemo");
+  serve({ ...common(), "POST /api/strategies/analyze": () => [200, analysis({ diagnostics: [] })] });
+  setPublicDemo(true);
+  try {
+    const { unmount } = render(<Strategies path="/strategies/new" />);
+    const script = await screen.findByRole("textbox", { name: "スクリプト" });
+    typeScript(script, `${SCRIPT}\n# 決算避け`);
+    await waitFor(() => expect(localStorage.getItem("qrp.strategy.draft.new")).toContain("決算避け"));
+    const handle = screenHandle()!;
+    const view = handle.view as () => { save: string };
+    expect(view().save).toBe("公開デモでは保存しません（試算だけです）");
+    expect(handle.askSave!()).toBe("公開デモでは保存しません（試算だけです）");
     unmount();
   } finally { setPublicDemo(false); }
 });

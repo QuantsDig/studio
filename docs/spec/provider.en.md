@@ -1,4 +1,4 @@
-<!-- i18n: source=provider.md sha256=af2e791971b0 -->
+<!-- i18n: source=provider.md sha256=97d80b2c684b -->
 # Provider Spec (the specification of account and market-data providers)
 
 English edition of [provider.md](provider.md). The Japanese text is the original and the whole; if the two differ, the Japanese is right. `node scripts/i18n-sync.mjs check` reports when the Japanese changed after this text was written.
@@ -48,6 +48,22 @@ The state of each part of this document now. It is **a table that lines up the p
 - **While it is 0.x, even a MINOR may break** (the rule above in §0; because it has not been checked on a real account). The specification, the runner of the conformance check and `mock` are handed out **together in the same version** (the check is §12; what is handed out is `provider-kit/` in §10).
 - For those who build a provider that uses a "provisional form": a receiver ignores fields it does not know and names that begin with `x-`, so it is safe on the side that adds (the `x-` fields). Do not depend too much on the form itself (the names, types, units, order of the fields and how duplicates are treated).
 - [Proposal] A proposed condition for putting a provisional form into a promise of a version: the version in which the rules of form, unit, order and duplicates have been checked on a real account and fixed (whether to match it to the condition of `1.0`, "the reads on a real account and a small order confirmed, the conformance check passing", or to decide only the market notifications first, is **open**). Until it is decided it stays a provisional form as in the table above.
+
+### 0.2 How versions are counted (six axes, **default**, 2026-12-29)
+
+Versions are split into six axes, and their names and the rule for raising each are fixed in the first version. **Do not mix the axes** (this follows "the version number is used in three places" above 0.1; it re-arranges existing promises and changes no behaviour).
+
+| Axis | Version of what | Where it is written | Raised when |
+|---|---|---|---|
+| ① Wire protocol | The version exchanged in `hello` (`MAJOR.MINOR`) | §0, §2.2 | The rule of §0 (MINOR = only adds, MAJOR = changes a meaning, a required field or a name) |
+| ② Connection | The provider's version (`version` of the declaration `provider.json`, `provider.version` of `spec`) | §3, §10 | When the declaration or behaviour changes. A changed declaration is approved again (§10) |
+| ③ Meaning of data | The dataset's `schema_version` (the `v<N>` in a Data Plane relation name) | §3.4, data.md 4.23 | When a meaning, type or unit changes. It becomes another relation and the old rows stay. Only adding a column (`extends`) does not raise it |
+| ④ Direct-read shape | The version of the promise on layout, unit, missing values and pinned generations that an outside reader interprets | data.md 4.28 | It has no number while no promise is published |
+| ⑤ Internal storage | The Data Plane manifest `format` | data.md chapter 3 | When the host adds a column. Counted apart from ② and ③ |
+| ⑥ Released version | The release version (`vYYYY.MM.DD.N`) and the `BUILD_ID` of what is handed out (the identity of an update) | The release notes | When handed out. The release notes say "supports Provider Spec x.y" (§0) |
+
+- **Rule of compatibility**: it is compatible (only adds) only when the older side can **safely ignore** a field it does not know. Shrinking or reordering a field, or changing a meaning, type or unit, is not compatible and raises a version (① MAJOR, ③ another relation). A feature that must not be ignored (one whose silent absence changes a value or safety) should **make the start refuse before it begins**; the name of the mark for it is reserved in §3.6 (it does nothing now).
+- **What QRP does now** (fact): a receiver ignores fields of `spec` it does not know and names that begin with `x-` (§0). The declaration file `provider.json` refuses fields it does not know (the fields `hosts` and `synthetic` are accepted only by the QRP that added them).
 
 ## 1. Terms
 
@@ -286,6 +302,15 @@ Of the rules a company imposes on an account, those that affect trials and the q
 - How it is used ([quantity-engine.md 4.1c](quantity-engine.md)): when you write the name of a provider in `account_spec.from` of the request of a trial or Paper, the Service reads this declaration from the `spec` that the **approved** provider has now (the one while connected, or the last one seen if it is cut). It does not call the provider for it. A provider that is not approved or has never connected gets a 400. The values taken stay in the run as a copy, so the result of a run that was made does not change if the declaration changes later.
 - The declaration is a report of fact, and QRP does not match it against the company's pages. Where the values come from and their date (`as_of`) are the provider's responsibility, and QRP records `from` (the name of the provider) and `as_of` in the run.
 - A company whose rules differ by account (rates differ by the kind of account, for example) cannot be declared in the present form [not started]. The rules of short selling (reverse daily fee, stock lending fee) are not held.
+
+### 3.6 Reserved fields (`state`, `requires`; **reserved, not implemented**; 2026-12-29)
+
+Only the names are reserved. **Writing them does nothing by itself.**
+
+- `state` (an optional field of `spec`: `{"version": …, "min_readable": …}`): the name of the field in which a provider declares, **independently per connection**, the version of what it **stores itself** (for example the place where it keeps raw originals, outside the Data Plane) and the smallest version it can read. **The present QRP does not read this field; writing it triggers no version check, no confirmation before an update and no refusal before writing (it is ignored).** A QRP, SDK or conformance check that does not know the field ignores it too and does not treat it as an error. It starts to act only when a QRP that reads the field is released; from then on a connection without `state` is treated as "unknown to manage" (not assumed to store nothing), and a `state` that is too new to read, or can be read but not written safely, is refused without writing anything. The form and behaviour are decided in the specification of that version.
+- `requires` (an optional field of `spec`: an array of feature names): the name of the mark by which a receiver that does not know a feature **refuses to start**. **The present QRP does not read this field and starts even when a feature is unknown.** Do not read it as protected just because it is written.
+- It is placed in `spec` only, not in `provider.json` (the declaration file refuses fields it does not know, so the present QRP could not read it before approval).
+- Why it is reserved: if outside authors start using a field of another name after the SDK is published, it cannot be fixed afterwards.
 
 ## 4. Methods
 

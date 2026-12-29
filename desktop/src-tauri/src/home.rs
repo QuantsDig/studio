@@ -135,6 +135,17 @@ pub fn record(data: &Path, found: &Found) -> std::io::Result<()> {
     }
 }
 
+/// Writes `several-homes.txt` in `dir` (the app's own data folder): the note, then the folders, one to
+/// a line. The folder is made first: on a first start it is not there yet, and the write failed
+/// without a word (seen 2026-12-29 on Windows, 旧PR 2314).
+pub fn write_several(dir: &Path, note: &str, folders: &[String]) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    std::fs::write(
+        dir.join("several-homes.txt"),
+        format!("{note}\r\n{}\r\n", folders.join("\r\n")),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -301,6 +312,19 @@ mod tests {
         let found = home_in(&data);
         assert_eq!(found.in_place, Some(root.join("io.github.Alice.quantsdig")));
         assert!(found.several.is_empty());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn the_note_of_several_homes_is_written_where_the_data_folder_is_not_yet() {
+        let (root, data) = local_data("note");
+        assert!(!data.exists());
+        let folders = vec!["a".to_string(), "b".to_string()];
+        write_several(&data, "note", &folders).unwrap();
+        let written = std::fs::read_to_string(data.join("several-homes.txt")).unwrap();
+        assert_eq!(written, "note\r\na\r\nb\r\n");
+        // And again, with the folder there.
+        write_several(&data, "note", &folders).unwrap();
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

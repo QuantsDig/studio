@@ -5,7 +5,7 @@
 
 use qrp_data::{DataPlane, Date, FX_MINUTE_MICROS, FxBar};
 use qrp_qql::fx_search::with_chunk_bars;
-use qrp_qql::fx_trial::{self, briefs, compile, packed_chunks};
+use qrp_qql::fx_trial::{self, briefs, compile, packed_chunks, packs_moving_stops};
 use serde_json::{Value, json};
 
 fn world(days: i64) -> (tempfile::TempDir, qrp_data::View) {
@@ -43,6 +43,9 @@ fn world(days: i64) -> (tempfile::TempDir, qrp_data::View) {
     (root, plane.open_view().unwrap())
 }
 
+/// The count of chunks followed from signs is the process's: the tests that read it go one at a time.
+static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn query(fast: i64, slow: i64, stops: bool, exit_form: usize) -> Value {
     let (f, s) = (
         format!("rolling_mean(m.close, {fast})"),
@@ -74,6 +77,7 @@ fn query(fast: i64, slow: i64, stops: bool, exit_form: usize) -> Value {
 
 #[test]
 fn a_sweep_that_follows_the_signs_says_what_the_single_trial_says() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let (_root, view) = world(16);
     let before = packed_chunks();
     let mut taken = 0;
@@ -111,4 +115,41 @@ fn a_sweep_that_follows_the_signs_says_what_the_single_trial_says() {
     }
     // The signs were what was followed (not the cells), in chunks of every length.
     assert!(packed_chunks() > before && taken > 6, "{taken}");
+}
+
+/// A rule that moves its stop (`stop_trail`, `stop_breakeven`) is followed from signs where the machine does that
+/// ([`packs_moving_stops`]) and from columns of cells where it does not: either way a sweep says what the single
+/// trial says.
+#[test]
+fn a_sweep_with_a_moving_stop_says_what_the_single_trial_says_by_either_road() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let (_root, view) = world(16);
+    for (fast, slow, key, level) in [
+        (5, 20, "stop_trail", 0.0004),
+        (8, 33, "stop_breakeven", 0.0003),
+        (3, 10, "stop_trail", 0.0002),
+    ] {
+        let mut query = query(fast, slow, true, 0);
+        for side in ["long", "short"] {
+            query[side][key] = json!(level);
+        }
+        let trial = compile(&query).unwrap();
+        let want = fx_trial::run(&view, &trial).unwrap();
+        let before = packed_chunks();
+        let mut rows = Vec::new();
+        briefs(&view, &[&trial], 1, false, None, None, &mut |one| {
+            rows.push(one)
+        })
+        .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0]["summary"]["all"], want["summary"]["all"],
+            "{fast}/{slow} {key}"
+        );
+        assert_eq!(
+            packed_chunks() > before,
+            packs_moving_stops(),
+            "{fast}/{slow} {key}: the road taken"
+        );
+    }
 }

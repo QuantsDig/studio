@@ -58,13 +58,14 @@ export const releaseOverscroll = () => { document.documentElement.style.removePr
 
 /**
  * Zoom and pan state of a chart over `days` (ascending). It starts on all days and goes
- * back to them when the series changes. A pinch (or Ctrl+wheel) zooms, a drag or a sideways
+ * back to them when the series (or its `key`) changes. A pinch (or Ctrl+wheel) zooms, a drag or a sideways
  * swipe pans, an upright wheel scrolls the page, and the buttons of `ChartRanges` pick the
  * last month, six months, year, two years or everything.
  */
-export function useChartWindow(days: string[]): ChartWindow {
+export function useChartWindow(days: string[], key = ""): ChartWindow {
   const n = days.length;
-  const identity = `${days[0] ?? ""}|${days.at(-1) ?? ""}|${n}`;
+  // `key` names what the days are of (an instrument): another one has its own window even over the same days (the same calendar).
+  const identity = `${key}|${days[0] ?? ""}|${days.at(-1) ?? ""}|${n}`;
   const [state, setState] = useState<{ identity: string; a: number; b: number; preset: number | null | "custom" }>({ identity, a: 0, b: n, preset: null });
   const current = state.identity === identity ? state : { identity, a: 0, b: n, preset: null as number | null | "custom" };
   const a = Math.max(0, Math.min(current.a, n));

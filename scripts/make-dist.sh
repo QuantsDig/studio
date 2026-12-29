@@ -14,7 +14,7 @@
 # The paths of the builder's home are not left in the binary.
 # Refuses a dirty working tree and an existing out-dir. Needs node and npm.
 #
-#   scripts/make-dist.sh <out-dir> [--direct-read] [--with-demo] [--handed-out] [--without-connectors | --connectors-dir <dir>]
+#   scripts/make-dist.sh <out-dir> [--direct-read] [--with-demo] [--handed-out] [--without-connectors | --connectors-dir <dir> [--connector-sources <file>]]
 #
 # --direct-read builds the command with the older direct moomoo read of an account saved
 # before providers (the feature `direct-read`): for one's own machine that has such an account.
@@ -56,10 +56,16 @@
 # account part of gmo-fx alone (`<dir>/provider-gmo-fx/account/`, no Cargo.toml) is laid over this tree's gmo-fx in a copy under
 # target/; connectors.json says which (`origin: host-tree`, and `overlay`). A <dir> that holds none of them stops, and so does
 # an account part that is in the tree and in <dir>.
+#
+# --connector-sources <file> (only with --connectors-dir) records where the sources come from when they are in more than one
+# repository: a ledger (`connector-sources.json`: per connector and part, the repository, the 40-digit commit and the sha256
+# of its files; `assembled_in` is the directory they were put together in, whose commit is a record of the place and not of the
+# sources). The dist carries it, `connectors.json` records its sha256, and `dist-check check --require-sources` holds the dist
+# to it (every connector built from the sources is in it). Without the flag connectors.json is the one it was.
 set -eu
 
 usage() {
-    echo "usage: scripts/make-dist.sh <out-dir> [--direct-read] [--with-demo] [--handed-out] [--without-connectors | --connectors-dir <dir>]" >&2
+    echo "usage: scripts/make-dist.sh <out-dir> [--direct-read] [--with-demo] [--handed-out] [--without-connectors | --connectors-dir <dir> [--connector-sources <file>]]" >&2
     exit 2
 }
 [ "$#" -ge 1 ] || usage
@@ -70,6 +76,7 @@ with_demo=
 handed_out=
 without_connectors=
 connectors_dir=
+connector_sources=
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --direct-read) feature_list="${feature_list:+$feature_list,}direct-read" ;;
@@ -82,10 +89,24 @@ while [ "$#" -gt 0 ]; do
             connectors_dir=$2
             shift
             ;;
+        --connector-sources)
+            [ "$#" -ge 2 ] && [ -n "$2" ] || usage
+            [ -z "$connector_sources" ] || usage
+            connector_sources=$2
+            shift
+            ;;
         *) usage ;;
     esac
     shift
 done
+if [ -n "$connector_sources" ] && [ -z "$connectors_dir" ]; then
+    echo "make-dist: --connector-sources goes with --connectors-dir" >&2
+    exit 2
+fi
+if [ -n "$connector_sources" ] && [ ! -f "$connector_sources" ]; then
+    echo "make-dist: --connector-sources $connector_sources is not a file" >&2
+    exit 2
+fi
 if [ -n "$connectors_dir" ] && [ -n "$without_connectors" ]; then
     echo "make-dist: --connectors-dir and --without-connectors cannot be given together" >&2
     exit 2
@@ -308,8 +329,9 @@ if [ -n "$connectors_dir" ]; then
     [ "$gmo_from" = dir ] || set -- "$@" --from-tree "gmo-fx=$gmo_src"
     [ "$coin_from" = dir ] || set -- "$@" --from-tree "gmo-coin=$gmo_coin_src"
     [ "$gmo_from" != overlay ] || set -- "$@" --overlay "gmo-fx=$connectors_dir/provider-gmo-fx"
+    [ -z "$connector_sources" ] || set -- "$@" --sources "$connector_sources"
     node "$root/scripts/dist-check.mjs" "$@"
-    node "$root/scripts/dist-check.mjs" check "$out" --require gmo-fx,gmo-coin --build-id "$build_id"
+    node "$root/scripts/dist-check.mjs" check "$out" --require gmo-fx,gmo-coin --build-id "$build_id"${connector_sources:+ --require-sources}
 fi
 echo "make-dist: $out (build $build_id)"
 [ -z "$not_included" ] || echo "make-dist: connectors not included: $not_included (made with --without-connectors; not for the installer)" >&2

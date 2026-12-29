@@ -14,8 +14,8 @@ use arrow_array::types::{
     Date32Type, Float64Type, Int32Type, TimestampMicrosecondType, UInt8Type, UInt32Type, UInt64Type,
 };
 use arrow_array::{
-    Array, ArrayRef, Date32Array, DictionaryArray, Float64Array, Int32Array, RecordBatch,
-    StringArray, TimestampMicrosecondArray, UInt8Array, UInt32Array, UInt64Array,
+    Array, ArrayRef, BooleanArray, Date32Array, DictionaryArray, Float64Array, Int32Array,
+    RecordBatch, StringArray, TimestampMicrosecondArray, UInt8Array, UInt32Array, UInt64Array,
 };
 use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use serde_json::{Map, Value, json};
@@ -1316,6 +1316,134 @@ impl Relation for FxUsdjpy {
     }
 }
 
+/// A currency pair a provider declared and the Data Plane registered (the prototype of
+/// 旧Issue 2223): what a code of `fx_bar_m1` from [`FX_FIRST_REGISTERED_CODE`] up means.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct FxInstrument {
+    pub provider: String,
+    pub key: String,
+    pub display: String,
+    pub base: String,
+    pub quote: String,
+    pub price_digits: u32,
+    pub tick: String,
+    pub pip: String,
+    pub synthetic: bool,
+}
+
+/// The first code a registered pair gets: the codes below it are the table [`FX_PAIRS`].
+pub const FX_FIRST_REGISTERED_CODE: u32 = FX_PAIRS.len() as u32;
+
+/// `fx_instrument`: the registry of the pairs providers declared, one row per (provider, key),
+/// keyed by the day registered and the code. Append only.
+pub(crate) struct FxInstrumentRegistry;
+
+impl Relation for FxInstrumentRegistry {
+    const NAME: &'static str = "fx_instrument";
+    const DATE_COLUMN: &'static str = "registered_on";
+    type Key = (i32, u32);
+    type Row = FxInstrument;
+
+    fn schema() -> SchemaRef {
+        let text = |name: &str| Field::new(name, DataType::Utf8, false);
+        Arc::new(Schema::new(vec![
+            Field::new(Self::DATE_COLUMN, DataType::Date32, false),
+            Field::new("code", DataType::UInt32, false),
+            text("provider"),
+            text("key"),
+            text("display"),
+            text("base"),
+            text("quote"),
+            Field::new("price_digits", DataType::UInt32, false),
+            text("tick"),
+            text("pip"),
+            Field::new("synthetic", DataType::Boolean, false),
+        ]))
+    }
+
+    fn key_date((day, _): (i32, u32)) -> i32 {
+        day
+    }
+
+    fn keys(batch: &RecordBatch) -> Vec<(i32, u32)> {
+        let codes = batch.column(1).as_primitive::<UInt32Type>().values();
+        date_keys(batch)
+            .iter()
+            .copied()
+            .zip(codes.iter().copied())
+            .collect()
+    }
+
+    fn to_batch(rows: &[((i32, u32), FxInstrument)]) -> Result<RecordBatch> {
+        let text = |value: fn(&FxInstrument) -> &str| -> ArrayRef {
+            Arc::new(StringArray::from_iter_values(
+                rows.iter().map(|(_, row)| value(row)),
+            ))
+        };
+        batch(
+            Self::schema(),
+            vec![
+                Arc::new(Date32Array::from_iter_values(
+                    rows.iter().map(|((d, _), _)| *d),
+                )),
+                Arc::new(UInt32Array::from_iter_values(
+                    rows.iter().map(|((_, c), _)| *c),
+                )),
+                text(|r| &r.provider),
+                text(|r| &r.key),
+                text(|r| &r.display),
+                text(|r| &r.base),
+                text(|r| &r.quote),
+                Arc::new(UInt32Array::from_iter_values(
+                    rows.iter().map(|(_, r)| r.price_digits),
+                )),
+                text(|r| &r.tick),
+                text(|r| &r.pip),
+                Arc::new(BooleanArray::from_iter(
+                    rows.iter().map(|(_, r)| Some(r.synthetic)),
+                )),
+            ],
+        )
+    }
+
+    fn rows(batch: &RecordBatch) -> Vec<((i32, u32), FxInstrument)> {
+        let text = |c: usize, i: usize| batch.column(c).as_string::<i32>().value(i).to_owned();
+        let digits = batch.column(7).as_primitive::<UInt32Type>();
+        let synthetic = batch.column(10).as_boolean();
+        Self::keys(batch)
+            .into_iter()
+            .enumerate()
+            .map(|(i, key)| {
+                let row = FxInstrument {
+                    provider: text(2, i),
+                    key: text(3, i),
+                    display: text(4, i),
+                    base: text(5, i),
+                    quote: text(6, i),
+                    price_digits: digits.value(i),
+                    tick: text(8, i),
+                    pip: text(9, i),
+                    synthetic: synthetic.value(i),
+                };
+                (key, row)
+            })
+            .collect()
+    }
+
+    fn key_json((day, code): (i32, u32), _: &[String]) -> Value {
+        json!({ "code": code, Self::DATE_COLUMN: day })
+    }
+
+    fn row_json(row: &FxInstrument) -> Map<String, Value> {
+        let mut out = Map::new();
+        out.insert("provider".into(), json!(row.provider));
+        out.insert("key".into(), json!(row.key));
+        out.insert("display".into(), json!(row.display));
+        out.insert("synthetic".into(), json!(row.synthetic));
+        out
+    }
+}
+
 /// The currency pairs of `fx_bar_m1` by their code (the position here), written as the
 /// source names them (`BASE_QUOTE`, ISO 4217 codes). Append only: a code is never moved or used again, because the stored
 /// rows hold it.
@@ -1546,6 +1674,11 @@ impl<'a> FxBarColumns<'a> {
             ask: std::array::from_fn(|value| chunk.f64s(6 + value)),
         }
     }
+}
+
+/// The `pair` column of a segment of `fx_bar_m1` (sorted).
+pub(crate) fn fx_bar_pairs(segment: &Segment) -> &[u32] {
+    FxBarM1::pairs(segment.batch())
 }
 
 /// The rows of `pair` with `from <= open_time < to` in one segment of `fx_bar_m1`.

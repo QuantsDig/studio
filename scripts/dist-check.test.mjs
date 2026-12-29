@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { check, checkLedger, executableOs, ledgerEntry, record, sourceOf } from "./dist-check.mjs";
+import { SOURCES_FILE, check, checkLedger, executableOs, ledgerEntry, readSources, record, sourceOf } from "./dist-check.mjs";
 import { tmpDir } from "./test-tmp.mjs";
 
 const script = path.join(path.dirname(fileURLToPath(import.meta.url)), "dist-check.mjs");
@@ -442,4 +442,108 @@ test("the command: record takes --from-tree and --overlay (name=dir) more than o
   const bad = spawnSync(process.execPath, [script, "record", f.dist, "--host-build", HOST, "--connectors-dir", f.src, "--from-tree", "gmo-fx"], { encoding: "utf8" });
   assert.equal(bad.status, 1);
   assert.match(bad.stderr, /this is name=directory/);
+});
+
+// The ledger of where the connectors' sources come from (`--sources`): the dist carries it, connectors.json records its hash.
+const SHA40 = (c) => c.repeat(40);
+const SHA64 = (c) => c.repeat(64);
+function provenanceOf(names, { assembled = "work-dir-commit", studio = SHA40("a") } = {}) {
+  return {
+    studio_commit: studio,
+    assembled_in: { kind: "work-dir", commit: assembled },
+    connectors: names.map((name) => ({
+      name,
+      parts: [
+        { part: "public", repo: "providers", commit: SHA40("b"), tree_sha256: SHA64("c") },
+        ...(name === "gmo-fx" ? [{ part: "account", repo: "internal", commit: SHA40("d"), tree_sha256: SHA64("e"), path: "examples/provider-gmo-fx/account" }] : []),
+      ],
+    })),
+  };
+}
+function writeLedger(f, ledger, name = "connector-sources.json") {
+  const file = path.join(f.base, name);
+  fs.writeFileSync(file, `${JSON.stringify(ledger, null, 2)}\n`);
+  return file;
+}
+
+test("record --sources: the dist carries the ledger, connectors.json records its hash, and the check holds the dist to it", () => {
+  const f = fixture({ git: true });
+  const file = writeLedger(f, provenanceOf(["gmo-fx", "gmo-coin"]));
+  record(f.dist, { hostBuild: HOST, connectorsDir: f.src, sources: file });
+  const recordedFile = JSON.parse(fs.readFileSync(path.join(f.dist, "connectors.json"), "utf8"));
+  assert.equal(recordedFile.sources.file, SOURCES_FILE);
+  assert.match(recordedFile.sources.sha256, /^[0-9a-f]{64}$/);
+  assert.equal(fs.readFileSync(path.join(f.dist, SOURCES_FILE), "utf8"), fs.readFileSync(file, "utf8"));
+  assert.deepEqual(check(f.dist, { require: REQUIRE, buildId: HOST, requireSources: true }), []);
+});
+
+test("without --sources connectors.json is the one it was (no sources key); the ledger is only asked for by --require-sources", () => {
+  const f = fixture({ git: true });
+  recorded(f);
+  assert.equal("sources" in JSON.parse(fs.readFileSync(path.join(f.dist, "connectors.json"), "utf8")), false);
+  assert.deepEqual(check(f.dist, { require: REQUIRE, buildId: HOST }), []);
+  assert.match(check(f.dist, { require: REQUIRE, buildId: HOST, requireSources: true }).join("\n"), /does not record where the sources/);
+});
+
+test("record --sources stops on a ledger that is not good: a connector missing, a commit or hash that is not one, a name twice", () => {
+  const f = fixture({ git: true });
+  const run = (ledger) => () => record(f.dist, { hostBuild: HOST, connectorsDir: f.src, sources: writeLedger(f, ledger) });
+  assert.throws(run(provenanceOf(["gmo-fx"])), /gmo-coin is built from the connectors' sources and is not in it/);
+  const shortCommit = provenanceOf(["gmo-fx", "gmo-coin"]);
+  shortCommit.connectors[0].parts[0].commit = "abc";
+  assert.throws(run(shortCommit), /commit is not a 40-digit commit/);
+  const badHash = provenanceOf(["gmo-fx", "gmo-coin"]);
+  badHash.connectors[1].parts[0].tree_sha256 = "x";
+  assert.throws(run(badHash), /tree_sha256 is not a SHA-256/);
+  const twice = provenanceOf(["gmo-fx", "gmo-coin", "gmo-coin"]);
+  assert.throws(run(twice), /gmo-coin is listed twice/);
+  const noAssembled = provenanceOf(["gmo-fx", "gmo-coin"]);
+  delete noAssembled.assembled_in;
+  assert.throws(run(noAssembled), /assembled_in\.commit is missing/);
+  assert.equal(fs.existsSync(path.join(f.dist, "connectors.json")), false, "nothing is written when the ledger is refused");
+  assert.match(readSources(path.join(f.base, "nothing.json")).problems.join(), /ENOENT|no such file/i);
+});
+
+test("a connector built from the host's tree alone needs no entry in the ledger; one with an overlay does", () => {
+  const f = fixture({ git: true });
+  const tree = path.join(f.base, "tree-coin");
+  fs.mkdirSync(tree);
+  fs.writeFileSync(path.join(tree, "Cargo.lock"), "lock\n");
+  const only = writeLedger(f, provenanceOf(["gmo-fx"]));
+  record(f.dist, { hostBuild: HOST, connectorsDir: f.src, fromTree: { "gmo-coin": tree }, sources: only });
+  assert.deepEqual(check(f.dist, { require: REQUIRE, buildId: HOST, requireSources: true }), []);
+  const g = fixture({ git: true });
+  const treeG = path.join(g.base, "tree-fx");
+  fs.mkdirSync(treeG);
+  fs.writeFileSync(path.join(treeG, "Cargo.lock"), "lock\n");
+  const missingFx = writeLedger(g, provenanceOf(["gmo-coin"]));
+  assert.throws(() => record(g.dist, { hostBuild: HOST, connectorsDir: g.src, fromTree: { "gmo-fx": treeG }, overlay: { "gmo-fx": path.join(g.src, "provider-gmo-fx") }, sources: missingFx }), /gmo-fx is built from the connectors' sources and is not in it/);
+});
+
+test("the check finds a ledger that was changed, taken out, or put in without being recorded", () => {
+  const f = fixture({ git: true });
+  record(f.dist, { hostBuild: HOST, connectorsDir: f.src, sources: writeLedger(f, provenanceOf(["gmo-fx", "gmo-coin"])) });
+  const target = path.join(f.dist, SOURCES_FILE);
+  const original = fs.readFileSync(target, "utf8");
+  fs.writeFileSync(target, original.replace(SHA40("b"), SHA40("f")));
+  assert.match(check(f.dist, { require: REQUIRE, buildId: HOST }).join("\n"), /is not the one recorded \(sha256\)/);
+  fs.rmSync(target);
+  assert.match(check(f.dist, { require: REQUIRE, buildId: HOST }).join("\n"), /connector-sources\.json is not in the dist/);
+  const g = fixture({ git: true });
+  recorded(g);
+  fs.writeFileSync(path.join(g.dist, SOURCES_FILE), "{}\n");
+  assert.match(check(g.dist, { require: REQUIRE, buildId: HOST }).join("\n"), /is in the dist and connectors\.json does not record it/);
+});
+
+test("the command: record --sources and check --require-sources; a wrong ledger stops record with 1", () => {
+  const f = fixture({ git: true });
+  const file = writeLedger(f, provenanceOf(["gmo-fx", "gmo-coin"]));
+  const rec = spawnSync(process.execPath, [script, "record", f.dist, "--host-build", HOST, "--connectors-dir", f.src, "--sources", file], { encoding: "utf8" });
+  assert.equal(rec.status, 0, rec.stderr);
+  const ok = spawnSync(process.execPath, [script, "check", f.dist, "--require", "gmo-fx,gmo-coin", "--require-sources"], { encoding: "utf8" });
+  assert.equal(ok.status, 0, ok.stderr);
+  const g = fixture({ git: true });
+  const bad = spawnSync(process.execPath, [script, "record", g.dist, "--host-build", HOST, "--connectors-dir", g.src, "--sources", writeLedger(g, provenanceOf(["gmo-fx"]))], { encoding: "utf8" });
+  assert.equal(bad.status, 1);
+  assert.match(bad.stderr, /is not in it/);
 });

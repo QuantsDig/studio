@@ -730,7 +730,8 @@ function InstrumentTraceBody({ definition, shape, charts, chartStatements, param
   const choose = (id: string) => { setPicked(id); setText(""); setCandidates([]); };
 
   // One window for all the charts, so their days stay aligned when any is zoomed.
-  const window = useChartWindow(trace?.days.date ?? []);
+  // Another instrument starts on all its days, though its days are the same as the last one's (the zoom of the one before hid the trade just picked).
+  const window = useChartWindow(trace?.days.date ?? [], trace?.instrument_id);
   const showRef = useRef(window.show);
   showRef.current = window.show;
 

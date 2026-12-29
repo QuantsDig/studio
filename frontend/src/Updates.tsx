@@ -4,6 +4,7 @@
 // section 「更新とお知らせ」 of the data settings. Elsewhere (the API answers 127.0.0.1 only) nothing is shown but a line in the settings.
 import { useEffect, useState, useSyncExternalStore } from "react";
 import { jst, updatesApi, type Updates } from "./api";
+import { t as say, useT } from "./i18n";
 import { Link } from "./nav";
 import { SHORT_NAME } from "./brand";
 import { isPublicDemo } from "./publicDemo";
@@ -35,13 +36,15 @@ export function forgetUpdates() { known = undefined; asked = false; }
 
 /** The header's badge: only when a newer version is out (nothing when up to date, unknown or off). */
 export function UpdateBadge() {
+  const t = useT();
   const [u] = useUpdates();
   if (!u?.newer || !u.latest) return null;
-  return <Link href="/setup#setup-update" className="update-badge"><span className="update-badge-long">新しい版 {u.latest.version}</span><span className="update-badge-short" aria-hidden="true">新しい版</span></Link>;
+  return <Link href="/setup#setup-update" className="update-badge"><span className="update-badge-long">{t("upd.badge.long", { v: u.latest.version })}</span><span className="update-badge-short" aria-hidden="true">{t("upd.badge.short")}</span></Link>;
 }
 
 /** One line above the page: the newest important announcement not read here, with × to mark it read. */
 export function ImportantNotice() {
+  const t = useT();
   const [u, set] = useUpdates();
   const [error, setError] = useState("");
   const unread = (u?.announcements ?? []).filter(a => a.level === "important" && !a.read).sort((a, b) => b.date.localeCompare(a.date));
@@ -51,25 +54,26 @@ export function ImportantNotice() {
     try { set(await updatesApi.read(first.id)); } catch (e) { setError(e instanceof Error ? e.message : String(e)); }
   };
   return <p className="update-notice" role="status">
-    <span>お知らせ（{first.date}）: {first.text.split("\n")[0]}</span>
-    {" "}<Link href="/setup#setup-update">続きを読む{unread.length > 1 ? `（ほか ${unread.length - 1}件）` : ""}</Link>
-    <button type="button" className="link-button update-notice-close" aria-label="このお知らせを閉じる" onClick={read}>×</button>
+    <span>{t("upd.notice", { date: first.date, text: first.text.split("\n")[0] })}</span>
+    {" "}<Link href="/setup#setup-update">{t("upd.notice.more", { more: unread.length > 1 ? t("upd.notice.others", { n: unread.length - 1 }) : "" })}</Link>
+    <button type="button" className="link-button update-notice-close" aria-label={t("upd.notice.close")} onClick={read}>×</button>
     {error && <small className="muted"> {error}</small>}
   </p>;
 }
 
 /** Why the last check read nothing, in a few words (the codes of runtime.md 1.9). */
 export function whyText(code: string): string {
-  if (code === "CONNECT") return "配る場所につながりませんでした";
-  if (code === "BODY" || code === "NOT_JSON") return "配る場所のファイルを読めませんでした";
-  if (code === "LATEST_MALFORMED") return "配る場所のファイルの版の形が違いました";
-  if (code === "HTTP_404") return "配る場所にまだ版が置かれていません（配り始める前はこうなります。壊れてはいません）";
-  if (code.startsWith("HTTP_")) return `配る場所が ${code.slice(5)} を返しました`;
+  if (code === "CONNECT") return say("upd.why.connect");
+  if (code === "BODY" || code === "NOT_JSON") return say("upd.why.body");
+  if (code === "LATEST_MALFORMED") return say("upd.why.malformed");
+  if (code === "HTTP_404") return say("upd.why.404");
+  if (code.startsWith("HTTP_")) return say("upd.why.http", { code: code.slice(5) });
   return code;
 }
 
 /** The section of the data settings: the versions, the last check, the switch, what is sent, and the announcements. */
 export function UpdatesSection() {
+  const t = useT();
   const [u, set] = useUpdates();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -88,41 +92,41 @@ export function UpdatesSection() {
     return () => window.removeEventListener("popstate", go);
   }, [drawn]);
   if (!u) {
-    return <section className="setup-basics" id="setup-update" aria-label="更新とお知らせ">
-      <div><span>更新とお知らせ</span>
-        <small className="muted">{u === undefined ? "読んでいます…" : onThisMachine() ? "更新の確認の状態を読めませんでした。" : `新しい版とお知らせは、${SHORT_NAME} を動かしている機械の画面で見られます。`}</small></div>
+    return <section className="setup-basics" id="setup-update" aria-label={t("upd.title")}>
+      <div><span>{t("upd.title")}</span>
+        <small className="muted">{u === undefined ? t("upd.reading") : onThisMachine() ? t("upd.readFail") : t("upd.elsewhere", { name: SHORT_NAME })}</small></div>
     </section>;
   }
   const latest = u.latest;
-  const status = !u.check ? "更新の確認はオフです。"
-    : u.error ? `確かめられませんでした: ${whyText(u.error)}${u.checked_at ? `（${jst(u.checked_at)}）` : ""}。`
-    : !u.checked_at || !latest ? "まだ確かめていません。"
-    : u.newer ? `新しい版 ${latest.version} があります${latest.pub_date ? `（${latest.pub_date.slice(0, 10)} 公開）` : ""}。`
-    : u.newer === false ? "最新です。"
-    : `配っている版は ${latest.version} です。`;
+  const status = !u.check ? t("upd.st.off")
+    : u.error ? t("upd.st.error", { why: whyText(u.error), at: u.checked_at ? t("upd.st.at", { at: jst(u.checked_at) }) : "" })
+    : !u.checked_at || !latest ? t("upd.st.never")
+    : u.newer ? t("upd.st.newer", { v: latest.version, pub: latest.pub_date ? t("upd.st.pub", { d: latest.pub_date.slice(0, 10) }) : "" })
+    : u.newer === false ? t("upd.st.latest")
+    : t("upd.st.dist", { v: latest.version });
   const unread = u.announcements.filter(a => !a.read).length;
-  return <section id="setup-update" aria-label="更新とお知らせ">
-    <h2>更新とお知らせ</h2>
-    <p className="muted">今の版 {u.current ?? "番号なし（アプリから起動していないため。アプリ版では版の番号が出ます）"}{u.checked_at ? ` ・ 最後に確かめた時刻 ${jst(u.checked_at)}` : ""}</p>
+  return <section id="setup-update" aria-label={t("upd.title")}>
+    <h2>{t("upd.title")}</h2>
+    <p className="muted">{t("upd.current", { cur: u.current ?? t("upd.current.none"), checked: u.checked_at ? t("upd.current.checked", { at: jst(u.checked_at) }) : "" })}</p>
     <p className={u.error ? "muted" : undefined}>{status}
-      {u.newer && latest?.download_page && <> <a href={latest.download_page} target="_blank" rel="noopener noreferrer">ダウンロードのページを開く</a></>}
+      {u.newer && latest?.download_page && <> <a href={latest.download_page} target="_blank" rel="noopener noreferrer">{t("upd.download")}</a></>}
     </p>
-    {u.newer && latest?.download_page && <p className="muted">ページは招待のメールアドレスで入ります。入れるときは、新しいインストーラを動かします。</p>}
-    {latest?.notes && <details><summary>{latest.version} で変わったこと</summary><p className="update-text">{latest.notes}</p></details>}
+    {u.newer && latest?.download_page && <p className="muted">{t("upd.download.note")}</p>}
+    {latest?.notes && <details><summary>{t("upd.notes", { v: latest.version })}</summary><p className="update-text">{latest.notes}</p></details>}
     <div className="setup-actions">
-      <label className="update-switch"><input type="checkbox" checked={u.check} disabled={busy} onChange={e => act(() => updatesApi.settings(e.target.checked))} />更新の確認（起動したときと、1日1回）</label>
-      <button type="button" className="secondary" disabled={busy || !u.check} onClick={() => act(updatesApi.check)}>今すぐ確かめる</button>
+      <label className="update-switch"><input type="checkbox" checked={u.check} disabled={busy} onChange={e => act(() => updatesApi.settings(e.target.checked))} />{t("upd.switch")}</label>
+      <button type="button" className="secondary" disabled={busy || !u.check} onClick={() => act(updatesApi.check)}>{t("upd.checkNow")}</button>
     </div>
-    <details><summary>確認のときに送られるもの</summary>
-      <p className="muted">更新の確認のときだけ、配る場所（{u.place}）へ接続します。{u.sends}。データ・使い方の記録も送りません。オフにすると、この接続はしません（新しい版とお知らせも届きません。新しい版は、配るページから手で落として入れられます）。</p>
+    <details><summary>{t("upd.sent.summary")}</summary>
+      <p className="muted">{t("upd.sent.body", { place: u.place, sends: u.sends })}</p>
     </details>
     {error && <p role="alert">{error}</p>}
-    <h3>お知らせ{u.announcements.length ? `（${u.announcements.length}件、読んでいないもの ${unread}件）` : ""}</h3>
-    {u.announcements.length === 0 ? <p className="muted">お知らせはありません。</p>
+    <h3>{t("upd.notices", { count: u.announcements.length ? t("upd.notices.count", { n: u.announcements.length, u: unread }) : "" })}</h3>
+    {u.announcements.length === 0 ? <p className="muted">{t("upd.notices.none")}</p>
       : <ul className="update-list">{[...u.announcements].sort((a, b) => b.date.localeCompare(a.date)).map(a => <li key={a.id}>
-        <span className="muted">{a.date}</span>{a.level === "important" && <strong> 重要</strong>}
+        <span className="muted">{a.date}</span>{a.level === "important" && <strong>{t("upd.important")}</strong>}
         <p className="update-text">{a.text}</p>
-        {!a.read && <button type="button" className="link-button" disabled={busy} onClick={() => act(() => updatesApi.read(a.id))}>読んだ</button>}
+        {!a.read && <button type="button" className="link-button" disabled={busy} onClick={() => act(() => updatesApi.read(a.id))}>{t("upd.read")}</button>}
       </li>)}</ul>}
   </section>;
 }

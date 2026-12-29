@@ -5,6 +5,7 @@ import { SyntheticContext } from "./showcase";
 import { autoOf, holdFromOf } from "./FxVaryRunner";
 
 afterEach(() => vi.unstubAllGlobals());
+const setLang2 = () => import("./i18n").then(m => m.setLang("ja"));
 
 const VARY = "値を振る（規則の数を動かして、良い所と効く数を探す）";
 /** Opens 値を振る and takes the grid (おまかせ is the default). */
@@ -32,6 +33,20 @@ it("takes the AI's conditions, runs once with them, and tells the conditions it 
   expect(screen.getByLabelText("期間の始まり")).toHaveValue("2024-01-01");
   expect(told.at(-1)).toEqual({ from: "2024-01-01", to: "2024-03-01", slippage_bps: 2 });
   await screen.findByRole("alert");
+});
+
+it("says the last day the trial judges entries on (the end of the period is not included; a trade entered is followed to its exit), in both languages, and follows the date typed", async () => {
+  const { setLang } = await import("./i18n");
+  vi.stubGlobal("fetch", vi.fn(async () => new Response("{}", { status: 400, headers: { "content-type": "application/json" } })));
+  try {
+    const { container } = render(<FxTrialRunner strategy={{ id: "s1", version: 1 }} />);
+    fireEvent.change(screen.getByLabelText("期間の終わり"), { target: { value: "2026-12-29" } });
+    expect(screen.getByText("新規に建てる判断は2026-12-28の足まで。建てた取引はその後も決済まで追います。")).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("期間の終わり"), { target: { value: "2027-01-01" } });
+    expect(screen.getByText("新規に建てる判断は2026-12-31の足まで。建てた取引はその後も決済まで追います。")).toBeInTheDocument();
+    await act(async () => { setLang("en"); });
+    expect(container.textContent).toContain("New entries are judged on bars up to 2026-12-31. A trade that was entered is followed to its exit after that.");
+  } finally { await setLang2(); }
 });
 
 it("says in plain words that the demo has no FX bars, not the Service's code", async () => {

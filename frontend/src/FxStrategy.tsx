@@ -7,6 +7,7 @@ import { cryptoCosts, timeText, type Change, type Described } from "./fxVaryRun"
 import { HOURS_EXAMPLES, exampleFor, hoursText, readHours, type FxHours } from "./fxHours";
 import type { TrialAsk, TrialConditions } from "./screenBridge";
 import { Term } from "./Term";
+import { t, useLang } from "./i18n";
 import { useSynthetic } from "./showcase";
 
 /** An FX Strategy's script starts with `market(fx, …)` (strategy.md 2.2b); comments and blank lines may come before it. */
@@ -124,6 +125,9 @@ export function FxTrialRunner({ strategy, pairless, rules, varyRules, blocked, r
 }) {
   const [from, setFrom] = useState(yearAgo);
   const [to, setTo] = useState(() => isoDay(new Date()));
+  useLang();
+  // The end of the period is not read (the first day after it): what the trial reads is the bars up to the day before it.
+  const lastDay = /^\d{4}-\d{2}-\d{2}$/.test(to) ? new Date(Date.parse(`${to}T00:00:00Z`) - 86_400_000).toISOString().slice(0, 10) : undefined;
   const [slippage, setSlippage] = useState("0");
   // A crypto symbol's assumed spread and carry: empty until typed (the result depends on both; nothing is assumed for the person).
   const [spread, setSpread] = useState("");
@@ -264,6 +268,7 @@ export function FxTrialRunner({ strategy, pairless, rules, varyRules, blocked, r
       </select></label>}
       <label>期間の始まり<input type="date" aria-label="期間の始まり" data-period-from="" value={from} onChange={e => { periodWritten.current = true; setFrom(e.target.value); }} /></label>
       <label>期間の終わり（含まない）<input type="date" aria-label="期間の終わり" value={to} onChange={e => { periodWritten.current = true; setTo(e.target.value); }} /></label>
+      {lastDay && <p className="muted fx-trial-end">{t("fxt.periodEnd", { day: lastDay })}</p>}
       {heldDays && heldDays.pair === heldPair && <p className="muted fx-trial-held">{pairText(heldDays.pair)} の足は {heldDays.first} 〜 {heldDays.last} にあります。</p>}
       <label>slippage<Term name="スリッページ" />（bps）<input type="number" inputMode="decimal" min={0} max={1000} step="0.1" aria-label="slippage（bps）" value={slippage} onChange={e => setSlippage(e.target.value)} /></label>
       {crypto && <>

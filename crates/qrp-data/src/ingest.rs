@@ -18,9 +18,10 @@ use crate::error::{Error, Rejection, Result};
 use crate::relation::{
     Calendar, CalendarColumns, Classification, ClassificationRow, CryptoBar, CryptoBarM1,
     DailyAdjustment, DailyMarket, DailyValuation, DelistingFetch, DelistingFetches,
-    DelistingNotices, FX_MINUTE_MICROS, Fins, FxBar, FxBarM1, FxUsdjpy, IndexBars, IndexTopix,
-    MarginAlert, MarginInterest, Relation, ShortPositions, ShortRatio, SourceNullOhlc,
-    SupervisionEvents, crypto_symbol_code, fx_pair_code, instruments_batch, instruments_schema,
+    DelistingNotices, FX_FIRST_REGISTERED_CODE, FX_MINUTE_MICROS, Fins, FxBar, FxBarM1,
+    FxInstrument, FxInstrumentRegistry, FxUsdjpy, IndexBars, IndexTopix, MarginAlert,
+    MarginInterest, Relation, ShortPositions, ShortRatio, SourceNullOhlc, SupervisionEvents,
+    crypto_symbol_code, fx_pair_code, instruments_batch, instruments_schema,
 };
 use crate::store::{
     DataPlane, FORMAT, Manifest, OLDEST_UPGRADABLE_FORMAT, SEALED_FORMAT, Segment, SegmentFile,
@@ -87,6 +88,7 @@ pub struct Ingest<'a> {
     calendar: Staged<Calendar>,
     fx_usdjpy: Staged<FxUsdjpy>,
     fx_bar_m1: Staged<FxBarM1>,
+    fx_instrument: Staged<FxInstrumentRegistry>,
     crypto_bar_m1: Staged<CryptoBarM1>,
     daily_valuation: Staged<DailyValuation>,
     index_topix: Staged<IndexTopix>,
@@ -195,6 +197,7 @@ impl<'a> Ingest<'a> {
             calendar: Vec::new(),
             fx_usdjpy: Vec::new(),
             fx_bar_m1: Vec::new(),
+            fx_instrument: Vec::new(),
             crypto_bar_m1: Vec::new(),
             daily_valuation: Vec::new(),
             index_topix: Vec::new(),
@@ -692,6 +695,119 @@ impl<'a> Ingest<'a> {
     /// the row is replaced and the change log records it.
     pub fn add_fx_bars(&mut self, pair: &str, bars: &[FxBar]) -> Result<FxBarsStaged> {
         let pair = fx_pair_code(pair).ok_or(Rejection::FxUnknownPair)?;
+        self.stage_fx_bars(pair, bars)
+    }
+
+    /// The pairs registered so far: the published ones and those staged in this ingest.
+    fn registered_fx(&self) -> Vec<(u32, FxInstrument)> {
+        let mut all = self.base.fx_instruments();
+        all.extend(
+            self.fx_instrument
+                .iter()
+                .filter_map(|((_, code), row)| row.as_ref().map(|row| (*code, row.clone()))),
+        );
+        all
+    }
+
+    /// Registers the pair `spec` a provider declared, and gives its code (旧Issue 2223,
+    /// prototype). The code is the next of the registry from [`FX_FIRST_REGISTERED_CODE`], by
+    /// the order of registering; the same (provider, key) always has the same code. The
+    /// same declaration again changes nothing; a declaration of a known (provider, key)
+    /// whose digits, tick, pip, currencies or synthetic mark differ is refused
+    /// (`FX_INSTRUMENT_CONFLICT`), as is a spec whose parts are not whole
+    /// (`FX_INSTRUMENT_INVALID`): the key (`A-Z 0-9 _`, 1 to 16), the provider (`a-z 0-9 -`),
+    /// a tick that is a multiple of 10^-digits, a pip that is a multiple of the tick. A
+    /// synthetic pair never takes the name of the table's real pairs.
+    pub fn register_fx_instrument(&mut self, today: Date, spec: &FxInstrument) -> Result<u32> {
+        let key_ok = !spec.key.is_empty()
+            && spec.key.len() <= 16
+            && spec
+                .key
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
+        let provider_ok = !spec.provider.is_empty()
+            && spec
+                .provider
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+        let steps = (|| {
+            let digits = i32::try_from(spec.price_digits).ok().filter(|d| *d <= 12)?;
+            let unit = 10f64.powi(-digits);
+            let tick: f64 = spec.tick.parse().ok().filter(|t: &f64| *t > 0.0)?;
+            let pip: f64 = spec.pip.parse().ok().filter(|p: &f64| *p > 0.0)?;
+            let whole = |value: f64, of: f64| ((value / of) - (value / of).round()).abs() < 1e-9;
+            (whole(tick, unit) && whole(pip, tick)).then_some(())
+        })();
+        let table_name = fx_pair_code(&spec.key).is_some();
+        if !(key_ok && provider_ok && steps.is_some() && !(spec.synthetic && table_name)) {
+            return Err(Rejection::FxInstrumentInvalid.into());
+        }
+        let known = self.registered_fx();
+        if let Some((code, held)) = known
+            .iter()
+            .find(|(_, row)| row.provider == spec.provider && row.key == spec.key)
+        {
+            return if held == spec {
+                Ok(*code)
+            } else {
+                Err(Rejection::FxInstrumentConflict.into())
+            };
+        }
+        // Past the registry's last code and past any code the published bars hold, so that
+        // rows left of a pair whose registration is gone are never read as a new pair.
+        let code = known
+            .iter()
+            .map(|(code, _)| *code + 1)
+            .chain(self.base.fx_highest_code().map(|code| code + 1))
+            .max()
+            .unwrap_or(FX_FIRST_REGISTERED_CODE)
+            .max(FX_FIRST_REGISTERED_CODE);
+        self.fx_instrument
+            .push(((today.0, code), Some(spec.clone())));
+        Ok(code)
+    }
+
+    /// Registers every pair of one declaration, in the order of their (provider, key), whatever
+    /// order the declaration lists them in: the same declaration on the same Data Plane gets
+    /// the same codes, and a declaration is taken whole or not at all (one spec refused
+    /// leaves nothing registered). The codes, in the order given.
+    pub fn register_fx_instruments(
+        &mut self,
+        today: Date,
+        specs: &[FxInstrument],
+    ) -> Result<Vec<u32>> {
+        let staged = self.fx_instrument.len();
+        let mut order: Vec<usize> = (0..specs.len()).collect();
+        order.sort_by(|a, b| {
+            (&specs[*a].provider, &specs[*a].key).cmp(&(&specs[*b].provider, &specs[*b].key))
+        });
+        let mut codes = vec![0; specs.len()];
+        for at in order {
+            match self.register_fx_instrument(today, &specs[at]) {
+                Ok(code) => codes[at] = code,
+                Err(e) => {
+                    self.fx_instrument.truncate(staged);
+                    return Err(e);
+                }
+            }
+        }
+        Ok(codes)
+    }
+
+    /// [`Ingest::add_fx_bars`] of a registered pair, by its key (`key`, or `provider:key`).
+    pub fn add_fx_bars_registered(&mut self, pair: &str, bars: &[FxBar]) -> Result<FxBarsStaged> {
+        let known = self.registered_fx();
+        let mut found = known
+            .iter()
+            .filter(|(_, row)| row.key == pair || format!("{}:{}", row.provider, row.key) == pair);
+        let code = match (found.next(), found.next()) {
+            (Some((code, _)), None) => *code,
+            _ => return Err(Rejection::FxUnknownPair.into()),
+        };
+        self.stage_fx_bars(code, bars)
+    }
+
+    fn stage_fx_bars(&mut self, pair: u32, bars: &[FxBar]) -> Result<FxBarsStaged> {
         let mut seen = HashSet::with_capacity(bars.len());
         let mut crossed = 0;
         for bar in bars {
@@ -829,6 +945,11 @@ impl<'a> Ingest<'a> {
         let fx_changed =
             publish.merge::<FxBarM1>(base, mem::take(&mut self.fx_bar_m1), segments)?;
         changed |= fx_changed;
+        changed |= publish.merge::<FxInstrumentRegistry>(
+            base,
+            mem::take(&mut self.fx_instrument),
+            segments,
+        )?;
         changed |=
             publish.merge::<CryptoBarM1>(base, mem::take(&mut self.crypto_bar_m1), segments)?;
         changed |= publish.merge::<DailyValuation>(
@@ -1627,6 +1748,7 @@ impl Publish<'_> {
         // (`fx_bar_m1` and `crypto_bar_m1` are read by no evaluation of the equities, and
         // their days are UTC days, not sessions.)
         if R::NAME == FxBarM1::NAME
+            || R::NAME == FxInstrumentRegistry::NAME
             || R::NAME == CryptoBarM1::NAME
             || R::NAME == DelistingNotices::NAME
             || R::NAME == DelistingFetches::NAME

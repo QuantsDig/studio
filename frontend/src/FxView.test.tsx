@@ -1,6 +1,6 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
-import FxView, { fxSecondBarsNote, clampSpan, paramFrom, secondsEnd, zoomAtLatest } from "./FxView";
+import FxView, { MarkKey, fxSecondBarsNote, clampSpan, paramFrom, secondsEnd, zoomAtLatest } from "./FxView";
 import { DAY, MINI_LEAST, MINUTE, faintOf, midOf, miniSpan, spreadFaint, type Kept } from "./fxViewLogic";
 import { resetScreenBridge, runScreenAction } from "./screenBridge";
 import { ShowcaseContext, SyntheticContext } from "./showcase";
@@ -172,6 +172,8 @@ it("lists every pair with its numbers, sorts them, and opens the picked pair on 
   expect(within(pick).getAllByRole("option").map(o => o.textContent)).toEqual(["なし", "EMAの交差（5分）", "形の売買（1時間・全ペア）"]);
   fireEvent.change(pick, { target: { value: "s50" } });
   expect(await screen.findByText(/EMAの交差（5分で判断）: 直近1年の取引12回/)).toBeInTheDocument();
+  // The line says the day the trial's entries are judged up to (a trade entered is followed to its exit after it): the edit screen says the same of its own, so the two counts can be compared.
+  expect(screen.getByText(/直近1年の取引12回。新規に建てる判断は\d{4}-\d{2}-\d{2}の足までで、建てた取引はその後も決済まで追います。/)).toBeInTheDocument();
   // The totals line, numbers only (no trade came back here).
   expect(screen.getByLabelText("試算の合計").textContent).toBe("直近1年: 決済した取引なし表示中の範囲: 決済した取引なし（slippage 0、建てた時刻で数えます）");
   expect(asked.find(u => u.startsWith("trial"))).toContain('"kind":"fx_trial","strategy":{"id":"s50","version":2}');
@@ -1393,7 +1395,7 @@ it("reads in English: the list, the chart's tools, the Strategy laid over and th
   await within(pick).findByRole("option", { name: "EMAの交差 (5m)" });
   expect(within(pick).getAllByRole("option").map(o => o.textContent)).toEqual(["None", "EMAの交差 (5m)", "形の売買 (1h, all pairs)"]);
   fireEvent.change(pick, { target: { value: "s50" } });
-  expect(await screen.findByText(/judged on 5m bars\): 12 trades in the last year\. The marks are backtested with slippage/)).toBeInTheDocument();
+  expect(await screen.findByText(/judged on 5m bars\): 12 trades in the last year\. New entries are judged on bars up to \d{4}-\d{2}-\d{2}; a trade that was entered is followed to its exit after that\. The marks are backtested with slippage/)).toBeInTheDocument();
   expect(screen.getByLabelText("Backtest totals").textContent).toBe("Last year: No closed tradesIn view: No closed trades(slippage 0; counted by entry time)");
   fireEvent.click(within(table).getByRole("button", { name: "EUR/JPY" }));
   expect(screen.getByText(/There are no bars for EUR\/JPY yet\./)).toBeInTheDocument();
@@ -1452,4 +1454,34 @@ it("widens the span the small charts of 並べる read to an hour while the larg
   expect(miniSpan(true, to - 5 * 60 * MINUTE, to)).toEqual({ from: to - 5 * 60 * MINUTE, to });
   // Not seconds: the large chart's own span.
   expect(miniSpan(false, to - 3 * MINUTE, to)).toEqual({ from: to - 3 * MINUTE, to });
+});
+
+it("keeps the line of the mark key's place once it has been shown, when nothing is drawn (the chart moved to the past), so the chart under it does not move", () => {
+  const none = { live: false, trades: false, calls: false, shapes: false, top: false, pick: false };
+  const { container, rerender } = render(<MarkKey {...none} />);
+  // Never shown: no place is taken (a chart that never had marks has no gap above it).
+  expect(container.firstChild).toBeNull();
+  rerender(<MarkKey {...none} live />);
+  expect(container.querySelector("details.fx-mark-key")).not.toBeNull();
+  // Moved to the past: the details go, an empty line of the same place stays, and it is not announced.
+  rerender(<MarkKey {...none} />);
+  expect(container.querySelector("details")).toBeNull();
+  expect(container.querySelector(".fx-mark-key-room")).toHaveAttribute("aria-hidden", "true");
+  expect(container.textContent).toBe("");
+  // Moved back: the key comes again in the same place.
+  rerender(<MarkKey {...none} live />);
+  expect(container.querySelector(".fx-mark-key-room")).toBeNull();
+  expect(container.querySelector("details.fx-mark-key")).not.toBeNull();
+});
+
+it("brings an opened mark key back opened after the chart has been to the past", () => {
+  const none = { live: false, trades: false, calls: false, shapes: false, top: false, pick: false };
+  const { container, rerender } = render(<MarkKey {...none} live />);
+  const details = () => container.querySelector("details") as HTMLDetailsElement;
+  details().open = true;
+  fireEvent(details(), new Event("toggle"));
+  rerender(<MarkKey {...none} />);
+  expect(container.querySelector("details")).toBeNull();
+  rerender(<MarkKey {...none} live />);
+  expect(details().open).toBe(true);
 });

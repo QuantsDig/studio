@@ -56,7 +56,7 @@ QRPは日本株日足の実データで仮説を検証する研究基盤であ�
 - 為替の合図の判断が開いたまま持つ view（`qrp_cli::fx_watch` の `VIEW`）は2つまで（Service の data root の分と、架空のペアの置き場の分。持つのは manifest で、足は map したファイル。3分読まれなければ手放す）。
 - 区切りごとの為替の式の計算が区切りの間で使い回す列（`qrp_dsl::with_buffers_kept`）は、スレッドごとに「区切りの幅 × 1セル × 2 ×（式の数＋4）」バイトまでで、その通りの組の計算が終われば手放す（`docs/spec/qql.md` 2.11c）。
 - 為替の式の組み立てたプログラムの置き場（`qrp_qql::fx_search::Compiled`）は 64MiB まで（ソースとプログラムのおよそのバイト数で数え、超えたら全部手放す。`docs/spec/qql.md` 2.11c）。
-- 上記は手元のscript（`scripts/check.sh`。資源上限のgateは `cargo nextest run` に含まれる）で自動計測し、失敗したらmergeしない。GitHubのCIはWindowsだけで、手動で起動したときだけ走る（ユーザー決定 2026-10-27・10-28）。例外: 週1回のメモリの検査（workflow `memory`、verification.md 1.1、ユーザー指示 2026-11-25）。ほかに、手動で起動する Linux の workflow `proofs`（Lean の証明の検査、verification.md 1.2、ユーザー指示 2026-11-27）がある。mergeの条件ではない。Windowsだけのコード・Windowsのdist・desktop/ を変えたら、mergeの前に手動で1回流す。速度の目標は未決であり、数値を勝手に決めない。
+- 上記は手元のscript（`scripts/check.sh`。資源上限のgateは `cargo nextest run` に含まれる）で自動計測し、失敗したらmergeしない。GitHubのCIはWindowsだけで、手動で起動したときだけ走る（ユーザー決定 2026-10-27・10-28）。例外: 手動で起動するメモリの検査（workflow `memory`、verification.md 1.1、ユーザー指示 2026-11-25）。ほかに、手動で起動する Linux の workflow `proofs`（Lean の証明の検査、verification.md 1.2、ユーザー指示 2026-11-27）がある。mergeの条件ではない。Windowsだけのコード・Windowsのdist・desktop/ を変えたら、mergeの前に手動で1回流す。速度の目標は未決であり、数値を勝手に決めない。
 
 ## 7. 完了は利用可能性で判断する
 

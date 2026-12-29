@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { ApiError, fxFollowApi, fxTicksApi, fxViewApi, jst, type FxTickCapture } from "./api";
+import { keyOf, plural, t as say, useT, type MessageKey } from "./i18n";
 
 /** The pairs offered first (the Service's own when none are named). */
 const FIRST = ["USD_JPY", "EUR_JPY", "GBP_JPY"];
@@ -11,17 +12,21 @@ export function sizeText(bytes: number): string {
   if (mb >= 1_000) return `${(mb / 1_000).toFixed(1)} GB`;
   return mb < 10 ? `${mb.toFixed(1)} MB` : `${Math.round(mb).toLocaleString()} MB`;
 }
-const WHY: Record<string, string> = {
-  UNTIL: "決めた日数を過ぎました", FULL: "今日の分だけで上限に届きました", STOPPED: "止めました",
-  WRITE_FAILED: "ファイルに書けず止めました（原因を除けば、また始められます）", BEHIND: "書き込みが追いつかず止めました",
+export const WHY: Record<string, MessageKey> = {
+  UNTIL: keyOf("tick.why.until"), FULL: keyOf("tick.why.full"), STOPPED: keyOf("tick.why.stopped"),
+  WRITE_FAILED: keyOf("tick.why.writeFailed"), BEHIND: keyOf("tick.why.behind"),
 };
 
 /** The state in one line: going, ended (and why), or never started. */
 export function stateText(c: FxTickCapture): string {
-  const pairs = (c.pairs ?? []).map(pairText).join("・");
-  if (c.capturing) return `書き留めています: ${pairs}・${at(c.started)} から`;
-  if (c.started !== null) return `止まっています（${WHY[c.stopped ?? ""] ?? c.stopped ?? "—"}・${at(c.stopped_at)}）。前の回: ${pairs}・${at(c.started)} から`;
-  return "書き留めていません";
+  return captureText(c, (c.pairs ?? []).map(pairText).join(say("fol.sep")));
+}
+
+/** The words of a capture's state for the pairs or symbols already written (the crypto's trades say the same). */
+export function captureText(c: FxTickCapture, pairs: string): string {
+  if (c.capturing) return say("tick.state.going", { pairs, since: at(c.started) });
+  if (c.started !== null) return say("tick.state.stopped", { why: WHY[c.stopped ?? ""] ? say(WHY[c.stopped ?? ""]) : c.stopped ?? "—", at: at(c.stopped_at), pairs, since: at(c.started) });
+  return say("tick.state.never");
 }
 
 /**
@@ -31,6 +36,7 @@ export function stateText(c: FxTickCapture): string {
  * stopped by the person at this machine's screen only.
  */
 export default function FxTicksPanel() {
+  const t = useT();
   const [capture, setCapture] = useState<FxTickCapture>();
   const [state, setState] = useState<"loading" | "lan" | "off" | "error" | "ready">("loading");
   const [error, setError] = useState("");
@@ -64,21 +70,21 @@ export default function FxTicksPanel() {
     finally { setSaving(false); }
   };
   const most = capture?.max_pairs ?? 3;
-  return <section className="setup-basics" id="setup-fx-ticks" aria-label="遅れの計測">
+  return <section className="setup-basics" id="setup-fx-ticks" aria-label={t("tick.label")}>
     <div>
-      <span>遅れの計測（ティックの書き留め・任意・{most}ペアまで） {state === "ready" && capture && <strong>{capture.capturing ? `${(capture.pairs ?? []).length}ペア` : "止めています"}</strong>}</span>
-      {state === "loading" && <small className="muted">読込中…</small>}
-      {state === "lan" && <small className="muted">この設定は、自宅LANの端末からは見られません（この機械の画面か、Tailscale 経由で開いた画面で見て変えられます）。</small>}
-      {state === "off" && <small className="muted">この起動の Service には、ティックの書き留めがありません。</small>}
-      {state === "error" && <p role="alert">読めませんでした: {error}</p>}
+      <span>{t("tick.title", { most })}{state === "ready" && capture && <strong>{capture.capturing ? plural((capture.pairs ?? []).length, { one: t("tick.pairs.one", { n: (capture.pairs ?? []).length }), other: t("tick.pairs.other", { n: (capture.pairs ?? []).length }) }) : t("tick.stoppedNow")}</strong>}</span>
+      {state === "loading" && <small className="muted">{t("setup.loading")}</small>}
+      {state === "lan" && <small className="muted">{t("fol.lan")}</small>}
+      {state === "off" && <small className="muted">{t("tick.off")}</small>}
+      {state === "error" && <p role="alert">{t("fol.readFail", { error })}</p>}
       {state === "ready" && capture && <>
         <small>{stateText(capture)}</small>
-        <small className="muted" title={`${capture.bytes.toLocaleString()} bytes`}>ファイルの合計: {sizeText(capture.bytes)} / 上限 {sizeText(capture.max_bytes)}・{capture.max_days}日分を残します</small>
-        {capture.pruned && <small className="muted">古い日を消しました: {capture.pruned.files}ファイル・{sizeText(capture.pruned.bytes)}（{at(capture.pruned.at)}）</small>}
-        <small className="muted">選んだペアの BID・ASK が変わるたびに（変わらなくても10秒ごとに）書き留め、「見てから注文が届くまでに値がどれだけ動くか」（注文が何秒遅れると、値がどれだけ不利に動くか）を測ります。注文は出しません。初めは止まっています。止めるまで続け、日付（UTC）が変わるたびに {capture.max_days}日より古い日のファイルと、上限を超えた分を古い日から消します。</small>
+        <small className="muted" title={`${capture.bytes.toLocaleString()} bytes`}>{t("tick.size", { size: sizeText(capture.bytes), max: sizeText(capture.max_bytes), days: capture.max_days })}</small>
+        {capture.pruned && <small className="muted">{t("tick.pruned", { files: capture.pruned.files, size: sizeText(capture.pruned.bytes), at: at(capture.pruned.at) })}</small>}
+        <small className="muted">{t("tick.about", { days: capture.max_days })}</small>
       </>}
       {draft && capture && <div className="fx-follow-edit">
-        <fieldset><legend>ペア（{most}つまで）</legend>
+        <fieldset><legend>{t("tick.legend", { most })}</legend>
           {(choices.length ? choices : FIRST).map(pair => { const on = draft.pairs.includes(pair); return <label key={pair}><input type="checkbox" checked={on} disabled={!on && draft.pairs.length >= most}
             onChange={e => setDraft({ ...draft, pairs: e.target.checked ? [...draft.pairs, pair] : draft.pairs.filter(x => x !== pair) })} /> {pairText(pair)}</label>; })}
         </fieldset>
@@ -86,10 +92,10 @@ export default function FxTicksPanel() {
       {state === "ready" && error && <p role="alert">{error}</p>}
     </div>
     {state === "ready" && capture && <div className="setup-actions">
-      {capture.capturing ? <button className="secondary" disabled={saving} onClick={() => void act(fxTicksApi.stop)}>書き留めを止める</button>
-        : !draft ? <button className="secondary" onClick={begin}>始める…</button>
-        : <><button className="secondary" onClick={() => setDraft(undefined)}>やめる</button>
-          <button disabled={saving || draft.pairs.length === 0} onClick={() => void act(() => fxTicksApi.start(draft.pairs))}>{draft.pairs.length ? `${draft.pairs.map(pairText).join("・")} を書き留める` : "ペアを選んでください"}</button></>}
+      {capture.capturing ? <button className="secondary" disabled={saving} onClick={() => void act(fxTicksApi.stop)}>{t("tick.stop")}</button>
+        : !draft ? <button className="secondary" onClick={begin}>{t("tick.start")}</button>
+        : <><button className="secondary" onClick={() => setDraft(undefined)}>{t("fol.cancel")}</button>
+          <button disabled={saving || draft.pairs.length === 0} onClick={() => void act(() => fxTicksApi.start(draft.pairs))}>{draft.pairs.length ? t("tick.write", { pairs: draft.pairs.map(pairText).join(t("fol.sep")) }) : t("tick.choose")}</button></>}
     </div>}
   </section>;
 }

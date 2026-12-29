@@ -9,7 +9,7 @@
 # the desktop app saves once at its first start (docs/spec/runtime.md 1.5).
 # Refuses a dirty working tree and an existing out-dir. Needs node and npm.
 #
-#   powershell -ExecutionPolicy Bypass -File scripts\make-dist.ps1 <out-dir> [-DirectRead] [-WithDemo] [-HandedOut] [-WithoutConnectors | -ConnectorsDir <dir>]
+#   powershell -ExecutionPolicy Bypass -File scripts\make-dist.ps1 <out-dir> [-DirectRead] [-WithDemo] [-HandedOut] [-WithoutConnectors | -ConnectorsDir <dir> [-ConnectorSources <file>]]
 #
 # -DirectRead builds the command with the older direct moomoo read of an account saved before
 # providers (the feature `direct-read`), as make-dist.sh --direct-read does. Without it the
@@ -36,7 +36,7 @@
 # A connector that is not in <dir> is built from this tree when the tree has its source (the connectors of the public part), and the
 # account part of gmo-fx alone (<dir>\provider-gmo-fx\account\, no Cargo.toml) is laid over this tree's gmo-fx in a copy under target\
 # (as make-dist.sh does); connectors.json says which (`origin: host-tree`, and `overlay`). A <dir> that holds none of them stops.
-param([Parameter(Mandatory = $true)][string]$OutDir, [switch]$DirectRead, [switch]$WithDemo, [switch]$HandedOut, [switch]$WithoutConnectors, [string]$ConnectorsDir)
+param([Parameter(Mandatory = $true)][string]$OutDir, [switch]$DirectRead, [switch]$WithDemo, [switch]$HandedOut, [switch]$WithoutConnectors, [string]$ConnectorsDir, [string]$ConnectorSources)
 $ErrorActionPreference = 'Stop'
 
 function Invoke-Native {
@@ -49,6 +49,15 @@ function Invoke-Native {
 
 $root = (git rev-parse --show-toplevel).Trim()
 if ($LASTEXITCODE -ne 0) { throw 'make-dist: not in a git checkout' }
+if ($ConnectorSources -and -not $ConnectorsDir) {
+    [Console]::Error.WriteLine('make-dist: -ConnectorSources goes with -ConnectorsDir')
+    exit 2
+}
+if ($ConnectorSources -and -not (Test-Path -LiteralPath $ConnectorSources -PathType Leaf)) {
+    [Console]::Error.WriteLine("make-dist: -ConnectorSources $ConnectorSources is not a file")
+    exit 2
+}
+if ($ConnectorSources) { $ConnectorSources = (Resolve-Path -LiteralPath $ConnectorSources).ProviderPath }
 if ($ConnectorsDir -and $WithoutConnectors) {
     [Console]::Error.WriteLine('make-dist: -ConnectorsDir and -WithoutConnectors cannot be given together')
     exit 2
@@ -302,8 +311,11 @@ if ($ConnectorsDir) {
     if ($gmoFrom -ne 'dir') { $recordArgs += @('--from-tree', "gmo-fx=$gmoSrc") }
     if ($coinFrom -ne 'dir') { $recordArgs += @('--from-tree', "gmo-coin=$gmoCoinSrc") }
     if ($gmoFrom -eq 'overlay') { $recordArgs += @('--overlay', "gmo-fx=$(Join-Path $ConnectorsDir 'provider-gmo-fx')") }
+    if ($ConnectorSources) { $recordArgs += @('--sources', $ConnectorSources) }
     Invoke-Native node $recordArgs
-    Invoke-Native node @((Join-Path $root 'scripts\dist-check.mjs'), 'check', $OutDir, '--require', 'gmo-fx,gmo-coin', '--build-id', $buildId)
+    $checkArgs = @((Join-Path $root 'scripts\dist-check.mjs'), 'check', $OutDir, '--require', 'gmo-fx,gmo-coin', '--build-id', $buildId)
+    if ($ConnectorSources) { $checkArgs += '--require-sources' }
+    Invoke-Native node $checkArgs
 }
 Write-Output "make-dist: $OutDir (build $buildId)"
 if ($notIncluded) { [Console]::Error.WriteLine("make-dist: connectors not included: $notIncluded (made with -WithoutConnectors; not for the installer)") }

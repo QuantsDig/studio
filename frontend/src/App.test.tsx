@@ -31,6 +31,9 @@ it("folds the menu behind one button on a phone: it opens, and a choice or Escap
   vi.stubGlobal("fetch", vi.fn(async () => new Response("{}", { status: 503 })));
   render(<App />);
   const nav = await screen.findByRole("navigation", { name: "メインナビゲーション" });
+  // The first draw of the menu comes before the screen settles (the Service's answer re-draws the page): wait for the settled page, so that
+  // the button pressed is the one that stays (pressed on a loaded machine in between, the press went to a menu that was drawn anew).
+  await screen.findByRole("heading", { name: "Quants Dig Studio" });
   const toggle = screen.getByRole("button", { name: "メニュー" });
   expect(toggle).toHaveAttribute("aria-expanded", "false");
   expect(toggle).toHaveAttribute("aria-controls", nav.id);

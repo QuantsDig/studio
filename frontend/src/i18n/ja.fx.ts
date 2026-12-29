@@ -89,5 +89,6 @@ export const jaFx = {
   "cry.sums.shown": "表示中の範囲",
   "cry.sums.cut": "数えていません（印は新しい{n}回、{at} 建てからで、この範囲はその前を含みます）",
   "cry.sums.row": "{label}: {value}",
+  "fxt.periodEnd": "新規に建てる判断は{day}の足まで。建てた取引はその後も決済まで追います。",
   "fxv.src.mixed": "値は、実在のペアはGMOコインの足、{pairs} は合成データの足です（作った値で、実在の相場ではありません）。",
 } as const;

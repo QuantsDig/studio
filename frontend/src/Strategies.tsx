@@ -809,10 +809,11 @@ function StrategyEditor({ base, copyOf, sample }: { base?: { strategyId: string;
   // An FX script (strategy.md 2.2b): its trial is fx_trial, and the Japanese stocks' helpers (types, markets, price band, 銘柄別の確認) are left out.
   const fx = analysis?.market === "fx" || isFxScript(fields.script);
   const nothingToSave = Boolean(base) && !changed;
-  const canSave = !blocked && Boolean(naming.name.trim()) && !naming.name.includes("\n") && !nothingToSave;
+  // The public demo saves nothing (the save bar says so): the AI is told the same, not that the person may save.
+  const canSave = !publicDemo && !blocked && Boolean(naming.name.trim()) && !naming.name.includes("\n") && !nothingToSave;
   saving.current = {
     can: canSave,
-    why: canSave ? undefined : !blocked && !naming.name.trim() ? t("strat.why.needName") : !blocked && nothingToSave ? t("strat.why.nothing") : blocked,
+    why: canSave ? undefined : publicDemo ? t("strat.demoNoSave") : !blocked && !naming.name.trim() ? t("strat.why.needName") : !blocked && nothingToSave ? t("strat.why.nothing") : blocked,
     // The AI's save opens the same confirmation as the save bar: saved only when the person ticks it and presses 保存 (2026-11-01).
     open: () => { opener.current = null; setConfirmed(false); setSaveError(""); goTo("trial"); setConfirming(true); },
   };

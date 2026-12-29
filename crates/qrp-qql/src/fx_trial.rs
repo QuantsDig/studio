@@ -3782,13 +3782,15 @@ fn extremes(quotes: &[Cells<'_, f64>; 4], t: &Trade, pip: f64) -> Option<Excursi
     each_piece(quotes, from, to, |bar, [open, high, low]| {
         let first_bar = bar - from + 1;
         for (i, ((&a, &b), &c)) in open.iter().zip(high).zip(low).enumerate() {
-            for price in [a, b, c] {
-                if price > hi {
-                    (hi, hi_bar) = (price, first_bar + i);
-                }
-                if price < lo {
-                    (lo, lo_bar) = (price, first_bar + i);
-                }
+            // The highest and the lowest of the bar's three prices (a missing one is passed by `max` and `min`),
+            // so that each bar asks the two kept values once, not once for each price: the bar is the first with a
+            // price beyond them either way.
+            let (up, down) = (a.max(b).max(c), a.min(b).min(c));
+            if up > hi {
+                (hi, hi_bar) = (up, first_bar + i);
+            }
+            if down < lo {
+                (lo, lo_bar) = (down, first_bar + i);
             }
         }
         true
@@ -4415,12 +4417,25 @@ fn signals_of<'a>(rules: &Option<Rules>, columns: &'a [BarColumn]) -> Option<Sig
     signals_over(rules, columns, 1, None, None)
 }
 
+/// Whether a rule that moves its stop while the position is held (`stop_trail`, `stop_breakeven`) leaves the entry
+/// and the exit as signs. Not on aarch64: measured on an Apple M1 (旧Issue 2280, the same answers), such a sweep is
+/// 6 to 8% slower from signs than from columns of cells (the held bars read a sign each, no stretch is passed), and
+/// 1 to 2% over the columns of cells. On x86-64 it is 0.87 (Linux) and 0.82 (Windows) of the time of the columns of
+/// cells. Which of the two roads is taken does not change the answer (`tests/fx_sweep_packed.rs`).
+const PACK_MOVING_STOPS: bool = !cfg!(target_arch = "aarch64");
+
+/// [`PACK_MOVING_STOPS`], for the tests.
+pub fn packs_moving_stops() -> bool {
+    PACK_MOVING_STOPS
+}
+
 /// Whether a side's rules read nothing of the columns but the entry and the exit (no level of its own made
 /// from an expression, no lots): the entry and the exit can then be left as signs ([`packed_signals_of`]).
 fn packable(rules: &Option<Rules>) -> bool {
     let fixed = |level: Option<Level>| !matches!(level, Some(Level::Expr(_)));
     rules.as_ref().is_none_or(|rules| {
         rules.lots.is_none()
+            && (PACK_MOVING_STOPS || (rules.trail.is_none() && rules.breakeven.is_none()))
             && [
                 rules.stop,
                 rules.take,
@@ -8683,7 +8698,7 @@ mod tests {
         };
         let chance = |x: usize, percent: usize| x % 100 < percent;
         let text = |x: f64| -> f64 { format!("{x:.5}").parse().unwrap() };
-        let (mut packed_rounds, mut trades) = (0, 0);
+        let (mut packed_rounds, mut trades, mut breakevens) = (0, 0, 0);
         for round in 0..1500 {
             let n = 30 + next() % 170;
             let mut count = 150_000_i64;
@@ -8747,6 +8762,7 @@ mod tests {
                 signals.stop = level(next(), 50, 0.004);
                 signals.take = level(next(), 40, 0.004);
                 signals.trail = level(next(), 12, 0.003);
+                signals.breakeven = level(next(), 12, 0.003);
                 signals.step = if chance(next(), 50) { 0.0 } else { 0.00002 };
                 signals.max_bars = chance(next(), 30).then(|| 2 + next() % 15);
                 plain.push(signals);
@@ -8761,6 +8777,7 @@ mod tests {
                 None,
             );
             trades += want.0.len();
+            breakevens += plain.iter().filter(|s| s.breakeven.is_some()).count();
             let Some(set) = set else { continue };
             packed_rounds += 1;
             let packed: Vec<Signals<'_>> = (0..2)
@@ -8789,6 +8806,8 @@ mod tests {
             packed_rounds > 1400 && trades > 3000,
             "{packed_rounds} {trades}"
         );
+        // A breakeven is among the rules followed (the stop moves to the entry price), as a trail is.
+        assert!(breakevens > 200, "{breakevens}");
     }
 
     /// The middle and the two ends picked out of the outcomes of a run ([`median_of`], the least and the greatest by

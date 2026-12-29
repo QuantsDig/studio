@@ -6,7 +6,8 @@ import { DslEditor, FeatureHelp, functionAt } from "./DslEditor";
 import Modal from "./Modal";
 import { Link, navigate } from "./nav";
 import "./features.css";
-import { useLang } from "./i18n";
+import { useLang, useT } from "./i18n";
+import { tn } from "./i18n/nodes";
 
 const ANALYZE_MS = 250;
 const NEW_SOURCE = "$N: 20\ninput primary s: equity_bar\nhigh = rolling_max(s.adj_close, $N)\nexport high\n";
@@ -67,15 +68,17 @@ function usePartAnalysis(source: string | undefined, delay = ANALYZE_MS) {
 
 /** The names a part hands out; one that reads the position can only be used where the position is known. */
 export function ExportList({ exports }: { exports: PartExport[] }) {
+  const t = useT();
   if (exports.length === 0) return <>—</>;
   return <ul className="part-exports">{exports.map(e => <li key={e.name}>
     <code>{e.name}</code>
-    {e.reads_position && <small>（保有を読む。exit_held・exit1〜exit4の中でだけ使えます）</small>}
-    {e.parameters.length > 0 && <small>（使う parameter: {e.parameters.map(p => `$${p}`).join("・")}）</small>}
+    {e.reads_position && <small>{t("part.reads")}</small>}
+    {e.parameters.length > 0 && <small>{t("part.usesParams", { list: e.parameters.map(p => `$${p}`).join(t("part.sep")) })}</small>}
   </li>)}</ul>;
 }
 
 function PartList() {
+  const t = useT();
   const { parts, error } = usePartList();
   const [showHidden, setShowHidden] = useState(false);
   const rows = (parts ?? []).flatMap(p => {
@@ -85,25 +88,25 @@ function PartList() {
   });
   return <div className="feature-page">
     <div className="section-heading">
-      <h1>部品</h1>
-      <button type="button" onClick={() => navigate("/parts/new")}>新しい部品</button>
+      <h1>{t("part.title")}</h1>
+      <button type="button" onClick={() => navigate("/parts/new")}>{t("part.new")}</button>
     </div>
-    <p className="muted">よく使う変数のまとまりに名前を付けて保存し、Strategyのスクリプトから <code>use</code> で呼びます。</p>
-    <section aria-label="部品の一覧">
-      <label className="feature-toggle"><input type="checkbox" checked={showHidden} onChange={e => setShowHidden(e.target.checked)} /> 非表示にした版も表示</label>
+    <p className="muted">{tn("part.lead", { use: <code>use</code> })}</p>
+    <section aria-label={t("part.list.label")}>
+      <label className="feature-toggle"><input type="checkbox" checked={showHidden} onChange={e => setShowHidden(e.target.checked)} /> {t("part.showHidden")}</label>
       {error && <p role="alert">{error}</p>}
-      {!parts && !error && <p role="status">読み込んでいます…</p>}
-      {parts && rows.length === 0 && <p>保存した部品はありません。「新しい部品」から書いてください。</p>}
+      {!parts && !error && <p role="status">{t("shell.loading")}</p>}
+      {parts && rows.length === 0 && <p>{t("part.empty")}</p>}
       {rows.length > 0 && <div className="asset-scroll"><table className="feature-list part-list">
-        <thead><tr><th>名前</th><th>説明</th><th>公開する名前</th><th>版</th></tr></thead>
+        <thead><tr><th>{t("strat.name")}</th><th>{t("strat.description")}</th><th>{t("part.col.exports")}</th><th>{t("part.col.version")}</th></tr></thead>
         <tbody>{rows.map(v => {
           const part = parts!.find(p => p.part_id === v.part_id)!;
           const latest = latestShown(part)?.version;
           return <tr key={`${v.part_id}/${v.version}`}>
-            <td><Link href={`/parts/${encodeURIComponent(v.part_id)}/${v.version}`}>{v.name}</Link>{v.hidden && <small> （非表示）</small>}</td>
+            <td><Link href={`/parts/${encodeURIComponent(v.part_id)}/${v.version}`}>{v.name}</Link>{v.hidden && <small>{t("part.hiddenMark")}</small>}</td>
             <td><ListDescription text={v.description} /></td>
             <td><ExportList exports={v.exports} /></td>
-            <td>版{v.version}{v.version === latest ? <small>（最新）</small> : latest ? <small>（最新は版{latest}）</small> : null}</td>
+            <td>{t("part.ver", { n: v.version })}{v.version === latest ? <small>{t("part.latest")}</small> : latest ? <small>{t("part.latestIs", { n: latest })}</small> : null}</td>
           </tr>;
         })}</tbody>
       </table></div>}
@@ -112,6 +115,7 @@ function PartList() {
 }
 
 function PartDetail({ partId, version }: { partId: string; version: number }) {
+  const t = useT();
   const { parts, error } = usePartList();
   const part = parts?.find(p => p.part_id === partId);
   const saved = part?.versions.find(v => v.version === version);
@@ -119,8 +123,8 @@ function PartDetail({ partId, version }: { partId: string; version: number }) {
   const [hideError, setHideError] = useState("");
   const opener = useRef<HTMLElement | null>(null);
   if (error) return <p role="alert">{error}</p>;
-  if (!parts) return <p role="status">読み込んでいます…</p>;
-  if (!part || !saved) return <section className="state"><h1>見つかりません</h1><p>指定した部品の版はありません。</p><Link href="/parts">一覧へ戻る</Link></section>;
+  if (!parts) return <p role="status">{t("shell.loading")}</p>;
+  if (!part || !saved) return <section className="state"><h1>{t("strat.notFound.title")}</h1><p>{t("part.notFound.body")}</p><Link href="/parts">{t("strat.backList")}</Link></section>;
   const latest = latestShown(part)?.version;
 
   async function hide() {
@@ -133,50 +137,51 @@ function PartDetail({ partId, version }: { partId: string; version: number }) {
   }
 
   return <div className="feature-page">
-    <p><Link href="/parts">← 一覧へ戻る</Link></p>
+    <p><Link href="/parts">{t("strat.backListArrow")}</Link></p>
     <div className="section-heading">
       <h1>{saved.name}</h1>
       <div className="feature-actions">
-        <button type="button" onClick={() => navigate(`/parts/${encodeURIComponent(partId)}/${version}/edit`)}>編集</button>
-        {!saved.hidden && <button type="button" className="secondary" onClick={e => { opener.current = e.currentTarget; setConfirming(true); }}>非表示にする</button>}
+        <button type="button" onClick={() => navigate(`/parts/${encodeURIComponent(partId)}/${version}/edit`)}>{t("strat.edit")}</button>
+        {!saved.hidden && <button type="button" className="secondary" onClick={e => { opener.current = e.currentTarget; setConfirming(true); }}>{t("part.hide")}</button>}
       </div>
     </div>
-    <section aria-label="保存した定義">
-      <label>版<select aria-label="版" value={version} onChange={e => navigate(`/parts/${encodeURIComponent(partId)}/${e.target.value}`)}>
-        {[...part.versions].reverse().map(v => <option key={v.version} value={v.version}>版{v.version}（{jst(v.saved_at)}）{v.hidden ? " 非表示" : ""}</option>)}
+    <section aria-label={t("part.def.label")}>
+      <label>{t("part.version.label")}<select aria-label={t("part.version.label")} value={version} onChange={e => navigate(`/parts/${encodeURIComponent(partId)}/${e.target.value}`)}>
+        {[...part.versions].reverse().map(v => <option key={v.version} value={v.version}>{t("part.verOption", { n: v.version, at: jst(v.saved_at) })}{v.hidden ? t("part.hiddenOpt") : ""}</option>)}
       </select></label>
-      {saved.hidden && <p className="muted">この版は一覧で非表示です。版を書いた <code>use</code> からは読めます。</p>}
+      {saved.hidden && <p className="muted">{tn("part.hidden.note", { use: <code>use</code> })}</p>}
       <dl className="feature-definition">
-        <dt>説明</dt><dd>{saved.description || "—"}</dd>
-        <dt>公開する名前</dt><dd><ExportList exports={saved.exports} /></dd>
-        <dt>スクリプトの断片</dt><dd><pre className="feature-source">{saved.source}</pre></dd>
+        <dt>{t("strat.description")}</dt><dd>{saved.description || "—"}</dd>
+        <dt>{t("part.field.exports")}</dt><dd><ExportList exports={saved.exports} /></dd>
+        <dt>{t("part.field.source")}</dt><dd><pre className="feature-source">{saved.source}</pre></dd>
       </dl>
-      <section aria-label="スクリプトから呼ぶ">
-        <h2>スクリプトから呼ぶ</h2>
+      <section aria-label={t("part.call.title")}>
+        <h2>{t("part.call.title")}</h2>
         <ul>
-          {!saved.hidden && latest === version && <li>最新の版を読む: <code>{useExample(saved, false)}</code></li>}
-          <li>この版を指定する: <code>{useExample(saved, true)}</code></li>
+          {!saved.hidden && latest === version && <li>{tn("part.call.latest", { code: <code>{useExample(saved, false)}</code> })}</li>}
+          <li>{tn("part.call.pinned", { code: <code>{useExample(saved, true)}</code> })}</li>
         </ul>
-        <p className="muted">呼んだあとは、公開する名前を <code>p.{saved.exports[0]?.name ?? "名前"}</code> のように読みます。</p>
-        <details className="strategy-field-note"><summary>説明</summary>
-          <p className="muted">入力は呼ぶ側の別名で順に、parameter は <code>名前=値</code> で渡します（省略すると、この部品に書いた値）。呼び出しは実行前に展開され、同じ変数を手で書いたスクリプトと同じ計算になります。</p>
-          <p className="muted">版を書かない呼び出しは、いつも最新の版（非表示でない版）を読みます。この部品を新しい版に保存すると、版を書いていない呼び出しを持つStrategyの動きも変わります。</p>
+        <p className="muted">{tn("part.call.after", { code: <code>p.{saved.exports[0]?.name ?? t("part.call.nameFallback")}</code> })}</p>
+        <details className="strategy-field-note"><summary>{t("setup.note")}</summary>
+          <p className="muted">{tn("part.call.how1", { pair: <code>{t("part.call.pair")}</code> })}</p>
+          <p className="muted">{t("part.call.how2")}</p>
         </details>
       </section>
     </section>
-    {confirming && <Modal title={`「${saved.name}」を非表示`} close={() => setConfirming(false)} opener={opener.current}>
-      <p>「{saved.name}」の版{version}を一覧から非表示にします。</p>
-      <details className="strategy-field-note"><summary>説明</summary><p className="muted">保存した内容は消えません（物理削除ではありません）。版を書かない呼び出しはこの版を読まなくなり、<code>@{version}</code> と書いた呼び出しは読めます。</p></details>
+    {confirming && <Modal title={t("part.hide.title", { name: saved.name })} close={() => setConfirming(false)} opener={opener.current}>
+      <p>{t("part.hide.body", { name: saved.name, n: version })}</p>
+      <details className="strategy-field-note"><summary>{t("setup.note")}</summary><p className="muted">{tn("part.hide.note", { pinned: <code>@{version}</code> })}</p></details>
       {hideError && <p role="alert">{hideError}</p>}
       <div className="feature-actions">
-        <button type="button" className="secondary" onClick={() => setConfirming(false)}>キャンセル</button>
-        <button type="button" onClick={() => void hide()}>非表示にする</button>
+        <button type="button" className="secondary" onClick={() => setConfirming(false)}>{t("strat.cancel")}</button>
+        <button type="button" onClick={() => void hide()}>{t("part.hide")}</button>
       </div>
     </Modal>}
   </div>;
 }
 
 function PartEditor({ base }: { base?: { partId: string; version: number } }) {
+  const t = useT();
   const { parts, error: listError } = usePartList();
   const saved = base ? parts?.find(p => p.part_id === base.partId)?.versions.find(v => v.version === base.version) : undefined;
   const [help, setHelp] = useState<Help>();
@@ -205,8 +210,8 @@ function PartEditor({ base }: { base?: { partId: string; version: number } }) {
   const current = usePartAnalysis(source);
   const analysis = current?.analysis;
   if (base && listError) return <p role="alert">{listError}</p>;
-  if (base && parts && !saved) return <section className="state"><h1>見つかりません</h1><p>指定した部品の版はありません。</p><Link href="/parts">一覧へ戻る</Link></section>;
-  if (source === undefined) return <p role="status">読み込んでいます…</p>;
+  if (base && parts && !saved) return <section className="state"><h1>{t("strat.notFound.title")}</h1><p>{t("part.notFound.body")}</p><Link href="/parts">{t("strat.backList")}</Link></section>;
+  if (source === undefined) return <p role="status">{t("shell.loading")}</p>;
 
   const back = base ? `/parts/${encodeURIComponent(base.partId)}/${base.version}` : "/parts";
   const nameOk = /^[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)*$/.test(name.trim()) && !name.includes("__");
@@ -229,47 +234,48 @@ function PartEditor({ base }: { base?: { partId: string; version: number } }) {
   }
 
   return <div className="feature-page">
-    <p><Link href={back}>{base ? "← 詳細へ戻る" : "← 一覧へ戻る"}</Link></p>
-    <h1>{base ? `「${saved?.name ?? ""}」を編集` : "部品を追加"}</h1>
-    <p className="muted">{base ? `版${base.version}をもとに編集します。保存すると新しい版になり、元の版は変わりません。` : "スクリプトの断片を書きます。診断と、公開する名前を確かめられます。"}</p>
+    <p><Link href={back}>{base ? t("part.back.detail") : t("strat.backListArrow")}</Link></p>
+    <h1>{base ? t("part.edit.title", { name: saved?.name ?? "" }) : t("part.add.title")}</h1>
+    <p className="muted">{base ? t("part.edit.lead", { n: base.version }) : t("part.add.lead")}</p>
     <div className="feature-workbench">
-      <section className="feature-editor" aria-label="スクリプトの断片">
-        <h2>スクリプトの断片</h2>
-        <DslEditor label="部品のスクリプト" value={source} onChange={setSource} help={help} diagnostics={analysis?.diagnostics ?? []} onCursor={setCaret} rows={10} />
-        <details className="strategy-field-note"><summary>書き方</summary>
-          <p className="muted">書けるのは、<code>$名前: 値</code>（parameter）、<code>input primary 別名: equity_bar</code>（入力）、<code>名前 = 式</code>（変数）、<code>export 名前, …</code>（公開する名前）と、<code>@comment</code> などの注記だけです。<code>entry</code>・<code>exit</code>・<code>import</code>・<code>snapshot</code>・<code>track</code>・<code>chart</code>・<code>universe</code>・<code>use</code> は書けず、部品が別の部品を呼ぶこともできません。</p>
+      <section className="feature-editor" aria-label={t("part.field.source")}>
+        <h2>{t("part.field.source")}</h2>
+        <DslEditor label={t("part.editor.script")} value={source} onChange={setSource} help={help} diagnostics={analysis?.diagnostics ?? []} onCursor={setCaret} rows={10} />
+        <details className="strategy-field-note"><summary>{t("part.howto.summary")}</summary>
+          <p className="muted">{tn("part.howto.body", { p: <code>{t("part.code.param")}</code>, i: <code>{t("part.code.input")}</code>, v: <code>{t("part.code.var")}</code>, e: <code>{t("part.code.export")}</code>, c: <code>@comment</code>,
+            kw: ["entry", "exit", "import", "snapshot", "track", "chart", "universe", "use"].flatMap((w, k) => [...(k ? [t("part.sep")] : []), <code key={w}>{w}</code>]) })}</p>
         </details>
         {current?.error && <p role="alert">{current.error}</p>}
         <div aria-live="polite" className="feature-analysis">
-          {!analysis && !current?.error && <p role="status" className="muted">解析しています…</p>}
-          {analysis && <><p>公開する名前:</p><ExportList exports={analysis.exports} />
-            {analysis.exports.length === 0 && analysis.diagnostics.length === 0 && <p className="muted">まだ公開する名前がありません。<code>export 名前</code> の行を書いてください。</p>}</>}
+          {!analysis && !current?.error && <p role="status" className="muted">{t("part.analyzing")}</p>}
+          {analysis && <><p>{t("part.exports.label")}</p><ExportList exports={analysis.exports} />
+            {analysis.exports.length === 0 && analysis.diagnostics.length === 0 && <p className="muted">{tn("part.exports.none", { code: <code>{t("part.code.exportOne")}</code> })}</p>}</>}
         </div>
-        <section className="feature-save-fields" aria-label="保存する情報">
-          <h3>保存する情報</h3>
-          <label>名前<input aria-label="名前" value={name} readOnly={Boolean(base)} onChange={e => setName(e.target.value)} /></label>
-          <p className="muted">{base ? "名前は版が変わっても同じです（スクリプトの use で呼ばれているため）。" : "スクリプトから use 名前 で呼ぶ名前です。英数字と _ で書き、数字で始めず、__ を含めません。保存したあとは変えられません。"}</p>
-          {!base && name.trim() !== "" && !nameOk && <p role="alert">名前は英数字と _ で書き、数字で始めず、__ を含めず、_ で終えません。</p>}
-          <label>説明<textarea aria-label="説明" value={description} onChange={e => setDescription(e.target.value)} /></label>
-          <button type="button" disabled={!canSave} onClick={e => { opener.current = e.currentTarget; setConfirmed(false); setSaveError(""); setConfirming(true); }}>保存内容を確認</button>
-          {!canSave && analysis && analysis.diagnostics.length === 0 && !nameOk && <p className="muted">保存には名前が必要です。</p>}
+        <section className="feature-save-fields" aria-label={t("part.save.label")}>
+          <h3>{t("part.save.label")}</h3>
+          <label>{t("strat.name")}<input aria-label={t("strat.name")} value={name} readOnly={Boolean(base)} onChange={e => setName(e.target.value)} /></label>
+          <p className="muted">{base ? t("part.name.fixed") : t("part.name.new")}</p>
+          {!base && name.trim() !== "" && !nameOk && <p role="alert">{t("part.name.bad")}</p>}
+          <label>{t("strat.description")}<textarea aria-label={t("strat.description")} value={description} onChange={e => setDescription(e.target.value)} /></label>
+          <button type="button" disabled={!canSave} onClick={e => { opener.current = e.currentTarget; setConfirmed(false); setSaveError(""); setConfirming(true); }}>{t("part.save.review")}</button>
+          {!canSave && analysis && analysis.diagnostics.length === 0 && !nameOk && <p className="muted">{t("part.save.needName")}</p>}
         </section>
       </section>
       <FeatureHelp help={help} focus={functionAt(source, caret, help)} onInsert={insert} />
     </div>
-    {confirming && <Modal title="保存内容の確認" close={() => setConfirming(false)} opener={opener.current}>
+    {confirming && <Modal title={t("part.confirm.title")} close={() => setConfirming(false)} opener={opener.current}>
       <dl className="feature-definition">
-        <dt>名前</dt><dd>{name.trim()}</dd>
-        <dt>説明</dt><dd>{description.trim() || "—"}</dd>
-        <dt>公開する名前</dt><dd><ExportList exports={analysis?.exports ?? []} /></dd>
-        <dt>スクリプトの断片</dt><dd><pre className="feature-source">{source}</pre></dd>
+        <dt>{t("strat.name")}</dt><dd>{name.trim()}</dd>
+        <dt>{t("strat.description")}</dt><dd>{description.trim() || "—"}</dd>
+        <dt>{t("part.field.exports")}</dt><dd><ExportList exports={analysis?.exports ?? []} /></dd>
+        <dt>{t("part.field.source")}</dt><dd><pre className="feature-source">{source}</pre></dd>
       </dl>
-      <p className="muted">{base ? `版${base.version}はそのまま残り、新しい版として保存します。版を書かない呼び出しは、この新しい版を読むようになります。` : "新しい部品の最初の版として保存します。"}</p>
-      <label><input type="checkbox" checked={confirmed} onChange={e => setConfirmed(e.target.checked)} /> 入力した内容を確認し、保存を承認する</label>
+      <p className="muted">{base ? t("part.confirm.keep", { n: base.version }) : t("part.confirm.first")}</p>
+      <label><input type="checkbox" checked={confirmed} onChange={e => setConfirmed(e.target.checked)} /> {t("part.confirm.check")}</label>
       {saveError && <p role="alert">{saveError}</p>}
       <div className="feature-actions">
-        <button type="button" className="secondary" onClick={() => setConfirming(false)}>キャンセル</button>
-        <button type="button" disabled={!confirmed || busy} onClick={() => void save()}>部品を保存</button>
+        <button type="button" className="secondary" onClick={() => setConfirming(false)}>{t("strat.cancel")}</button>
+        <button type="button" disabled={!confirmed || busy} onClick={() => void save()}>{t("part.confirm.submit")}</button>
       </div>
     </Modal>}
   </div>;

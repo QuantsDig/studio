@@ -1,14 +1,17 @@
 import { useEffect, useState } from "react";
+import { keyOf, plural, t as say, useT, type MessageKey } from "./i18n";
+import { tn } from "./i18n/nodes";
+import { localeOf } from "./i18n/fmt";
 import { ApiError, cryptoFollowApi, fxFollowApi, fxTicksApi, providerApi, type FxFollow, type FxFollowLast, type HistoryDataset, type HistoryPlan } from "./api";
 
 /**
  * What differs between the currency pairs' taking in (qql.md 2.9d) and the crypto symbols' (2.9i, the same form): the provider, the
  * market of its history, the Service's entry and the words.
  */
-type Kind = { provider: string; market: "FX" | "CRYPTO"; api: typeof fxFollowApi; id: string; title: string; noun: string; unit: string; from: string; off: string; stop: string };
+type Kind = { which: "fx" | "crypto"; provider: string; market: "FX" | "CRYPTO"; api: typeof fxFollowApi; id: string; title: MessageKey; noun: MessageKey; head: MessageKey; from: MessageKey; off: MessageKey; stop: MessageKey; one: MessageKey; other: MessageKey };
 const KINDS: Record<"fx" | "crypto", Kind> = {
-  fx: { provider: "gmo-fx", market: "FX", api: fxFollowApi, id: "setup-fx-follow", title: "為替の対象ペア", noun: "ペア", unit: "ペア", from: "GMO", off: "為替の取り込み", stop: "為替の取り込みを止めます" },
-  crypto: { provider: "gmo-coin", market: "CRYPTO", api: cryptoFollowApi, id: "setup-crypto-follow", title: "暗号資産の対象銘柄", noun: "銘柄", unit: "銘柄", from: "GMOコイン", off: "暗号資産の取り込み", stop: "暗号資産の取り込みを止めます" },
+  fx: { which: "fx", provider: "gmo-fx", market: "FX", api: fxFollowApi, id: "setup-fx-follow", title: keyOf("fol.fx.title"), noun: keyOf("fol.fx.noun"), head: keyOf("fol.fx.head"), from: keyOf("fol.fx.from"), off: keyOf("fol.fx.off"), stop: keyOf("fol.fx.stop"), one: keyOf("fol.fx.count.one"), other: keyOf("fol.fx.count.other") },
+  crypto: { which: "crypto", provider: "gmo-coin", market: "CRYPTO", api: cryptoFollowApi, id: "setup-crypto-follow", title: keyOf("fol.crypto.title"), noun: keyOf("fol.crypto.noun"), head: keyOf("fol.crypto.head"), from: keyOf("fol.crypto.from"), off: keyOf("fol.crypto.off"), stop: keyOf("fol.crypto.stop"), one: keyOf("fol.crypto.count.one"), other: keyOf("fol.crypto.count.other") },
 };
 /** The interval offered first when nothing is set yet (the user's choice, 2026-11-27). */
 const DEFAULT_EVERY = 15;
@@ -17,8 +20,8 @@ export const ROUND_CALLS = 600;
 const pairText = (pair: string) => pair.replace("_", "/");
 
 /** A day and a minute (JST) of a time the Service sent. */
-const dayText = (t: string) => new Date(t).toLocaleDateString("ja-JP", { timeZone: "Asia/Tokyo" });
-const minuteText = (t: string) => new Date(t).toLocaleString("ja-JP", { timeZone: "Asia/Tokyo", year: "numeric", month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" });
+const dayText = (t: string) => new Date(t).toLocaleDateString(localeOf(), { timeZone: "Asia/Tokyo" });
+const minuteText = (t: string) => new Date(t).toLocaleString(localeOf(), { timeZone: "Asia/Tokyo", year: "numeric", month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" });
 const messageOf = (e: unknown) => e instanceof Error ? e.message : String(e);
 
 /**
@@ -44,7 +47,7 @@ export async function syncTicks(added: string[], removed: string[] = []): Promis
     if (typeof c?.capturing !== "boolean") return "";
     // Stopped here when its last pair was taken off (the stop it made, at the same time): as never started.
     const emptied = !c.capturing && c.stopped === "STOPPED" && c.stopped_at !== null && c.stopped_at === emptiedAt();
-    if (!c.capturing && c.started !== null && !emptied) return added.length ? `${added.map(pairText).join("・")} の秒の足は、遅れの計測（止めています）を始めると作れます。` : "";
+    if (!c.capturing && c.started !== null && !emptied) return added.length ? say("fol.sync.stopped", { pairs: added.map(pairText).join(say("fol.sep")) }) : "";
     if (!c.capturing && !added.length) return "";
     const was = c.capturing ? c.pairs ?? [] : [];
     const dropped = was.filter(p => removed.includes(p));
@@ -52,32 +55,32 @@ export async function syncTicks(added: string[], removed: string[] = []): Promis
     const room = Math.max(0, (c.max_pairs ?? 3) - had.length);
     const take = added.filter(p => !had.includes(p)).slice(0, room);
     const left = added.filter(p => !had.includes(p) && !take.includes(p));
-    const full = left.length ? `${left.map(pairText).join("・")} は、遅れの計測が${c.max_pairs ?? 3}ペアまでのため書き留めていません（秒の足は作れません）。` : "";
+    const full = left.length ? say("fol.sync.full", { pairs: left.map(pairText).join(say("fol.sep")), max: c.max_pairs ?? 3 }) : "";
     if (!take.length && !dropped.length) return full;
     const pairs = [...had, ...take];
     const stopped = c.capturing ? await fxTicksApi.stop() : c;
     if (pairs.length) { await fxTicksApi.start(pairs); markEmptied(null); }
     else markEmptied(stopped.stopped_at);
-    const began = take.length ? `${take.map(pairText).join("・")} のレートの書き留めも始めました（秒の足のため）。` : "";
-    const ended = dropped.length ? `${dropped.map(pairText).join("・")} のレートの書き留めをやめました（書き留めたファイルは残ります）。${pairs.length ? "" : "遅れの計測は止まっています。"}` : "";
+    const began = take.length ? say("fol.sync.began", { pairs: take.map(pairText).join(say("fol.sep")) }) : "";
+    const ended = dropped.length ? say("fol.sync.ended", { pairs: dropped.map(pairText).join(say("fol.sep")), stopped: pairs.length ? "" : say("fol.sync.lagStopped") }) : "";
     return `${began}${ended}${full}`;
   } catch (e) {
     if (e instanceof ApiError && (e.status === 403 || e.status === 404)) return "";
-    return `レートの書き留めを変えられませんでした: ${messageOf(e)}`;
+    return say("fol.sync.fail", { error: messageOf(e) });
   }
 }
 
 /** Why a round was refused, in words, for the codes a person can act on; the code stays for the rest. */
-const REFUSED: Record<string, string> = {
-  PROVIDER_NOT_APPROVED: "{p} がまだ承認されていないため、取り込めませんでした。プロバイダーの {p} で承認してください",
-  PROVIDER_NOT_FOUND: "{p} が置かれていない（プロバイダーの欄にない）ため、取り込めませんでした。プロバイダーの欄に {p} が出ているか見てください。{p} を置かないなら、「変更」で{n}を全部外すと取り込みの設定を止められます",
-  PROVIDER_NOT_READY: "{p} につながっていないため、取り込めませんでした。プロバイダーの {p} の状態を見てください",
-  TERMS_CONFIRMATION_REQUIRED: "保存の条件がまだ確かめられていないため、取り込めませんでした。「変更」でこの{n}を選び直すと確かめられます",
+const REFUSED: Record<string, MessageKey> = {
+  PROVIDER_NOT_APPROVED: keyOf("fol.refused.approved"),
+  PROVIDER_NOT_FOUND: keyOf("fol.refused.notFound"),
+  PROVIDER_NOT_READY: keyOf("fol.refused.notReady"),
+  TERMS_CONFIRMATION_REQUIRED: keyOf("fol.refused.terms"),
 };
 /** What a pair's last round says when it was refused (a code, no price). */
 export function refusedText(last: FxFollowLast | null, kind: Kind = KINDS.fx): string | undefined {
   if (!last || last.status === "ok" || last.status === 200 as unknown || !last.code) return undefined;
-  return REFUSED[last.code] ? `${REFUSED[last.code].replaceAll("{p}", kind.provider).replaceAll("{n}", kind.noun)}。` : `前の回は断られました（${last.code}）。`;
+  return REFUSED[last.code] ? say("fol.refused.line", { text: say(REFUSED[last.code], { p: kind.provider, n: say(kind.noun) }) }) : say("fol.refused.other", { code: last.code });
 }
 
 /**
@@ -88,7 +91,7 @@ export function catchUp(calls: number, every: number): { rounds: number; minutes
   const rounds = Math.ceil(calls / ROUND_CALLS);
   return rounds <= 1 ? undefined : { rounds, minutes: rounds * every };
 }
-const hoursText = (minutes: number) => minutes < 90 ? `${minutes}分` : `${Math.round(minutes / 60)}時間`;
+const hoursText = (minutes: number) => minutes < 90 ? say("fol.min", { n: minutes }) : say("fol.hours", { n: Math.round(minutes / 60) });
 
 /**
  * データ設定「為替の対象ペア」(the user, 2026-12-06 13:25): one choice of pairs for the official 1-minute bars.
@@ -98,6 +101,7 @@ const hoursText = (minutes: number) => minutes < 90 ? `${minutes}分` : `${Math.
  * is made here, then the pairs are written. Changing it is the person's own act: the screen shows what will be taken in and asks once more.
  */
 export default function FxFollowPanel({ kind: which = "fx" }: { kind?: "fx" | "crypto" }) {
+  const t = useT();
   const kind = KINDS[which];
   const fxFollowApi = kind.api;
   const [follow, setFollow] = useState<FxFollow>();
@@ -175,16 +179,16 @@ export default function FxFollowPanel({ kind: which = "fx" }: { kind?: "fx" | "c
       // as they are written (before it, at the next round).
       const fx = dataset;
       for (const pair of fx ? unconfirmed : []) {
-        setSaving(`${pairText(pair)} の保存の条件を記録して、取得を始めています…`);
+        setSaving(t("fol.saving.terms", { pair: pairText(pair) }));
         await providerApi.historyFetch(kind.provider, { market: fx!.market, id: fx!.id, symbol: pair }, true);
       }
       setStarted(s => ({ ...s, ...Object.fromEntries(added.map(p => [p, "began" as const])) }));
-      setSaving("書いています…");
+      setSaving(t("fol.saving"));
       const f = await fxFollowApi.write(draft.every, draft.pairs.map(pair => ({ provider: kind.provider, pair })));
       setFollow(f); setDraft(undefined); setConfirming(false); setPlans({});
       // Stopping the taking in altogether leaves the capture as it is (it is stopped on its own panel).
       const ticks = f.on && which === "fx" ? await syncTicks(added, [...had].filter(p => !draft.pairs.includes(p))) : "";
-      setNote((f.on ? (added.length ? `取り込みを始めました。この後は ${f.every}分ごとです。` : `${f.every}分ごとに取り込みます。`) : "取り込みを止めました。") + (ticks ? ` ${ticks}` : ""));
+      setNote((f.on ? (added.length ? t("fol.note.began", { every: f.every }) : t("fol.note.every", { every: f.every })) : t("fol.note.stopped")) + (ticks ? ` ${ticks}` : ""));
     } catch (e) {
       setError(messageOf(e));
     } finally { setSaving(""); }
@@ -198,59 +202,62 @@ export default function FxFollowPanel({ kind: which = "fx" }: { kind?: "fx" | "c
     // the market is closed: the time a round looked up to is said apart, never as the last bar (the user's production check, 12-06 13:48).
     const reached = last?.going ? last.through ?? plan?.stored_through : plan?.stored_through;
     const share = shareOf(reached);
-    const bar = share !== undefined ? <progress max={100} value={share} aria-label={`${pairText(pair)} の進み`} /> : null;
-    if (last?.going) return <>{bar}取得しています。{reached ? `${minuteText(reached)} の分まで取りました` : "始めました"}{share !== undefined ? `（約${share}%。割合は目安です）` : ""}。</>;
-    if (!plan) return started[pair] ? "取得を始めました…" : dataset === null ? "" : "読んでいます…";
+    const bar = share !== undefined ? <progress max={100} value={share} aria-label={t("fol.st.progress", { pair: pairText(pair) })} /> : null;
+    const shareText = share !== undefined ? t("fol.st.share", { n: share }) : "";
+    if (last?.going) return <>{bar}{t("fol.st.going", { reached: reached ? t("fol.st.upTo", { at: minuteText(reached) }) : t("fol.st.began"), share: shareText })}</>;
+    if (!plan) return started[pair] ? t("fol.st.started") : dataset === null ? "" : t("fol.st.reading");
     const left = follow && catchUp(plan.calls, follow.every);
-    const upTo = reached ? <>最後の足 {minuteText(reached)}</> : <>まだ公式の1分足はありません</>;
-    const lead = started[pair] ? "取得を始めました。" : "";
-    if (left) return <>{bar}{lead}追い付いている途中です。{upTo}{share !== undefined ? `（約${share}%。割合は目安です）` : ""}。あと{left.rounds}回ほど、{follow!.every}分ごとなら約{hoursText(left.minutes)}の見込み（推測）。</>;
-    return <>{lead}{started[pair] ? "追い付きました。" : ""}{upTo}。</>;
+    const upTo = reached ? t("fol.st.last", { at: minuteText(reached) }) : t("fol.st.none");
+    const lead = started[pair] ? t("fol.st.lead") : "";
+    if (left) return <>{bar}{t("fol.st.catching", { lead, upTo, share: shareText, rounds: left.rounds, every: follow!.every, time: hoursText(left.minutes) })}</>;
+    return <>{t("fol.st.caught", { lead, caught: started[pair] ? t("fol.st.caughtUp") : "", upTo })}</>;
   };
   // The time the rounds looked up to, said once for all pairs when it runs past their last bars (the market closed, 12-06 coordinator).
   const lookedUpTo = follow?.pairs.filter(p => !p.last?.going && p.last?.through && plans[p.pair]?.stored_through
     && Date.parse(p.last.through) - Date.parse(plans[p.pair]!.stored_through!) > 15 * 60_000).map(p => p.last!.through!).sort().at(-1);
-  return <section className="setup-basics fx-pairs" id={kind.id} aria-label={kind.title}>
+  return <section className="setup-basics fx-pairs" id={kind.id} aria-label={t(kind.title)}>
     <div>
-      <span>{kind.title} {state === "ready" && follow && <strong>{follow.on ? `${follow.pairs.length}${kind.unit}・${follow.every}分ごと` : "まだ選んでいません"}</strong>}</span>
-      {state === "loading" && <small className="muted">読込中…</small>}
-      {state === "ready" && !draft && lookedUpTo && <small className="fx-follow-looked">休場中など：{minuteText(lookedUpTo)} まで確かめました。足の無い間は、最後の足の時刻のままです。</small>}
-      {state === "lan" && <small className="muted">この設定は、自宅LANの端末からは見られません（この機械の画面か、Tailscale 経由で開いた画面で見て変えられます）。</small>}
-      {state === "off" && <small className="muted">この起動では、{kind.off}を回していません。</small>}
-      {state === "error" && <p role="alert">読めませんでした: {error}</p>}
-      {state === "ready" && <small>選んだ{kind.noun}は、{kind.from} の公式の1分足を決めた間隔で取り込みます。選ぶとすぐ取り込みを始め、初めての{kind.noun}は {kind.from} にある最初{first ? `（${dayText(first)}）` : ""}から順に追い付きます。止めていた間の分も次の回でまとめて埋まります。{kind.noun}と間隔（何分ごとか）は「変更」で決めます。試算と成績のもとになるのは、この公式の1分足だけです。</small>}
-      {state === "ready" && dataset === null && <small className="muted">{kind.provider} をつなぐと、{kind.noun}ごとにどこまで取り込んだかが出ます（<a href="#setup-providers">プロバイダー</a>）。</small>}
-      {state === "ready" && follow && !draft && follow.pairs.length > 0 && <ul className="fx-follow-pairs" aria-label={`対象${kind.noun}`}>
+      <span>{t(kind.title)} {state === "ready" && follow && <strong>{follow.on ? t("fol.summary", { count: plural(follow.pairs.length, { one: t(kind.one, { n: follow.pairs.length }), other: t(kind.other, { n: follow.pairs.length }) }), every: follow.every }) : t("fol.none")}</strong>}</span>
+      {state === "loading" && <small className="muted">{t("setup.loading")}</small>}
+      {state === "ready" && !draft && lookedUpTo && <small className="fx-follow-looked">{t("fol.looked", { at: minuteText(lookedUpTo) })}</small>}
+      {state === "lan" && <small className="muted">{t("fol.lan")}</small>}
+      {state === "off" && <small className="muted">{t("fol.off", { off: t(kind.off) })}</small>}
+      {state === "error" && <p role="alert">{t("fol.readFail", { error })}</p>}
+      {state === "ready" && <small>{t("fol.body", { noun: t(kind.noun), from: t(kind.from), day: first ? t("fol.body.day", { day: dayText(first) }) : "" })}</small>}
+      {state === "ready" && dataset === null && <small className="muted">{tn("fol.connect", { provider: kind.provider, noun: t(kind.noun), link: <a href="#setup-providers">{t("fol.providers")}</a> })}</small>}
+      {state === "ready" && follow && !draft && follow.pairs.length > 0 && <ul className="fx-follow-pairs" aria-label={t("fol.list.label", { noun: t(kind.noun) })}>
         {follow.pairs.map(p => <li key={`${p.provider}.${p.pair}`}><strong>{pairText(p.pair)}</strong> <small className="muted">{status(p.pair, p.last)}</small></li>)}
       </ul>}
       {draft && follow && !confirming && <div className="fx-follow-edit">
-        <fieldset><legend>{kind.noun}（{kind.from} から）</legend>
+        <fieldset><legend>{t("fol.legend", { head: t(kind.head), from: t(kind.from) })}</legend>
           {follow.pair_choices.map(pair => <label key={pair}><input type="checkbox" checked={draft.pairs.includes(pair)}
             onChange={e => setDraft({ ...draft, pairs: e.target.checked ? [...draft.pairs, pair] : draft.pairs.filter(x => x !== pair) })} /> {pairText(pair)}</label>)}
         </fieldset>
-        <label>間隔 <select aria-label="取り込みの間隔" value={draft.every} onChange={e => setDraft({ ...draft, every: Number(e.target.value) })}>
-          {follow.every_choices.map(m => <option key={m} value={m}>{m}分ごと</option>)}
+        <label>{t("fol.every.label")}<select aria-label={t("fol.every.aria")} value={draft.every} onChange={e => setDraft({ ...draft, every: Number(e.target.value) })}>
+          {follow.every_choices.map(m => <option key={m} value={m}>{t("fol.every.opt", { m })}</option>)}
         </select></label>
       </div>}
       {draft && confirming && <div role="status" className="fx-follow-confirm">
         <p>{draft.pairs.length > 0
-          ? `${kind.from}（${kind.provider}）から ${draft.pairs.map(pairText).join("・")} の公式の1分足を、${draft.every}分ごとに取り込みます。${added.length ? `新しく選んだ ${added.map(pairText).join("・")} は、押すとすぐ取り込みを始め、取り込んだ所の続きから（まだ無ければ ${kind.from} にある最初から）追い付きます。${which === "fx" ? "秒の足のため、遅れの計測のレートの書き留めにも足します（止めていなければ、上限のペア数まで）。" : ""}` : "押すとすぐ効きます。"}${which === "fx" && dropping.length ? `外す ${dropping.map(pairText).join("・")} は、遅れの計測で書き留めていれば、そこからも外します（書き留めたファイルは残ります）。` : ""}`
-          : `${kind.stop}。取り込んだ足は消えません。`}</p>
-        {unconfirmed.length > 0 && <div className="provider-terms" role="group" aria-label="保存の条件">
-          <p>{unconfirmed.map(pairText).join("・")} は初めて取り込みます。このデータは、次の条件で保存できると宣言されています。</p>
+          ? t("fol.confirm.base", { from: t(kind.from), provider: kind.provider, pairs: draft.pairs.map(pairText).join(t("fol.sep")), every: draft.every,
+            tail: added.length ? t("fol.confirm.added", { added: added.map(pairText).join(t("fol.sep")), from: t(kind.from), ticks: which === "fx" ? t("fol.confirm.ticks") : "" }) : t("fol.confirm.now"),
+            drop: which === "fx" && dropping.length ? t("fol.confirm.drop", { dropping: dropping.map(pairText).join(t("fol.sep")) }) : "" })
+          : t("fol.confirm.stop", { stop: t(kind.stop) })}</p>
+        {unconfirmed.length > 0 && <div className="provider-terms" role="group" aria-label={t("fol.terms.label")}>
+          <p>{t("fol.terms.first", { pairs: unconfirmed.map(pairText).join(t("fol.sep")) })}</p>
           <ul>{conditions.map(c => <li key={c}>{c}</li>)}</ul>
-          <label className="provider-terms-ok"><input type="checkbox" checked={agreed} disabled={Boolean(saving)} onChange={e => setAgreed(e.target.checked)} /> この条件で使います</label>
+          <label className="provider-terms-ok"><input type="checkbox" checked={agreed} disabled={Boolean(saving)} onChange={e => setAgreed(e.target.checked)} />{t("fol.terms.ok")}</label>
         </div>}
       </div>}
       {saving && <p role="status">{saving}</p>}
-      {state === "ready" && error && <p role="alert">変えられませんでした: {error}</p>}
+      {state === "ready" && error && <p role="alert">{t("fol.changeFail", { error })}</p>}
       {note && <small role="status" className="fx-follow-note">{note}</small>}
     </div>
     {state === "ready" && <div className="setup-actions">
-      {!draft && <button className="secondary" onClick={begin}>変更</button>}
-      {draft && !confirming && <><button className="secondary" onClick={() => setDraft(undefined)}>やめる</button><button onClick={() => setConfirming(true)}>確認へ</button></>}
-      {draft && confirming && <><button className="secondary" disabled={Boolean(saving)} onClick={() => setConfirming(false)}>戻る</button>
-        <button disabled={Boolean(saving) || (unconfirmed.length > 0 && !agreed)} onClick={() => void save()}>{draft.pairs.length > 0 ? (unconfirmed.length ? "条件を確かめて取り込む" : "この内容で取り込む") : "取り込みを止める"}</button></>}
+      {!draft && <button className="secondary" onClick={begin}>{t("fol.change")}</button>}
+      {draft && !confirming && <><button className="secondary" onClick={() => setDraft(undefined)}>{t("fol.cancel")}</button><button onClick={() => setConfirming(true)}>{t("fol.review")}</button></>}
+      {draft && confirming && <><button className="secondary" disabled={Boolean(saving)} onClick={() => setConfirming(false)}>{t("fol.back")}</button>
+        <button disabled={Boolean(saving) || (unconfirmed.length > 0 && !agreed)} onClick={() => void save()}>{draft.pairs.length > 0 ? (unconfirmed.length ? t("fol.go.terms") : t("fol.go")) : t("fol.go.stop")}</button></>}
     </div>}
   </section>;
 }

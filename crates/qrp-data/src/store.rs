@@ -46,10 +46,10 @@ pub(crate) use crate::fsys::sync_dir;
 use crate::ingest::{Ingest, Publication, Upgrade};
 use crate::relation::{
     Calendar, Classification, CryptoBarM1, DailyAdjustment, DailyMarket, DailyValuation,
-    DelistingFetches, DelistingNotices, Fins, FxBarM1, FxUsdjpy, IndexBars, IndexTopix,
-    MarginAlert, MarginInterest, Relation, ShortPositions, ShortRatio, SourceNullOhlc,
-    SupervisionEvents, crypto_bar_rows, crypto_symbol_code, fx_bar_rows, fx_pair_code,
-    instruments_schema,
+    DelistingFetches, DelistingNotices, Fins, FxBarM1, FxInstrument, FxInstrumentRegistry,
+    FxUsdjpy, IndexBars, IndexTopix, MarginAlert, MarginInterest, Relation, ShortPositions,
+    ShortRatio, SourceNullOhlc, SupervisionEvents, crypto_bar_rows, crypto_symbol_code,
+    fx_bar_rows, fx_pair_code, instruments_schema,
 };
 use crate::relation::{Chunk, Chunks};
 
@@ -766,6 +766,7 @@ impl View {
         view.load_relation::<Calendar>(files, &manifest)?;
         view.load_relation::<FxUsdjpy>(files, &manifest)?;
         view.load_relation::<FxBarM1>(files, &manifest)?;
+        view.load_relation::<FxInstrumentRegistry>(files, &manifest)?;
         view.load_relation::<CryptoBarM1>(files, &manifest)?;
         view.load_relation::<DailyValuation>(files, &manifest)?;
         view.load_relation::<IndexTopix>(files, &manifest)?;
@@ -1139,12 +1140,41 @@ impl View {
         self.select_dates::<FxUsdjpy>(from, to)
     }
 
-    /// The code the `pair` column of `fx_bar_m1` holds for the currency pair `pair`: its place
-    /// in [`crate::FX_PAIRS`] (`None` for a name that is not one). Every read of the bars of a
-    /// pair by its name goes through here, so that the pairs a view knows are decided in one
-    /// place.
+    /// The pairs providers declared and this view registered, with their codes, in code order.
+    pub fn fx_instruments(&self) -> Vec<(u32, FxInstrument)> {
+        let mut out: Vec<(u32, FxInstrument)> = self
+            .segments::<FxInstrumentRegistry>()
+            .iter()
+            .flat_map(|segment| FxInstrumentRegistry::rows(segment.batch()))
+            .map(|((_, code), row)| (code, row))
+            .collect();
+        out.sort_by_key(|(code, _)| *code);
+        out
+    }
+
+    /// The highest pair code any row of `fx_bar_m1` holds (the rows of a segment are in
+    /// `(pair, time)` order, so it is the last one), whether or not the registry names it.
+    pub fn fx_highest_code(&self) -> Option<u32> {
+        self.segments::<FxBarM1>()
+            .iter()
+            .filter_map(|segment| crate::relation::fx_bar_pairs(segment).last().copied())
+            .max()
+    }
+
+    /// The code of `pair` in this view: a name of [`crate::FX_PAIRS`], else the key of a
+    /// registered pair (`key`, or `provider:key` when two providers declared the same key).
     pub fn fx_code_of(&self, pair: &str) -> Option<u32> {
-        fx_pair_code(pair)
+        if let Some(code) = fx_pair_code(pair) {
+            return Some(code);
+        }
+        let registered = self.fx_instruments();
+        let mut found = registered
+            .iter()
+            .filter(|(_, row)| row.key == pair || format!("{}:{}", row.provider, row.key) == pair);
+        match (found.next(), found.next()) {
+            (Some((code, _)), None) => Some(*code),
+            _ => None,
+        }
     }
 
     /// The `fx_bar_m1` rows of the currency pair `pair` (a name of [`crate::FX_PAIRS`]) whose

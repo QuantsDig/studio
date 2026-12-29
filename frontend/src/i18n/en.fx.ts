@@ -86,5 +86,6 @@ export const enFx: Partial<Record<MessageKey, string>> = {
   "cry.sums.shown": "Range in view",
   "cry.sums.cut": "Not counted (the marks are the newest {n}, entered from {at} on, and this range reaches before that)",
   "cry.sums.row": "{label}: {value}",
+  "fxt.periodEnd": "New entries are judged on bars up to {day}. A trade that was entered is followed to its exit after that.",
   "fxv.src.mixed": " Prices are GMO Coin bars for the real pairs and bars of synthetic data for {pairs} (made-up values, not a real market).",
 };

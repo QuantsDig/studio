@@ -2,6 +2,7 @@ import { useEffect, useState, type ReactNode } from "react";
 import { ApiError, consentApi, type Consent, type LegalDocument } from "./api";
 import { PRODUCT_NAME } from "./brand";
 import { Link } from "./nav";
+import { useT } from "./i18n";
 
 /**
  * The terms and the data handling (docs/spec/runtime.md 1.10): read before the first use (ConsentScreen), and at any time
@@ -169,6 +170,7 @@ export function LegalPage() {
 
 /** The data settings' line: what was agreed to, and where to read it. */
 export function LegalSection() {
+  const t = useT();
   const [consent, setConsent] = useState<Consent | null>();
   useEffect(() => {
     let live = true;
@@ -176,11 +178,11 @@ export function LegalSection() {
     consentApi.get().then(c => { if (live) setConsent(Array.isArray(c?.documents) ? c : null); }, () => { if (live) setConsent(null); });
     return () => { live = false; };
   }, []);
-  return <section id="setup-legal" aria-label="利用条件とデータの取り扱い">
-    <h2>利用条件とデータの取り扱い</h2>
-    <p className="muted">{consent === undefined ? "読んでいます…"
-      : consent === null || consent.documents.length === 0 ? "この版の Service は文書を持っていません。"
-      : consent.documents.map(d => `${d.title} 版 ${d.version}${d.agreed?.version === d.version ? "（同意済み）" : ""}`).join("・")}</p>
-    <p>同意の記録はこの機械の中にだけあり、どこにも送りません。外へ出る通信の宛先と止め方は、データの取り扱いにあります。{consent && <> <Link href="/legal">全文を読む</Link></>}</p>
+  return <section id="setup-legal" aria-label={t("lgl.title")}>
+    <h2>{t("lgl.title")}</h2>
+    <p className="muted">{consent === undefined ? t("lgl.reading")
+      : consent === null || consent.documents.length === 0 ? t("lgl.none")
+      : consent.documents.map(d => t("lgl.doc", { title: d.title, v: d.version, agreed: d.agreed?.version === d.version ? t("lgl.doc.agreed") : "" })).join(t("lgl.doc.sep"))}</p>
+    <p>{t("lgl.note")}{consent && <> <Link href="/legal">{t("lgl.full")}</Link></>}</p>
   </section>;
 }

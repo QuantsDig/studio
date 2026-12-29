@@ -357,11 +357,10 @@ fn tell_several(app: &AppHandle, log_path: &std::path::Path, found: &home::Found
         "以前の名前のデータフォルダが{}つ見つかり、どれがこのアプリのものか決められないため、新しい場所で始めています。以前のデータが見えないときは、フォルダの名前を app.log で確かめてください。",
         folders.len()
     );
-    if let Some(dir) = log_path.parent() {
-        let _ = std::fs::write(
-            dir.join("several-homes.txt"),
-            format!("{note}\r\n{}\r\n", folders.join("\r\n")),
-        );
+    if let Some(dir) = log_path.parent()
+        && let Err(error) = home::write_several(dir, &note, &folders)
+    {
+        log(log_path, &format!("several-homes.txt not written: {error}"));
     }
     let _ = app
         .notification()
@@ -374,6 +373,10 @@ fn tell_several(app: &AppHandle, log_path: &std::path::Path, found: &home::Found
 /// Appends a line to the app's own log (what the window did), for finding why it did not.
 fn log(path: &std::path::Path, text: &str) {
     use std::io::Write;
+    // The folder of the app's own data is not there on a first start (the Service makes it later).
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
     if let Ok(mut file) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)

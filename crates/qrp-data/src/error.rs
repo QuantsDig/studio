@@ -20,6 +20,8 @@ pub enum Rejection {
     JpxInvalidPage,
     FxUnknownPair,
     FxInvalidBar,
+    FxInstrumentConflict,
+    FxInstrumentInvalid,
     CryptoUnknownSymbol,
     CryptoInvalidBar,
     /// A provider's declaration of a dataset that cannot name a relation and its columns
@@ -54,6 +56,8 @@ impl Rejection {
             Rejection::JpxInvalidPage => "JPX_INVALID_PAGE",
             Rejection::FxUnknownPair => "FX_UNKNOWN_PAIR",
             Rejection::FxInvalidBar => "FX_INVALID_BAR",
+            Rejection::FxInstrumentConflict => "FX_INSTRUMENT_CONFLICT",
+            Rejection::FxInstrumentInvalid => "FX_INSTRUMENT_INVALID",
             Rejection::CryptoUnknownSymbol => "CRYPTO_UNKNOWN_SYMBOL",
             Rejection::CryptoInvalidBar => "CRYPTO_INVALID_BAR",
             Rejection::DeclaredInvalidDeclaration => "DECLARED_INVALID_DECLARATION",

@@ -2,8 +2,9 @@
 // What a dist carries of the shipped providers (gmo-fx, gmo-coin), written down and checked (docs/spec/runtime.md §1.1).
 //
 //   node scripts/dist-check.mjs record <dist> --host-build <sha> --connectors-dir <dir>
+//                                      [--sources <connector-sources.json>]
 //   node scripts/dist-check.mjs check  <dist> [--require gmo-fx,gmo-coin] [--expect gmo-fx@0.6.6,...]
-//                                      [--build-id <sha>] [--connectors-commit <sha>] [--hello]
+//                                      [--build-id <sha>] [--connectors-commit <sha>] [--hello] [--require-sources]
 //                                      [--ledger <file> --kind <kind> --os <os>]
 //   node scripts/dist-check.mjs entry  <dist> --kind <kind> --os <os>
 //
@@ -99,13 +100,61 @@ function carried(dist) {
   return fs.readdirSync(dir).filter((n) => fs.existsSync(path.join(dir, n, "provider.json"))).sort();
 }
 
+/** The file name the ledger of where the connectors' sources come from has in a dist (`connectors.json` says its hash). */
+export const SOURCES_FILE = "connector-sources.json";
+
+const HEX40 = /^[0-9a-f]{40}$/;
+const HEX64 = /^[0-9a-f]{64}$/;
+
+/**
+ * What a ledger of sources (`connector-sources.json`) has to be: the repositories the connectors were taken from, so that a dist
+ * can be traced to them when the sources are in more than one (the public part in one, the account part in another) and the
+ * directory they were put together in has a commit of its own. `{ assembled_in: { kind, commit }, studio_commit?, connectors: [
+ * { name, parts: [{ part, repo, commit, tree_sha256 }] }] }`. Returns the problems (none: it is good) and the parsed ledger.
+ */
+export function readSources(file) {
+  const problems = [];
+  let ledger = null;
+  try {
+    ledger = JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch (error) {
+    return { problems: [`${SOURCES_FILE}: ${error.message}`], ledger: null };
+  }
+  if (typeof ledger !== "object" || ledger === null || Array.isArray(ledger)) return { problems: [`${SOURCES_FILE} is not an object`], ledger: null };
+  if (typeof ledger.assembled_in?.commit !== "string" || ledger.assembled_in.commit === "") problems.push(`${SOURCES_FILE}: assembled_in.commit is missing`);
+  if (ledger.studio_commit != null && !HEX40.test(ledger.studio_commit)) problems.push(`${SOURCES_FILE}: studio_commit is not a 40-digit commit`);
+  if (!Array.isArray(ledger.connectors) || ledger.connectors.length === 0) {
+    problems.push(`${SOURCES_FILE}: connectors is not a list with a connector in it`);
+    return { problems, ledger };
+  }
+  const seen = new Set();
+  for (const c of ledger.connectors) {
+    const name = c?.name;
+    if (typeof name !== "string" || name === "") {
+      problems.push(`${SOURCES_FILE}: a connector without a name`);
+      continue;
+    }
+    if (seen.has(name)) problems.push(`${SOURCES_FILE}: ${name} is listed twice`);
+    seen.add(name);
+    if (!Array.isArray(c.parts) || c.parts.length === 0) problems.push(`${SOURCES_FILE}: ${name} has no part`);
+    for (const part of c.parts ?? []) {
+      const where = `${SOURCES_FILE}: ${name}/${part?.part ?? "?"}`;
+      if (typeof part?.part !== "string" || part.part === "") problems.push(`${where}: no part name`);
+      if (typeof part?.repo !== "string" || part.repo === "") problems.push(`${where}: no repository`);
+      if (!HEX40.test(part?.commit ?? "")) problems.push(`${where}: commit is not a 40-digit commit`);
+      if (!HEX64.test(part?.tree_sha256 ?? "")) problems.push(`${where}: tree_sha256 is not a SHA-256`);
+    }
+  }
+  return { problems, ledger };
+}
+
 /**
  * Writes `<dist>/connectors.json`. A connector is built from `<connectorsDir>/provider-<name>` unless `fromTree` (name → the
  * directory it was built in) says it was built from the host's own tree: then its source is the host's commit (`hostBuild`,
  * `origin: "host-tree"`), and `overlay` (name → a directory) adds the checkout laid over it (`overlay`: that directory's commit),
  * as the account part of gmo-fx is laid over the tree's public part.
  */
-export function record(dist, { hostBuild, connectorsDir, fromTree = {}, overlay = {} }) {
+export function record(dist, { hostBuild, connectorsDir, fromTree = {}, overlay = {}, sources }) {
   const entries = [];
   for (const name of carried(dist)) {
     const problems = [];
@@ -130,7 +179,20 @@ export function record(dist, { hostBuild, connectorsDir, fromTree = {}, overlay 
     if (overlay[name]) entry.overlay = sourceOf(overlay[name]);
     entries.push(entry);
   }
-  const text = `${JSON.stringify({ host_build: hostBuild, connectors: entries }, null, 2)}\n`;
+  let sourcesRecord;
+  if (sources !== undefined) {
+    // The ledger of where the sources come from: a connector that is not built from the host's tree alone has to be in it.
+    const { problems, ledger } = readSources(sources);
+    const listed = new Set((ledger?.connectors ?? []).map((c) => c?.name));
+    for (const e of entries) {
+      const own = e.source.origin === "host-tree" && !e.overlay;
+      if (!own && !listed.has(e.name)) problems.push(`${SOURCES_FILE}: ${e.name} is built from the connectors' sources and is not in it`);
+    }
+    if (problems.length) throw new Error(problems.join("; "));
+    fs.copyFileSync(sources, path.join(dist, SOURCES_FILE));
+    sourcesRecord = { file: SOURCES_FILE, sha256: sha256(path.join(dist, SOURCES_FILE)) };
+  }
+  const text = `${JSON.stringify({ host_build: hostBuild, ...(sourcesRecord ? { sources: sourcesRecord } : {}), connectors: entries }, null, 2)}\n`;
   fs.writeFileSync(path.join(dist, "connectors.json"), text);
   return entries;
 }
@@ -316,6 +378,25 @@ export function check(dist, options = {}) {
       const listed = (recorded.connectors ?? []).map((c) => c.name).sort();
       if (listed.join(",") !== names.join(",")) problems.push(`connectors.json lists ${listed.join(", ") || "none"}; the dist carries ${names.join(", ") || "none"}`);
       if (buildId !== null && recorded.host_build !== buildId) problems.push(`connectors.json says the host build is ${recorded.host_build}; BUILD_ID is ${buildId}`);
+      if (recorded.sources !== undefined) {
+        const file = path.join(dist, SOURCES_FILE);
+        if (recorded.sources?.file !== SOURCES_FILE) problems.push(`connectors.json names ${recorded.sources?.file} as the ledger of sources; it is ${SOURCES_FILE}`);
+        else if (!fs.existsSync(file)) problems.push(`connectors.json records the ledger of sources and ${SOURCES_FILE} is not in the dist`);
+        else if (sha256(file) !== recorded.sources.sha256) problems.push(`${SOURCES_FILE} is not the one recorded (sha256)`);
+        else {
+          const read = readSources(file);
+          problems.push(...read.problems);
+          const listedInLedger = new Set((read.ledger?.connectors ?? []).map((c) => c?.name));
+          for (const c of recorded.connectors ?? []) {
+            const own = c.source?.origin === "host-tree" && !c.overlay;
+            if (!own && !listedInLedger.has(c.name)) problems.push(`${c.name}: is not in ${SOURCES_FILE}`);
+          }
+        }
+      } else if (fs.existsSync(path.join(dist, SOURCES_FILE))) {
+        problems.push(`${SOURCES_FILE} is in the dist and connectors.json does not record it`);
+      } else if (options.requireSources) {
+        problems.push("connectors.json does not record where the sources of the connectors come from (the ledger of sources)");
+      }
       for (const c of recorded.connectors ?? []) {
         const program = programOf(dist, c.name);
         const declFile = path.join(dist, "plugins", c.name, "provider.json");
@@ -397,6 +478,7 @@ function flags(argv) {
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--hello") out.hello = true;
+    else if (a === "--require-sources") out.requireSources = true;
     else if (a.startsWith("--")) {
       if (i + 1 >= argv.length) throw new Error(`${a} needs a value`);
       const value = argv[++i];
@@ -418,7 +500,7 @@ function main(argv) {
   }
   const dist = f._[0];
   if (!["record", "check", "entry"].includes(command) || !dist) {
-    console.error("usage: dist-check.mjs record <dist> --host-build <sha> --connectors-dir <dir> [--from-tree name=dir]... [--overlay name=dir]... | check <dist> [--require a,b] [--expect a@v,b@v] [--build-id sha] [--connectors-commit sha] [--hello] [--ledger file --kind k --os o] | entry <dist> --kind k --os o");
+    console.error("usage: dist-check.mjs record <dist> --host-build <sha> --connectors-dir <dir> [--from-tree name=dir]... [--overlay name=dir]... [--sources file] | check <dist> [--require a,b] [--expect a@v,b@v] [--build-id sha] [--connectors-commit sha] [--hello] [--require-sources] [--ledger file --kind k --os o] | entry <dist> --kind k --os o");
     return 2;
   }
   if (command === "entry") {
@@ -445,6 +527,7 @@ function main(argv) {
         connectorsDir: path.resolve(f["connectors-dir"]),
         fromTree: pairs(f["from-tree"]),
         overlay: pairs(f.overlay),
+        sources: f.sources === undefined ? undefined : path.resolve(f.sources),
       });
       console.error(`dist-check: connectors.json (${entries.map((e) => `${e.name} ${e.version}`).join(", ")})`);
       return 0;
@@ -460,6 +543,7 @@ function main(argv) {
     buildId: f["build-id"],
     connectorsCommit: f["connectors-commit"],
     hello: f.hello === true,
+    requireSources: f.requireSources === true,
   };
   if (options.expect?.some((p) => p.length !== 2 || !p[1])) {
     console.error("dist-check: --expect is name@version,name@version");
