@@ -53,7 +53,7 @@
 | `rollback` | なし | 直前の1世代へ配布物を戻す。2世代以上前へは戻せない |
 
 - 配布物はclean sourceから作ったbuildを使い、source checkoutに依存しない。明示した `install` / `update` / `rollback` だけが現在の版を変える。
-- 利用者の導入から更新・戻しまでの手順は [README](../../README.md#はじめての導入mac) の「はじめての導入」に1つだけ置く（ペルソナ12周目）。この章は操作の仕様である。
+- 利用者の導入から更新・戻しまでの手順は [README](../../README.md#はじめての導入) の「はじめての導入」に1つだけ置く（ペルソナ12周目）。この章は操作の仕様である。
 - Serviceはlocalhostにだけbindする。
 - **既定**: `update` / `rollback` はdata rootを変えない（Data Planeは追記のみで、保存形式の移行を持たない）。Data Planeの保存形式が変わる更新では、data rootを作り直して再取得する手順を案内する。Strategyの保存版（`strategies/` の版ファイル）の形式変更は、data rootを作り直さず `qrp upgrade-strategies`（`--check` で確かめた後に版ごとに書き換える。Service停止中、バックアップの後。strategy.md 6章）で足りる（2026-11-08）。
 - **既定**: 開発用のreset（初期化）は「data rootを消す」手順の説明で足り、コマンドを作らない。

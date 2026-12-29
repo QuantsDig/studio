@@ -5,7 +5,7 @@
 **外からの連絡は、当初は Issue で受け付けます。** 不具合・要望・質問は Issue に書いてください。Issue に書いた内容を作者が改善に使うことと、PR などの貢献を当面受け付けないことは、[LICENSE](LICENSE) の 7 に書いてあります（日本語が正本）。PR は、いまは開発の内部の人だけが出します(外からの PR の受け付けは、決まったらここに書きます)。以下は、その内部の手順を、そのまま公開している物です。
 
 ## 1. 環境を用意する
-README の「はじめての導入」の表のとおり、git・Rust(rustup)・Node.js と npm を入れ、検査には `cargo-nextest`・`cargo-deny`・Python 3.9 以上も要ります(`cargo install --locked cargo-nextest cargo-deny`)。検査は J-Quants の API キーも実データも要りません。合成データだけで流れます。
+README の「はじめての導入」の「0. 道具を確かめる」のとおり、git・Rust(rustup)・Node.js と npm を入れ、検査には `cargo-nextest`・`cargo-deny`・Python 3.9 以上も要ります(`cargo install --locked cargo-nextest cargo-deny`)。検査は J-Quants の API キーも実データも要りません。合成データだけで流れます。
 
 空きディスクは、`scripts/check.sh` が始める前に見ます。Rust の検査は、空の target で 20GB、built 済みの target で 8GB を要り、足りなければ何も流さずに終了コード 3 で止まります。
 
@@ -28,7 +28,7 @@ crate を絞ってよいかは、変更の範囲で決めます。PR の前に�
 
 ## 4. 画面だけ変える時
 画面(`frontend/`)の文言や見た目だけを変える時は、配布物を作り直さずに、dev サーバーで見ながら直せます。
-1. 合成データ入りの配布物を作り、導入して起動します(README の 1.1 と 2.。`--with-demo`)。Service は既定で `127.0.0.1:8000` に立ちます。
+1. 合成データ入りの配布物を作り、導入して起動します(README の「はじめての導入」。ビルドに `--with-demo` を付けます)。Service は既定で `127.0.0.1:8000` に立ちます。
 2. `cd frontend && npm ci && npm run dev` を流し、`http://127.0.0.1:5173` を開きます。`/api` は、起動した Service へ転送されます(Service の port を変えている時は、同じ値を `QUANTSDIG_PORT=<port> npm run dev` のように付けて流します。付けなければ 8000 です)。
 3. 直す場所は、画面の文言から `frontend/src` を grep して探します。取説(`docs/handbook/`)が `{{ui:…}}` で引いている文言を変えた時は、同じ PR で取説の同じ文言も直します(`scripts/check.sh handbook` が、どの文言かを教えます)。
 4. 画面の試験を 1 件だけ流すには `cd frontend && npx vitest run src/<ファイル名>.test.tsx`。PR の前には、下の「5.」の `scripts/check.sh frontend`(約 3 分)を流します。
