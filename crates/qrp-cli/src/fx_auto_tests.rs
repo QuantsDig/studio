@@ -1878,6 +1878,94 @@ fn a_position_opened_five_minutes_before_the_send_by_the_brokers_clock_still_kee
     assert_eq!(m.events("fx_auto_unsettled_position"), 1, "said once");
 }
 
+/// The entries the screen's reading says stand (`GET /api/fx/auto`).
+fn standing(m: &Marked) -> Vec<Value> {
+    let answer = super::super::auto::read(
+        m.desk.dir.path(),
+        &m.desk.account,
+        None,
+        m.desk.fake.now.get(),
+    );
+    let response = answer.unwrap_or_else(|r| r);
+    let body: Value = serde_json::from_slice(&response.body).unwrap();
+    body["standing"].as_array().cloned().unwrap_or_default()
+}
+
+#[test]
+fn the_screen_reads_whether_a_position_stands_that_may_be_the_entrys() {
+    let _one = super::super::auto::one_worker();
+    // A position that may be the fill of the entry: said at the first look that asks, not only ten minutes on.
+    let m = filled_and_unlisted();
+    assert!(
+        standing(&m)[0]["held_unlisted"].is_null(),
+        "not looked at yet"
+    );
+    m.desk.later(31_000);
+    m.look();
+    let now = m.desk.fake.now.get();
+    let row = &standing(&m)[0];
+    assert_eq!(row["stands"], "UNSETTLED");
+    assert_eq!(row["held_unlisted"], true, "{row}");
+    assert_eq!(row["checked_at"], now);
+    assert!(m.lines("gone").is_empty());
+    assert_eq!(
+        m.events("fx_auto_unsettled_position"),
+        0,
+        "not yet ten minutes"
+    );
+    // A start again: nothing is known of it until the first look, which makes the same reading.
+    super::super::auto::restarted();
+    assert!(standing(&m)[0]["held_unlisted"].is_null());
+    m.desk.later(31_000);
+    m.look();
+    assert_eq!(standing(&m)[0]["held_unlisted"], true);
+}
+
+#[test]
+fn the_screen_reads_that_no_position_stands_while_an_entry_waits_to_be_let_go() {
+    let _one = super::super::auto::one_worker();
+    let m = Marked::new();
+    m.desk.fake.drop_order.set(true);
+    m.call(&mark(), &signal(true, T0));
+    m.desk.later(16_000);
+    m.look();
+    m.desk.later(31_000);
+    m.look();
+    let row = standing(&m)[0].clone();
+    assert_eq!(row["stands"], "UNSETTLED");
+    assert_eq!(row["held_unlisted"], false, "{row}");
+    // Let go (ten minutes on): it stands no more.
+    m.desk.later(NO_RECORD_FOR_MS);
+    m.look();
+    assert!(standing(&m).is_empty());
+}
+
+#[test]
+fn the_screen_reads_nothing_of_positions_that_cannot_be_read_and_nothing_is_said_of_one() {
+    let _one = super::super::auto::one_worker();
+    let m = Marked::new();
+    m.desk.fake.drop_order.set(true);
+    m.call(&mark(), &signal(true, T0));
+    m.desk.later(16_000);
+    m.look();
+    m.desk.fake.positions_fail.set(true);
+    for _ in 0..30 {
+        m.desk.later(NO_RECORD_FOR_MS / 10);
+        m.look();
+    }
+    let row = standing(&m)[0].clone();
+    assert!(
+        row["held_unlisted"].is_null() && row["checked_at"].is_null(),
+        "{row}"
+    );
+    assert!(m.lines("gone").is_empty(), "not let go of");
+    assert_eq!(
+        m.events("fx_auto_unsettled_position"),
+        0,
+        "no position is said to have been found"
+    );
+}
+
 #[test]
 fn a_position_opened_an_hour_before_the_send_does_not_keep_the_entry() {
     let _one = super::super::auto::one_worker();
