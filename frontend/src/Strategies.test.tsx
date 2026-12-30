@@ -1089,6 +1089,60 @@ it("runs the 試算 from the bar at the bottom, and tells the result's facts in 
   expect(result.querySelector(".strategy-rule-text")?.textContent).not.toMatch(/…$/);
 });
 
+/** Everything the 試算 needs except the fields named in `skip`. */
+async function enterConditionsExcept(skip: string[]) {
+  fireEvent.change(await screen.findByLabelText("開始日"), { target: { value: "2025-01-06" } });
+  fireEvent.change(screen.getByLabelText("終了日"), { target: { value: "2025-01-07" } });
+  const fields: Array<[string, string]> = [["初期資金", "1000"], ["手数料率", "0"], ["slippage", "0"], ["保有上限", "5"]];
+  for (const [name, value] of fields) if (!skip.includes(name)) fireEvent.change(screen.getByRole("textbox", { name }), { target: { value } });
+  // The script's analysis has answered (before it has, the press waits for it as it always did).
+  await waitFor(() => expect(screen.queryByText("式を確認しています…")).toBeNull());
+}
+const trialButton = () => screen.getByRole("button", { name: /^試算する（試算の区画へ移動して実行）/ });
+
+it("does not run when 試算する at the bottom bar is pressed with the holding limit unset: it goes to that field and says what is unset beside the button", async () => {
+  const calls = serve({ ...common([[saved()]]), ...runOnce("p1", 2) });
+  render(<Strategies path="/strategies/new" />);
+  typeScript(await screen.findByRole("textbox", { name: "スクリプト" }), SCRIPT);
+  await enterConditionsExcept(["保有上限"]);
+  const bar = screen.getByRole("region", { name: "保存" });
+  expect(within(bar).queryByText(/未設定/)).toBeNull();
+  fireEvent.click(trialButton());
+  await waitFor(() => expect(screen.getByRole("textbox", { name: "保有上限" })).toHaveFocus());
+  expect(within(bar).getByText("未設定: 保有上限")).toBeInTheDocument();
+  expect(calls.some(c => c.url === "/api/strategies/preview")).toBe(false);
+  // Setting it takes the note away; the press is not kept to run by itself afterwards.
+  fireEvent.change(screen.getByRole("textbox", { name: "保有上限" }), { target: { value: "5" } });
+  await waitFor(() => expect(within(bar).queryByText(/未設定/)).toBeNull());
+  await new Promise(resolve => setTimeout(resolve, 50));
+  expect(calls.some(c => c.url === "/api/strategies/preview")).toBe(false);
+  fireEvent.click(trialButton());
+  await screen.findByRole("region", { name: "試算結果" });
+  expect(calls.filter(c => c.url === "/api/strategies/preview")).toHaveLength(1);
+});
+
+it("opens the fold of the costs for an unset slippage, and names every unset field in the order of the screen", async () => {
+  const calls = serve({ ...common([[saved()]]), ...runOnce("p1", 2) });
+  render(<Strategies path="/strategies/new" />);
+  typeScript(await screen.findByRole("textbox", { name: "スクリプト" }), SCRIPT);
+  await enterConditionsExcept([]);
+  // Both have a value when the screen opens; a cleared field is unset.
+  fireEvent.change(screen.getByRole("textbox", { name: "初期資金" }), { target: { value: "" } });
+  fireEvent.change(screen.getByRole("textbox", { name: "slippage" }), { target: { value: "" } });
+  const costs = document.querySelector("details.strategy-costs") as HTMLDetailsElement;
+  expect(costs.open).toBe(false);
+  fireEvent.click(trialButton());
+  const bar = screen.getByRole("region", { name: "保存" });
+  await waitFor(() => expect(screen.getByRole("textbox", { name: "初期資金" })).toHaveFocus());
+  expect(within(bar).getByText("未設定: 初期資金、slippage")).toBeInTheDocument();
+  fireEvent.change(screen.getByRole("textbox", { name: "初期資金" }), { target: { value: "1000" } });
+  fireEvent.click(trialButton());
+  await waitFor(() => expect(screen.getByRole("textbox", { name: "slippage" })).toHaveFocus());
+  expect(costs.open).toBe(true);
+  expect(within(bar).getByText("未設定: slippage")).toBeInTheDocument();
+  expect(calls.some(c => c.url === "/api/strategies/preview")).toBe(false);
+});
+
 it("says that a sample's name is the sample's, in the save fields and in the confirmation", async () => {
   serve(common([[saved()]]));
   render(<Strategies path="/strategies/new/sample" />);

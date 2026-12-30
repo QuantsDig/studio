@@ -423,11 +423,15 @@
 .strategy-save-state { margin-right: auto; font-size: .86rem; color: var(--muted); }
 .strategy-save-dot { display: inline-block; width: .55rem; height: .55rem; border-radius: 50%; background: var(--c-d97706); margin-right: .4rem; }
 .strategy-save-reason { font-size: .8rem; }
+.strategy-save-guide { font-size: .8rem; font-weight: 600; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.trial-unset-asked { font-weight: 600; }
 .strategy-save-bar button { min-height: 2.4rem; padding: 0 1.2rem; }
 @media (max-width: 640px) {
   .strategy-section-nav { gap: .35rem; }
   .strategy-section-pill { padding: .25rem .7rem; font-size: .92rem; }
   .strategy-save-reason { display: none; }
+  /* What the trial lacks is a line above the bar (wrapped, whole); the state and the two buttons keep their row. */
+  .strategy-save-guide { position: absolute; left: 0; right: 0; bottom: 100%; padding: .3rem 1rem; white-space: normal; background: var(--surface); border-top: 1px solid var(--border); }
   .strategy-save-state { font-size: .8rem; }
 }
 
