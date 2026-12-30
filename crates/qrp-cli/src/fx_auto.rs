@@ -1118,8 +1118,13 @@ fn let_go(
 static UNSETTLED_TOLD: Mutex<std::collections::BTreeSet<String>> =
     Mutex::new(std::collections::BTreeSet::new());
 
+/// How long before an entry was sent a position may have been opened (by the broker's clock) to be taken for the
+/// entry's: the machine's clock and the broker's are not the same, and a machine whose clock is ahead (its time not
+/// kept) sends an entry at a time after the broker's own for the fill. Ten minutes, the time a "no record" waits.
+const OPENED_BEFORE_SEND_MS: i64 = NO_RECORD_FOR_MS;
+
 /// Whether a position of the pair and side of the entry `plan` stands that was opened since it was
-/// sent (a minute before it, for the clocks) and is in no plan of the ledger: the broker may
+/// sent ([`OPENED_BEFORE_SEND_MS`] before it, for the clocks) and is in no plan of the ledger: the broker may
 /// have filled the entry though its list shows no record of it. A reading of the positions that
 /// fails, or a time that cannot be read, is "yes".
 fn appeared_since(
@@ -1145,7 +1150,7 @@ fn appeared_since(
             && !known.contains(p.id.as_str())
             && ms_of(&p.opened_at)
                 .as_i64()
-                .is_none_or(|opened| opened >= sent - 60_000)
+                .is_none_or(|opened| opened >= sent - OPENED_BEFORE_SEND_MS)
     })
 }
 
@@ -1355,8 +1360,25 @@ fn wake_auto() {
     AWAKE.store(true, Ordering::SeqCst);
 }
 
-const STOPPED_AUTO_SUBJECT: &str = "QuantsDig 為替の自動の注文が途中で止まりました";
-const STOPPED_AUTO_TEXT: &str = "為替の自動の注文の並びが、終わる前に止まりました。その並びはこれ以上送りません。損切りのない建玉や、かかったままの注文が残っているかもしれません。QuantsDig を動かしている機械の画面で、建玉と注文を確かめてください。";
+pub(crate) const STOPPED_AUTO_SUBJECT: &str = "QuantsDig 為替の自動の注文が途中で止まりました";
+/// Told once when an entry the broker shows no record of has a position that may be its fill ([`appeared_since`]): QuantsDig does
+/// not follow a position it has no plan for, so it has no stop and no close from the rules.
+pub(crate) const UNSETTLED_AUTO_SUBJECT: &str = "QuantsDig 為替の自動の注文の結果が分かりません";
+pub(crate) const UNSETTLED_AUTO_TEXT: &str = "為替の自動の新規の注文の結果が分からないまま、取引先に建玉が見つかりました。その建玉は QuantsDig が追えないので、規則の損切りや手じまいは出ません。同じ結び付けの新しい新規は送りません。QuantsDig を動かしている機械の画面で、建玉と注文を確かめてください。";
+
+/// What the Service tells the person (by LINE and mail) of a line of the currency log: the subject and the text, or
+/// nothing. No pair, price, size, account or position goes out with it.
+pub(crate) fn told_of(line: &Value) -> Option<(&'static str, &'static str)> {
+    match line["event"].as_str() {
+        Some("fx_plan_stopped" | "fx_auto_exit_failed") => {
+            Some((STOPPED_AUTO_SUBJECT, STOPPED_AUTO_TEXT))
+        }
+        Some("fx_auto_unsettled_position") => Some((UNSETTLED_AUTO_SUBJECT, UNSETTLED_AUTO_TEXT)),
+        _ => None,
+    }
+}
+
+pub(crate) const STOPPED_AUTO_TEXT: &str = "為替の自動の注文の並びが、終わる前に止まりました。その並びはこれ以上送りません。損切りのない建玉や、かかったままの注文が残っているかもしれません。QuantsDig を動かしている機械の画面で、建玉と注文を確かめてください。";
 
 /// One look of the worker at every account that has a ledger of its signals' orders, of
 /// each data root of the Service (its own, and the made-up pair's place). The worker sleeps
@@ -1402,13 +1424,16 @@ fn look_at(
             provider: &account.provider,
             data_root,
         };
-        let stopped = std::cell::Cell::new(false);
+        // What is to be told after the look: the first of each look (a stopped plan before the others).
+        let told: std::cell::Cell<Option<(&str, &str)>> = std::cell::Cell::new(None);
         let log = |line: Value| {
-            let told = matches!(
-                line["event"].as_str(),
-                Some("fx_plan_stopped" | "fx_auto_exit_failed")
-            );
-            stopped.set(stopped.get() || told);
+            if let Some(one) = told_of(&line)
+                && told
+                    .get()
+                    .is_none_or(|first| first.0 != STOPPED_AUTO_SUBJECT)
+            {
+                told.set(Some(one));
+            }
             crate::fx_view::fx_log(data_root, line);
         };
         let record = |pair: &str, id: &str| crate::fx_watch::last_call(data_root, pair, id);
@@ -1435,8 +1460,8 @@ fn look_at(
         // A look that failed (the ledger not written, the broker not reached) is made again.
         still |= tick(data_root, &account, &venue, &record, &log).unwrap_or(true);
         // No pair, price or size goes out with it.
-        if stopped.get() {
-            tell(STOPPED_AUTO_SUBJECT, STOPPED_AUTO_TEXT);
+        if let Some((subject, text)) = told.get() {
+            tell(subject, text);
         }
     }
     // A call for an account that is not there (unbound since the mark): nothing is sent.
