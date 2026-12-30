@@ -987,3 +987,16 @@ fn only_maintenance_and_congestion_are_retryable_refusals() {
         );
     }
 }
+
+#[test]
+fn the_codes_that_wait_for_a_person_say_so() {
+    // provider.md の「人の操作待ち」(retryable false・needs_human true)の標準の code。
+    for code in ["AUTH_REQUIRED", "TRADE_LOCK", "TERMS_ACCEPT_REQUIRED"] {
+        let e = Fail::new(code, "x").to_json();
+        assert_eq!(e["needs_human"], true, "{code}");
+        assert_eq!(e["retryable"], false, "{code}");
+    }
+    for code in ["BROKER_REJECTED", "CONNECT", "TIMEOUT", "ORDER_NOT_ALLOWED"] {
+        assert_eq!(Fail::new(code, "x").to_json()["needs_human"], false, "{code}");
+    }
+}
