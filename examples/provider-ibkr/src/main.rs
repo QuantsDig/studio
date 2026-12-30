@@ -1386,7 +1386,7 @@ fn spec(session_idle_s: u64) -> Value {
                 "amend": false, "idempotency": "order_ref", "odd_lot": false, "partial_fills": true,
                 "cutoffs": {"MARKET_OPEN": {"time": "08:20", "tz": "Asia/Tokyo", "kind": "BROKER_DEADLINE",
                     "x-note": "このプロバイダの締め切り。8:20 以降と 8:00 前、土日の寄付きの成行は CUTOFF で拒否する(8:20 から PTS が開き、成行が板寄せより先にそこで約定しうるため)。祝日は見ない"}},
-                "x-note": "売買単位(min_unit)は銘柄ごとに IBKR の contractDetails(minSize/sizeIncrement)から引く。指値の価格は呼値に合わせて動かす(買いは切り下げ、売りは切り上げ)。ペーパー口座(DU…)だけ"
+                "x-note": "売買単位(min_unit)は銘柄ごとに IBKR の contractDetails(minSize/sizeIncrement)から引く。指値の価格が呼値に合わなければ、動かさずに ORDER_NOT_ALLOWED で断る(最も近い呼値の価格を断りの文に書く)。ペーパー口座(DU…)だけ"
             },
             "x-ibkr.orders.whatif": {},
             "events": {"topics": ["session", "orders", "account"]}
@@ -1601,9 +1601,8 @@ fn write_method(sh: &Shared, method: &str, params: &Value) -> Result<Value, Fail
             let inst = orders::resolve(&client, &sh.instruments, &req.symbol)?;
             orders::check_quantity(&inst, req.quantity)?;
             let price = match req.limit_price {
-                Some(lp) => Some(orders::round_to_tick(&inst.ticks, lp, req.side).ok_or_else(
-                    || Fail::new("ORDER_NOT_ALLOWED", "呼値の表で価格を決められません"),
-                )?),
+                // 呼値に合わない価格は、丸めて出さずに断る(利用者の入れた値は動かさない)。
+                Some(lp) => Some(orders::require_tick(&inst.ticks, lp)?),
                 None => {
                     // 寄付きの成行: 寄付き前だけ出す(what-if は時刻を問わない)。
                     if is_place {
@@ -1613,24 +1612,15 @@ fn write_method(sh: &Shared, method: &str, params: &Value) -> Result<Value, Fail
                     None
                 }
             };
-            let adjusted = match (req.limit_price, price) {
-                (Some(a), Some(b)) => (a - b).abs() > 1e-9,
-                _ => false,
-            };
-            let mut out = if is_place {
+            if is_place {
                 let _lock = sh.place_lock.lock().unwrap_or_else(|e| e.into_inner());
                 let record = orders::place(&client, &inst, &req, price, sh.cfg.max_open_orders)?;
                 sh.feed.mark_dirty();
                 sh.orders_event(false, vec![record.clone()]);
-                record
+                Ok(record)
             } else {
-                orders::dry_run(&client, &inst, &req, price)?
-            };
-            if adjusted {
-                // 呼値に合わせて価格を動かしたことを隠さない(買いは切り下げ、売りは切り上げ)。
-                out["x-price_adjusted"] = json!({"requested": req.limit_price.and_then(dec), "used": price.and_then(dec)});
+                orders::dry_run(&client, &inst, &req, price)
             }
-            Ok(out)
         }
         _ => Err(Fail::new("METHOD_NOT_FOUND", method.to_string())),
     }

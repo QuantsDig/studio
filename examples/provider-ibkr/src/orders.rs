@@ -76,7 +76,7 @@ pub fn check_open_window(tokyo_min: u32, weekday: u8) -> Result<(), Fail> {
     Ok(())
 }
 
-/// 呼値に合わせた価格。買いは切り下げ、売りは切り上げ(どちらも約定しにくい側)。
+/// 呼値に合う価格(買いは切り下げ、売りは切り上げた値)。発注には使わない: 合わない価格は `require_tick` が断る。断りの文に最も近い価格を書くための計算。
 pub fn round_to_tick(ticks: &[(f64, f64)], price: f64, side: Side) -> Option<f64> {
     let inc = ticks
         .iter()
@@ -98,6 +98,73 @@ pub fn round_to_tick(ticks: &[(f64, f64)], price: f64, side: Side) -> Option<f64
     // 10進の小数が出ないよう、呼値の桁で丸め直す。
     let value = steps * inc;
     Some((value * 1e8).round() / 1e8)
+}
+
+/// 指値が呼値に合っているかの検査。合っていなければ**動かさずに断る**(利用者の入れた値を丸めて出さない)。
+/// 断りの文には、最も近い呼値の価格(買いなら下、売りなら上)を、参考として書く。
+pub fn require_tick(ticks: &[(f64, f64)], price: f64) -> Result<f64, Fail> {
+    let (down, up) = (
+        round_to_tick(ticks, price, Side::Buy),
+        round_to_tick(ticks, price, Side::Sell),
+    );
+    match (down, up) {
+        (Some(d), Some(u)) if (d - price).abs() <= 1e-9 && (u - price).abs() <= 1e-9 => Ok(price),
+        (Some(d), Some(u)) => Err(Fail::new(
+            "ORDER_NOT_ALLOWED",
+            format!(
+                "limit_price {} は呼値に合いません。値を動かさずに断ります(最も近い呼値の価格: 下 {} ・上 {})",
+                dec(price).unwrap_or_default(),
+                dec(d).unwrap_or_default(),
+                dec(u).unwrap_or_default()
+            ),
+        )),
+        _ => Err(Fail::new(
+            "ORDER_NOT_ALLOWED",
+            "呼値の表で価格を決められません",
+        )),
+    }
+}
+
+/// 同じ `client_id` の記録が、今の依頼と同じ中身か(銘柄・売買・数量・指値)。違えば断る。
+/// 二重送信を防ぐために前の記録を返す道は、中身が同じ時だけ使う。違う中身の依頼に前の記録を返すと、
+/// 呼んだ側には新しい値で出たように見える。
+pub fn same_as_asked(record: &Value, req: &Request, price: Option<f64>) -> Result<(), Fail> {
+    let mut differs: Vec<&str> = Vec::new();
+    if record["instrument"]["symbol"]
+        .as_str()
+        .is_some_and(|s| !s.eq_ignore_ascii_case(&req.symbol))
+    {
+        differs.push("銘柄");
+    }
+    let side = if req.side == Side::Buy { "BUY" } else { "SELL" };
+    if record["side"].as_str().is_some_and(|s| s != side) {
+        differs.push("売買");
+    }
+    let number = |v: &Value| v.as_str().and_then(|t| t.parse::<f64>().ok());
+    if number(&record["quantity"]).is_some_and(|q| (q - req.quantity).abs() > 1e-9) {
+        differs.push("数量");
+    }
+    if record["order_type"].is_object() {
+        let recorded = number(&record["order_type"]["x-limit_price"]).filter(|p| *p > 0.0);
+        let same = match (recorded, price) {
+            (None, None) => true,
+            (Some(a), Some(b)) => (a - b).abs() <= 1e-9,
+            _ => false,
+        };
+        if !same {
+            differs.push("指値");
+        }
+    }
+    if differs.is_empty() {
+        return Ok(());
+    }
+    Err(Fail::new(
+        "ORDER_NOT_ALLOWED",
+        format!(
+            "この client_id の注文は、別の中身(違うのは{})で既にあります。新しく出さず、前の記録も返しません。値を変えるなら別の client_id で",
+            differs.join("・")
+        ),
+    ))
 }
 
 /// 売買単位の検査。単位が取れていなければ拒否する(0や100で埋めない)。
@@ -398,6 +465,7 @@ pub fn place(
     max_open: usize,
 ) -> Result<Value, Fail> {
     if let Some(existing) = find_by_client_id(client, &req.client_id)? {
+        same_as_asked(&existing, req, price)?;
         return Ok(existing);
     }
     // 同時に出せる未約定の注文の数(spec の limits.open_orders)。
@@ -555,6 +623,60 @@ mod tests {
         assert_eq!(round_to_tick(&t, 30001.0, Side::Sell), Some(30010.0));
         assert_eq!(round_to_tick(&t, -1.0, Side::Buy), None);
         assert_eq!(round_to_tick(&[], 10.0, Side::Buy), None);
+    }
+
+    #[test]
+    fn the_same_client_id_with_other_content_is_refused_and_the_same_content_is_not() {
+        let req = Request {
+            client_id: "c1".into(),
+            account: "DU1".into(),
+            symbol: "7203".into(),
+            side: Side::Buy,
+            quantity: 100.0,
+            limit_price: Some(3000.0),
+        };
+        let record = json!({"client_id": "c1", "instrument": {"symbol": "7203"}, "side": "BUY",
+            "quantity": "100", "order_type": {"kind": "LIMIT", "x-limit_price": "3000"}});
+        assert!(same_as_asked(&record, &req, Some(3000.0)).is_ok());
+        let mut r = record.clone();
+        r["quantity"] = json!("100.0");
+        assert!(same_as_asked(&r, &req, Some(3000.0)).is_ok());
+        for (field, value, word) in [
+            ("quantity", json!("200"), "数量"),
+            ("side", json!("SELL"), "売買"),
+        ] {
+            let mut r = record.clone();
+            r[field] = value;
+            let e = same_as_asked(&r, &req, Some(3000.0)).unwrap_err();
+            assert_eq!(e.code, "ORDER_NOT_ALLOWED");
+            assert!(e.message.contains(word), "{}", e.message);
+        }
+        let mut r = record.clone();
+        r["instrument"]["symbol"] = json!("6758");
+        assert!(same_as_asked(&r, &req, Some(3000.0)).is_err());
+        assert!(same_as_asked(&record, &req, Some(3005.0)).is_err());
+        assert!(same_as_asked(&record, &req, None).is_err());
+    }
+
+    #[test]
+    fn a_price_off_the_tick_is_refused_not_moved() {
+        let t = [(0.0, 1.0), (3000.0, 5.0), (30000.0, 10.0)];
+        // On the tick: the very value asked for comes back.
+        assert_eq!(require_tick(&t, 1000.0).ok(), Some(1000.0));
+        assert_eq!(require_tick(&t, 3005.0).ok(), Some(3005.0));
+        // Off the tick: refused, with the nearest ticks in the message, whichever the side.
+        let e = require_tick(&t, 3002.0).unwrap_err();
+        assert_eq!(e.code, "ORDER_NOT_ALLOWED");
+        assert!(
+            e.message.contains("3002") && e.message.contains("3000") && e.message.contains("3005"),
+            "{}",
+            e.message
+        );
+        assert!(require_tick(&t, 2999.5).is_err());
+        // A hair off (more than float noise) is off too: nothing is nudged.
+        assert!(require_tick(&t, 1000.0000001).is_err());
+        // No table: refused.
+        assert!(require_tick(&[], 10.0).is_err());
     }
 
     fn inst(lot: f64, min: f64) -> Instrument {
