@@ -342,7 +342,7 @@ dependencies = [
 
 [[package]]
 name = "qrp-provider-gmo-fx"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "ring",
  "serde_json",

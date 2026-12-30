@@ -3,7 +3,7 @@
 # QRP 本体のワークスペースには入れない(空の [workspace] で切り離す)。Rust 1.98 / edition 2024 は本体と同じ。
 [package]
 name = "qrp-provider-gmo-fx"
-version = "0.7.1"
+version = "0.7.2"
 edition = "2024"
 rust-version = "1.98"
 publish = false

@@ -1,6 +1,6 @@
 {
   "name": "gmo-fx",
-  "version": "0.7.1",
+  "version": "0.7.2",
   "protocol": {"min": "0.2", "max": "0.2"},
   "command": {"windows": ["qrp-provider-gmo-fx.exe"], "unix": ["qrp-provider-gmo-fx"]},
   "hosts": ["forex-api.coin.z.com"],
