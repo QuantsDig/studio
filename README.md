@@ -141,7 +141,7 @@ Invoke-RestMethod http://127.0.0.1:8000/api/alive      # build_id に、コミ�
 | 日本株の日足を取得する | 「データ設定」で自分の J-Quants API キーを登録し、データを取得します。日本株の試算の前に、予算と最低単元数も設定してください。取得したデータとキーは他人と共有できません。[取得手順とデータの取り扱い](docs/handbook/02-data.md) |
 | ドル円（日次）を取得する | 「データ設定」の「USD/JPY」の行で取得します（日本銀行。キー不要） |
 | FX・暗号資産の相場を取得する | 「データ設定」で GMOコインの [FX](examples/provider-gmo-fx/README.md) または [暗号資産](examples/provider-gmo-coin/README.md) のプロバイダーを確認し、承認します。公開相場の取得に API キーは不要です。この2つの接続のソースが木に無いと、ビルドは止まります（接続なしでよければ `--without-connectors`。Windows は `-WithoutConnectors`） |
-| 手元のデータを検証に使う | [日次データを渡す例](examples/provider-series/README.md)を参考に、データを読み出すプロバイダーを作ります |
+| 手元のデータを検証に使う | 自分で決めた形の系列（指標・物価など）を、プロバイダーを作って渡します。取り込んだ行は、QQL（`series_rows`）と Strategy の `import alt` で、読める時刻つきで読めます（`import alt` は、この手順で作った版では使えます。`--with-demo` を付けた版では塞がっています）。価格の日足やドル円として、計算が読む道は、まだありません。[日次データを渡す例](examples/provider-series/README.md)・[手引き](docs/provider-guide/README.md) |
 | 契約している口座をつなぐ | 下の表のとおり、公開のソースで口座の照会や発注ができるのは、IBKR（ペーパー口座）だけです |
 
 プロバイダーは、本体と標準入出力で JSON をやり取りする独立したプログラムです。好きな言語で書けます。置いて承認するのは、その機械の前にいる本人だけです（画面・API・AI から起動コマンドは書き換えられません）。取り込む前に、データの提供元の規約を自分で確かめてください。[手引き](docs/provider-guide/README.md)・[規格](docs/spec/provider.md)・[読み取り用のひな形](examples/provider-template/README.md)・[動作確認用のモック](examples/provider-mock/README.md)・[AI と作るためのガイド](docs/provider-guide/AI.md)

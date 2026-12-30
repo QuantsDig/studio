@@ -1,4 +1,4 @@
-<!-- i18n: source=README.md sha256=07116b6d1f33 -->
+<!-- i18n: source=README.md sha256=c21087cb37c3 -->
 # Quants Dig Studio
 
 [日本語](README.md) · [User guide (Japanese)](https://quantsdig.com/docs/) · [Windows version](https://quantsdig.com/) · [Build a provider](docs/provider-guide/README.en.md)
@@ -144,7 +144,7 @@ Open the URL printed by `start` (the default is <http://127.0.0.1:8000>) in a br
 | Fetch daily Japanese stock prices | Enter your own J-Quants API key in Data settings and fetch the data. Set the budget and the minimum number of trading units before you run a preview of Japanese stocks. The fetched data and the key cannot be shared with others. [Fetching and handling the data (Japanese)](docs/handbook/02-data.md) |
 | Fetch USD/JPY (daily) | Fetch it on the "USD/JPY" row of Data settings (Bank of Japan; no key) |
 | Fetch FX or crypto market data | In Data settings, review and approve the GMO Coin [FX](examples/provider-gmo-fx/README.md) or [crypto](examples/provider-gmo-coin/README.md) provider. Public market data needs no API key. If the sources of these two connections are not in your tree, the build stops (if you do not need them, `--without-connectors`; on Windows `-WithoutConnectors`) |
-| Use your own data | Write a provider that reads your data. Start with the [daily series example](examples/provider-series/README.en.md) |
+| Use your own data | Write a provider that hands over a series of your own design (an index, prices of goods and so on). The rows it brings in can be read, with the time from which each may be read, by QQL (`series_rows`) and by `import alt` in a Strategy (`import alt` works in a build made by these steps; a build made with `--with-demo` has it shut). There is not yet a way for the computation to read them as daily prices or as USD/JPY. See the [daily series example](examples/provider-series/README.en.md) and the [guide](docs/provider-guide/README.en.md) |
 | Connect an account you have a contract for | As the table below shows, the only connection in the public source that can read an account or place orders is IBKR (paper accounts) |
 
 A provider is a separate program that exchanges JSON with the application over standard input and output. You can write it in any language. Only the person in front of that machine can put one in place and approve it (no screen, API or AI can rewrite the start command). Check the terms of the data's source yourself before you fetch. [Guide](docs/provider-guide/README.en.md) · [Specification (Japanese)](docs/spec/provider.md) · [Read-only template](examples/provider-template/README.en.md) · [Mock provider for checking the shape](examples/provider-mock/README.en.md) · [Guide to hand to an AI](docs/provider-guide/AI.en.md)
