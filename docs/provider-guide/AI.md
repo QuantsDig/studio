@@ -96,7 +96,7 @@ QuantsDig がプロバイダーを子プロセスとして起動する。標準�
  "hosts": ["api.example.com"]}
 ```
 
-- `name` は半角の小文字・数字・`-`・`_` で1〜32文字。置くフォルダの名前も同じにする。
+- `name` は半角の小文字・数字・`-`・`_` で1〜32文字。置くフォルダの名前も同じにする。**Strategy の `import alt` で読ませる系列を渡すなら、`-` を使わず `_` にする**（取り込み先の名前 `<名前>.<dataset の id>.v<schema_version>` の `-` を `import alt` の書き方が受けない。QQL の `series_rows` は読める）。
 - `command` は、動かすプログラム（`python3` など）も自分のファイルも絶対パス。子プロセスに渡るのは `PATH` と（Windows の）`SystemRoot` だけで、作業フォルダは決まっていない。利用者の機械で `which python3`（Windows は `where python`）の結果を聞いて書く（Mac の自動起動では `/opt/homebrew/bin` が `PATH` に無い。Windows の `python` はストアの案内用の偽物のことがある）。プログラムの中でファイルを相対パスで開かない。シェルは通らない（引数の配列がそのまま起動される）。`command` の中の `{名前}` は `params` の値に置き換わる（`secret` は置き換えに使えない）。
 - `params` の `kind`: `text`・`host`・`port`・`int`・`choice`（`choices` が要る）・`secret`。`default` が無い欄は、利用者が入れるまで起動しない。
 - 環境変数は `PATH` 以外渡らない。要るものは `"env_pass": ["HOME"]` のように名指しする。
@@ -106,7 +106,7 @@ QuantsDig がプロバイダーを子プロセスとして起動する。標準�
 
 ## 5. 作る順
 
-**利用者がデータ（系列）だけを渡したいなら、口座の雛形ではなく `examples/provider-series/` から始める**（`provider.py` の `SOURCE`（10行）を、利用者のデータを読む処理に替える。検査は、下の 4. の `conformance.py --readonly` に加えて `pit_check.py`）。**行ごとに、取得元が公表した時刻が分かるなら `published_at`（UTC の RFC 3339）に入れ、分からないなら推し量って入れない**（省く）。公表時刻の無い過去分は、保存されても、時点を指定した読みには出ない。これを利用者に伝える（[手引き](README.md) §2「手元のファイル」）。下の 1.〜2. は、口座を読むプロバイダーの手順。
+**利用者がデータ（系列）だけを渡したいなら、口座の雛形ではなく `examples/provider-series/` から始める**（`provider.py` の `SOURCE`（10行）を、利用者のデータを読む処理に替える。検査は、下の 4. の `conformance.py --readonly` に加えて `pit_check.py`）。**行ごとに、取得元が公表した時刻が分かるなら `published_at`（UTC の RFC 3339）に入れ、分からないなら推し量って入れない**（省く）。公表時刻の無い過去分は、保存されても、時点を指定した読みには出ない。これを利用者に伝える（[手引き](README.md) §2「手元のファイル」）。見本の名前は `my_series_provider`。複写して利用者の名前（例 `my_daily`、`-` は使わない）にする時は、`provider.json` の `name`・`provider.py` の `NAME`・置くフォルダの名前・`provider.json` の `command` のパス・取り込み先の名前 `my_daily.<dataset の id>.v1`（QQL の `relation` と `import alt my_daily.<dataset の id>.v1 key <鍵> max_age none as f` で同じ文字）を同じ名前にそろえる（[手引き](README.md) §3）。下の 1.〜2. は、口座を読むプロバイダーの手順。
 
 1. `examples/provider-template/provider.py` を出発点にする（別の言語なら、同じ動きを写す）。
 2. `read_accounts`・`read_balance`・`read_positions` を、会社の API を呼ぶ処理に置き換える。公式の説明書にある呼び出しだけを使い、会社の上限（呼び出しの回数）をプロバイダーの中で守る（QuantsDig は会社ごとの上限を知らない）。

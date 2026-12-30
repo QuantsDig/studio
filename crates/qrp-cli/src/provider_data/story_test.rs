@@ -56,7 +56,7 @@ pub(super) fn instant_text(at: i64) -> String {
 pub(super) fn open(now: i64) -> Session {
     let provider =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/provider-series/provider.py");
-    let text = json!({"name": "my-series-provider", "version": "0.1.0", "protocol": {"min": "0.1", "max": "0.2"},
+    let text = json!({"name": "my_series_provider", "version": "0.1.0", "protocol": {"min": "0.1", "max": "0.2"},
         "command": python_tools::command_with_env(&[("STORY_NOW", &instant_text(now))],
                                                   &[provider.to_str().unwrap()])});
     let manifest = Manifest::parse(text.to_string().as_bytes(), Path::new("/"))

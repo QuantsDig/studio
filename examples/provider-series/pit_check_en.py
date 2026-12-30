@@ -6,6 +6,8 @@ Japanese message changes, change its key here (the test `i18n_catalog_test.py` f
 import re
 
 EN = {
+    '\n# import alt で使えるか(上の合否とは別)': '\n# can it be used in `import alt` (separate from the verdict above)',
+    '  プロバイダーの名前 %s に - がある。取り込み先の名前も - を含み、Strategy の import alt には書けない(QQL の series_rows は読める)。import alt で使うなら、- を使わず _ の名前にする(手引き 3.)': '  The provider name %s has a `-`. The name of the place the rows are taken into has it too, and cannot be written in `import alt` of a Strategy (`series_rows` of QQL reads it). To use it in `import alt`, use `_` and not `-` in the name (the guide, 3.)',
     '\n# 過去の試算で使えるか(上の合否とは別。最後に全期間を読んだ答え %d 行について)': '\n# can it be used in past trials (separate from the verdict above; about the %d rows of the last answer that read the whole period)',
     '  公表時刻つき %d 行・公表時刻なし %d 行': '  %d rows with a publication time, %d rows without',
     '  どの行も公表時刻を持つ。過去分として取り込んでも、その公表時刻から、時点を指定した読みに出る(公表時刻が取得元の事実かは、この検査では分からない。C6 の行を見る)': "  Every row has a publication time. Taken in as past data, each row shows up in a read at a given point in time from its publication time (this check cannot tell whether the publication times are the source's facts; see the C6 line)",

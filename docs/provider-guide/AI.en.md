@@ -1,4 +1,4 @@
-<!-- i18n: source=AI.md sha256=e16b2e395bc3 -->
+<!-- i18n: source=AI.md sha256=9540105aacbb -->
 # Document to hand to an AI: build a QuantsDig provider
 
 English edition of [AI.md](AI.md). The Japanese text is the original; `node scripts/i18n-sync.mjs check` reports when the Japanese changed after this text was written.
@@ -99,7 +99,7 @@ Without `provider.name`, `protocol`, `kind` (always `"external"` for an outside 
  "hosts": ["api.example.com"]}
 ```
 
-- `name` is 1 to 32 characters of lowercase ASCII letters, digits, `-` and `_`. The folder you put it in has the same name.
+- `name` is 1 to 32 characters of lowercase ASCII letters, digits, `-` and `_`. The folder you put it in has the same name. **If the series is to be read by `import alt` of a Strategy, use `_`, not `-`** (the notation of `import alt` does not accept a `-` in `<name>.<dataset id>.v<schema_version>`; `series_rows` of QQL reads it).
 - `command` has both the program to run (such as `python3`) and your own file as absolute paths. The child process gets only `PATH` and (on Windows) `SystemRoot`, and its working folder is not decided. Ask the user for the result of `which python3` (on Windows `where python`) on the user's machine and write that (an automatic start on a Mac does not have `/opt/homebrew/bin` in `PATH`; the `python` of Windows can be the Store's fake that only shows a notice). Never open a file by a relative path inside the program. No shell is involved (the array of arguments is started as it is). `{name}` in `command` is replaced by the value of `params` (a `secret` cannot be used for replacement).
 - `kind` of `params`: `text`, `host`, `port`, `int`, `choice` (needs `choices`), `secret`. A field without `default` keeps the provider from starting until the user fills it in.
 - No environment variable except `PATH` is passed. Name the ones you need, like `"env_pass": ["HOME"]`.
@@ -109,7 +109,7 @@ Without `provider.name`, `protocol`, `kind` (always `"external"` for an outside 
 
 ## 5. The order of work
 
-**If the user only wants to pass data (a series), start from `examples/provider-series/`, not from the template that reads accounts** (replace the `SOURCE` (10 lines) of `provider.py` with code that reads the user's data; for the check, run `pit_check.py` as well as `conformance.py --readonly` in 4. below). **If you know the time at which the source published a row, put it in `published_at` (a UTC RFC 3339 time); if you do not, do not guess one** (leave it out). Past data with no publication time is stored, but does not show up in a read at a given point in time. Tell the user this ([the guide](README.md) section 2, "Passing a file of your own"). Steps 1. and 2. below are for a provider that reads accounts.
+**If the user only wants to pass data (a series), start from `examples/provider-series/`, not from the template that reads accounts** (replace the `SOURCE` (10 lines) of `provider.py` with code that reads the user's data; for the check, run `pit_check.py` as well as `conformance.py --readonly` in 4. below). **If you know the time at which the source published a row, put it in `published_at` (a UTC RFC 3339 time); if you do not, do not guess one** (leave it out). Past data with no publication time is stored, but does not show up in a read at a given point in time. Tell the user this ([the guide](README.md) section 2, "Passing a file of your own"). The name of the sample is `my_series_provider`. When you copy it and give it the user's name (for example `my_daily`; no `-`), make these the same name: `name` in `provider.json`, `NAME` in `provider.py`, the folder name, the path in `command` of `provider.json`, and the name of the place the rows are taken into, `my_daily.<dataset id>.v1` (the same characters in `"relation"` of QQL and in `import alt my_daily.<dataset id>.v1 key <key> max_age none as f`) ([the guide](README.md) section 3). Steps 1. and 2. below are for a provider that reads accounts.
 
 1. Start from `examples/provider-template/provider.py` (for another language, copy the same behavior).
 2. Replace `read_accounts`, `read_balance` and `read_positions` with code that calls the company's API. Use only the calls in the official documentation, and keep the company's limits (the number of calls) inside the provider (QuantsDig does not know each company's limits).

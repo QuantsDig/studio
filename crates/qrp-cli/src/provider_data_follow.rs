@@ -1,7 +1,7 @@
 //! Taking in the series a provider declares once a day, by itself (旧番号 1502 G4, the user's
 //! permission 2026-12-26 「自動の取り込みも可」, through the coordinator): while
 //! `<home>/provider-data-follow` names a provider and a dataset on a line
-//! (`my-series-provider alt.d1`), the Service takes that dataset in once a day, after the
+//! (`my_series_provider alt.d1`), the Service takes that dataset in once a day, after the
 //! hour of the line `at <hour>` (JST, 20 when absent), the way a person takes it in by the
 //! screen (`POST /api/providers/{name}/data` with `fetch`): the same call, the same checks, the
 //! rows readable from the time they were received (data.md 4.23). Nothing is ordered and no

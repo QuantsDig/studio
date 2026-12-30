@@ -1,10 +1,10 @@
 {
-  "name": "my-series-provider",
+  "name": "my_series_provider",
   "version": "0.1.0",
   "protocol": {"min": "0.1", "max": "0.2"},
   "command": {
-    "windows": ["C:\\<python.exe の絶対パス>\\python.exe", "C:\\Users\\<あなた>\\.qrp-rs\\data\\providers\\my-series-provider\\provider.py"],
-    "unix": ["/<python3 の絶対パス>/python3", "/Users/<あなた>/.qrp-rs/data/providers/my-series-provider/provider.py"]
+    "windows": ["C:\\<python.exe の絶対パス>\\python.exe", "C:\\Users\\<あなた>\\.qrp-rs\\data\\providers\\my_series_provider\\provider.py"],
+    "unix": ["/<python3 の絶対パス>/python3", "/Users/<あなた>/.qrp-rs/data/providers/my_series_provider/provider.py"]
   },
   "needs": ["Python 3.9 以上", "読み取りだけ。注文は出さない"],
   "hosts": []

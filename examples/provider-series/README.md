@@ -12,7 +12,7 @@
 ## ファイル
 
 - `provider.py`: プロバイダー本体。`SOURCE` の10行が取得元の側の物語で、自分の系列にするときは、ここを取得元の API を呼ぶ処理に置き換えます。
-- `provider.json`: QuantsDig に置く宣言（ひな形と同じ。`command` の `<…>` を絶対パスに直す）。
+- `provider.json`: QuantsDig に置く宣言（ひな形と同じ。`command` の `<…>` を絶対パスに直す）。名前は `my_series_provider`。`-` ではなく `_` なのは、取り込み先の名前に `-` があると、Strategy の `import alt` に書けないためです。複写して自分の名前にする時にそろえる所は、手引き（[README.md](../../docs/provider-guide/README.md) §3）にあります。名前に `-` があると、`pit_check.py` が出力の最後に知らせます（合否・終了コードは変わりません）。
 - `story.json`: 手で書いた期待値の表。各時刻に見える値と、その値から決めた判断。QuantsDig の試験（本体のソースにある `crates/qrp-qql/tests/series_pit_table.rs`。キットには入っていません）と同じ物語・同じ値です。
 - `story_check.py`: `provider.py` を日ごとに取り込み、読める時刻の決まり（本体のソースの [docs/spec/data.md](../../docs/spec/data.md) 4.23。キットには入っていません）で見え方を出して、`story.json` と比べる小さな検査です。QuantsDig 本体の読み方の写しで、あなたのプロバイダーが守ることを確かめる道具ではありません。決まりを読んで、自分の実装と比べるための物です。
 

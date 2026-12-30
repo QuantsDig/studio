@@ -375,7 +375,7 @@ series.main()
 pub(super) fn paged_open(script: &std::path::Path, now: i64) -> Session {
     let provider = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../examples/provider-series/provider.py");
-    let text = json!({"name": "my-series-provider", "version": "0.1.0", "protocol": {"min": "0.1", "max": "0.2"},
+    let text = json!({"name": "my_series_provider", "version": "0.1.0", "protocol": {"min": "0.1", "max": "0.2"},
         "command": crate::python_tools::command_with_env(&[("STORY_NOW", &super::story_test::instant_text(now))],
                                                          &[script.to_str().unwrap(), provider.to_str().unwrap()])});
     let manifest = Manifest::parse(text.to_string().as_bytes(), std::path::Path::new("/"))

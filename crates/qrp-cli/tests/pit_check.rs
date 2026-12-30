@@ -27,6 +27,8 @@ fn the_sample_passes_with_what_it_cannot_show_left_untested() {
         );
     }
     assert!(text.contains("未検査 C3"), "{text}");
+    // The sample's name has no `-`: nothing is said about the name.
+    assert!(!text.contains("に - がある"), "{text}");
 }
 
 #[test]
@@ -208,4 +210,16 @@ fn a_provider_that_does_not_start_shows_the_end_of_its_standard_error_without_wh
     let (code, _, error) = check_fake("silent", "[]");
     assert_eq!(code, 3, "{error}");
     assert!(error.contains("何も書かずに終わりました"), "{error}");
+}
+
+#[test]
+fn a_name_with_a_hyphen_is_said_not_to_be_writable_in_a_strategy_and_the_exit_code_is_the_same() {
+    let (code, text, _) = check_fake("ok", &rows(&[true, true, true, true]));
+    assert_eq!(code, 2, "{text}");
+    assert!(text.contains("で使えるか(上の合否とは別)\n"), "{text}");
+    assert!(
+        text.contains("プロバイダーの名前 fake-pit に - がある"),
+        "{text}"
+    );
+    assert!(text.contains("結果: 失敗なし"), "{text}");
 }

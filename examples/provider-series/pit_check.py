@@ -446,6 +446,16 @@ def show_usability():
     print(tr("  - 公表時刻が分かるなら published_at に入れる。分からないなら、推し量って入れない(provider.md 4.8)"))
 
 
+def show_name_note():
+    """名前に - があると、取り込み先の名前も - を含み、Strategy の import alt には書けない(QQL の series_rows は読める)。
+    事実の表示だけ。合否・終了コードは変えない。"""
+    name = SPEC.get("provider")
+    if isinstance(name, str) and "-" in name:
+        print(tr("\n# import alt で使えるか(上の合否とは別)"))
+        print(tr("  プロバイダーの名前 %s に - がある。取り込み先の名前も - を含み、Strategy の import alt には書けない"
+                 "(QQL の series_rows は読める)。import alt で使うなら、- を使わず _ の名前にする(手引き 3.)") % name)
+
+
 def show_stderr_tail():
     """答えずに終わったプロバイダーの、標準エラーの最後の数行(起動できなかった理由は、ここに出ることが多い)。"""
     if not ENDED:
@@ -1082,6 +1092,7 @@ def main():
 
     print(tr("\n# data.read を呼んだ回数: %d") % budget.calls)
     show_usability()
+    show_name_note()
     passed_n, failed, untested = report.count("PASS"), report.count("FAIL"), report.count("UNTESTED")
     if failed:
         print(tr("結果: 失敗 %d 件(合格 %d・未検査 %d)。落ちた性質は上の「失敗」の行") % (failed, passed_n, untested))
