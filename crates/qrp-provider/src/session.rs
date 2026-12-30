@@ -101,7 +101,7 @@ impl fmt::Display for SessionError {
             },
             SessionError::VersionMismatch { declared, running } => write!(
                 f,
-                "承認した宣言は版 {declared} ですが、動いているプロバイダは版 {running} です(前の版が動いたままなら、止めてから始め直します)"
+                "承認した宣言は版 {declared} ですが、動いているプロバイダは版 {running} です(前の版が動いたままなら、止めてから、始め直してください)"
             ),
             SessionError::Provider(e) => write!(f, "provider refused the handshake: {e}"),
             SessionError::SpecInvalid(list) => write!(f, "spec is invalid: {}", list.join(", ")),
@@ -1009,7 +1009,21 @@ pub fn validate_spec(spec: &Value, negotiated: Version) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{STDERR_LINE_MOST, program, stderr_lines};
+    use super::{STDERR_LINE_MOST, SessionError, program, stderr_lines};
+
+    /// The reason told for a version that is not the approved one asks the person to start again: the Service does
+    /// not start it again itself.
+    #[test]
+    fn the_version_mismatch_asks_the_person_to_start_again() {
+        let said = SessionError::VersionMismatch {
+            declared: "1.0.0".to_owned(),
+            running: "0.9.0".to_owned(),
+        }
+        .to_string();
+        assert!(said.contains("1.0.0") && said.contains("0.9.0"), "{said}");
+        assert!(said.contains("止めてから、始め直してください"), "{said}");
+        assert!(!said.contains("始め直します"), "{said}");
+    }
 
     /// A provider's stderr is read to its end whatever it writes: a line over the most kept
     /// is cut, a line that is not UTF-8 is shown as it can be, and the lines after them are

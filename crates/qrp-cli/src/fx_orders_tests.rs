@@ -31,6 +31,10 @@ struct Fake {
     drop_order: Cell<bool>,
     /// The positions as read are these, whatever has happened since (a reading that is late).
     stale_positions: RefCell<Option<Vec<Value>>>,
+    /// The stale reading is given for this many more calls; after them the positions are read as they stand, or
+    /// not read at all when `fail_after_stale` is set.
+    stale_for: Cell<Option<u32>>,
+    fail_after_stale: Cell<bool>,
     /// The list of orders leaves out the orders that are filled (a position stands for them).
     list_hides_filled: Cell<bool>,
     /// The broker does not answer the reading of the positions while this is set.
@@ -66,6 +70,8 @@ impl Fake {
             list_hides_filled: Cell::new(false),
             positions_fail: Cell::new(false),
             stale_positions: RefCell::new(None),
+            stale_for: Cell::new(None),
+            fail_after_stale: Cell::new(false),
             list_fails: Cell::new(false),
             slip: Cell::new(Decimal::ZERO),
             wide: Cell::new(None),
@@ -261,6 +267,23 @@ impl Venue for Fake {
         match method {
             "account.positions" if self.positions_fail.get() => {
                 Called::Unknown("TIMEOUT".to_owned())
+            }
+            "account.positions"
+                if self.stale_for.get() == Some(0) && self.fail_after_stale.get() =>
+            {
+                Called::Unknown("TIMEOUT".to_owned())
+            }
+            "account.positions" if self.stale_for.get() == Some(0) => {
+                Called::Ok(json!({"positions": self.positions.borrow().clone()}))
+            }
+            "account.positions" if self.stale_for.get().is_some() => {
+                let left = self.stale_for.get().unwrap_or(0);
+                self.stale_for.set(Some(left - 1));
+                Called::Ok(json!({"positions": self
+                    .stale_positions
+                    .borrow()
+                    .clone()
+                    .unwrap_or_else(|| self.positions.borrow().clone())}))
             }
             "account.positions" => Called::Ok(json!({"positions": self
                 .stale_positions
