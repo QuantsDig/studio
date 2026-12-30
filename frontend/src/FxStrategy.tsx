@@ -8,6 +8,7 @@ import { HOURS_EXAMPLES, exampleFor, hoursText, readHours, type FxHours } from "
 import type { TrialAsk, TrialConditions } from "./screenBridge";
 import { Term } from "./Term";
 import { t, useLang } from "./i18n";
+import { tn } from "./i18n/nodes";
 import { useSynthetic } from "./showcase";
 
 /** An FX Strategy's script starts with `market(fx, …)` (strategy.md 2.2b); comments and blank lines may come before it. */
@@ -52,9 +53,7 @@ const yearAgo = () => { const d = new Date(); d.setFullYear(d.getFullYear() - 1)
 
 /** The trial on the demo (合成データ) has no FX bars to read (the Service's words named QQL and a code). */
 /** What a trial on the synthetic data says, when the Service gives no words of its own. */
-const TRIAL_DEMO_NOTE = "合成データ（作った値）での試算です。実在の相場・成績ではなく、記録にも残りません。";
-
-const pairText = (pair: string) => pair === MADE_UP_PAIR ? "DIG/JPY（架空）" : pair.replace("_", "/");
+const pairText = (pair: string) => pair === MADE_UP_PAIR ? t("fxt.pairMadeUp") : pair.replace("_", "/");
 
 /** The crypto symbols' trial asks for its two costs (qql.md 2.9a): neither has a default, as the query has none. */
 export function cryptoCostsWhy(spread: string, carry: string): string | undefined {
@@ -69,6 +68,7 @@ const ownOf = (h: FxHours) => ({ start: h.entry_jst?.[0]?.[0] ?? "09:00", end: h
 
 /** The pairs this Strategy is bound to on the FX screen (any version), each with the version bound and whether its signal is on. */
 export function FxBindings({ strategyId }: { strategyId: string }) {
+  useLang();
   const [rows, setRows] = useState<[string, FxWatchRow][]>();
   const [error, setError] = useState("");
   useEffect(() => {
@@ -77,10 +77,10 @@ export function FxBindings({ strategyId }: { strategyId: string }) {
       e => { if (live) setError(e instanceof ApiError ? e.message : String(e)); });
     return () => { live = false; };
   }, [strategyId]);
-  if (error) return <p role="alert">結び付けを読めませんでした: {error}</p>;
+  if (error) return <p role="alert">{t("fxt.bind.error", { error })}</p>;
   if (!rows) return null;
-  return <p className="fx-bindings">{rows.length === 0 ? "為替の画面で、どのペアにも結び付けていません。"
-    : `為替の画面で結び付けているペア: ${rows.map(([p, w]) => `${pairText(p)}（版${w.strategy.version}・合図${w.signal ? "オン" : "オフ"}）`).join("、")}`}</p>;
+  return <p className="fx-bindings">{rows.length === 0 ? t("fxt.bind.none")
+    : t("fxt.bind.list", { pairs: rows.map(([p, w]) => t("fxt.bind.row", { pair: pairText(p), version: w.strategy.version, signal: w.signal ? t("fxt.bind.on") : t("fxt.bind.off") })).join(t("fxt.bind.sep")) })}</p>;
 }
 
 /**
@@ -284,43 +284,45 @@ export function FxTrialRunner({ strategy, pairless, rules, varyRules, blocked, r
     if (after?.entry_jst?.length) { setHoursKey("own"); setOwn(ownOf(after)); }
     return onApply?.(numbers, after);
   }
-  return <section className="fx-trial-runner" aria-label="FXの試算">
+  return <section className="fx-trial-runner" aria-label={t("fxt.aria")}>
     <div className="fx-trial-conditions">
-      {anyPair && <label>試すペア<select aria-label="試すペア" data-fx-trial-field="pair" value={pair} onChange={e => setPair(e.target.value)}>
+      {anyPair && <label>{t("fxt.pair")}<select aria-label={t("fxt.pair")} data-fx-trial-field="pair" value={pair} onChange={e => setPair(e.target.value)}>
         {(pairs ?? []).map(p => <option key={p} value={p}>{pairText(p)}</option>)}
       </select></label>}
-      <label>期間の始まり<input type="date" aria-label="期間の始まり" data-fx-trial-field="period" data-period-from="" value={from} onChange={e => { periodWritten.current = true; setFrom(e.target.value); }} /></label>
-      <label>期間の終わり（含まない）<input type="date" aria-label="期間の終わり" data-fx-trial-field="period" value={to} onChange={e => { periodWritten.current = true; setTo(e.target.value); }} /></label>
+      <label>{t("fxt.from")}<input type="date" aria-label={t("fxt.from")} data-fx-trial-field="period" data-period-from="" value={from} onChange={e => { periodWritten.current = true; setFrom(e.target.value); }} /></label>
+      <label>{t("fxt.toLabel")}<input type="date" aria-label={t("fxt.toAria")} data-fx-trial-field="period" value={to} onChange={e => { periodWritten.current = true; setTo(e.target.value); }} /></label>
       {lastDay && <p className="muted fx-trial-end">{t("fxt.periodEnd", { day: lastDay })}</p>}
-      {heldDays && heldDays.pair === heldPair && <p className="muted fx-trial-held">{pairText(heldDays.pair)} の足は {heldDays.first} 〜 {heldDays.last} にあります。</p>}
-      <label>slippage<Term name="スリッページ" />（bps）<input type="number" inputMode="decimal" min={0} max={1000} step="0.1" aria-label="slippage（bps）" data-fx-trial-field="slippage" value={slippage} onChange={e => setSlippage(e.target.value)} /></label>
+      {heldDays && heldDays.pair === heldPair && <p className="muted fx-trial-held">{t("fxt.held", { pair: pairText(heldDays.pair), first: heldDays.first, last: heldDays.last })}</p>}
+      <label>{tn("fxt.slippage", { term: <Term name="スリッページ" />, input: <input type="number" inputMode="decimal" min={0} max={1000} step="0.1" aria-label={t("fxt.slippageAria")} data-fx-trial-field="slippage" value={slippage} onChange={e => setSlippage(e.target.value)} /> })}</label>
       {crypto && <>
-        <label>スプレッド（bps、仮定）<input type="number" inputMode="decimal" min={0} max={9999} step="0.1" aria-label="スプレッド（bps）" data-fx-trial-field="costs" placeholder="例 10" value={spread} onChange={e => setSpread(e.target.value)} /></label>
-        <label>持ち越しの費用（bps/日）<input type="number" inputMode="decimal" min={0} max={100} step="0.1" aria-label="持ち越しの費用（bps/日）" placeholder="例 4" value={carry} onChange={e => setCarry(e.target.value)} /></label>
+        <label>{t("fxt.spread")}<input type="number" inputMode="decimal" min={0} max={9999} step="0.1" aria-label={t("fxt.spreadAria")} data-fx-trial-field="costs" placeholder={t("fxt.eg10")} value={spread} onChange={e => setSpread(e.target.value)} /></label>
+        <label>{t("fxt.carry")}<input type="number" inputMode="decimal" min={0} max={100} step="0.1" aria-label={t("fxt.carry")} placeholder={t("fxt.eg4")} value={carry} onChange={e => setCarry(e.target.value)} /></label>
       </>}
-      {scriptHours ? <span className="fx-hours-script">動かす時間帯: script の hours(…) のとおり</span> : <label>動かす時間帯<select aria-label="動かす時間帯" data-fx-trial-field="hours" value={hoursKey} onChange={e => setHoursKey(e.target.value)}>
-        <option value="">いつでも（時間帯なし）</option>
-        {HOURS_EXAMPLES.map(x => <option key={x.key} value={x.key}>{x.label}</option>)}
-        <option value="own">時刻を入れる</option>
+      {scriptHours ? <span className="fx-hours-script">{t("fxt.hours.script")}</span> : <label>{t("fxt.hours.label")}<select aria-label={t("fxt.hours.label")} data-fx-trial-field="hours" value={hoursKey} onChange={e => setHoursKey(e.target.value)}>
+        <option value="">{t("fxt.hours.any")}</option>
+        {HOURS_EXAMPLES.map(x => <option key={x.key} value={x.key}>{t(x.label)}</option>)}
+        <option value="own">{t("fxt.hours.own")}</option>
       </select></label>}
       {!scriptHours && hoursKey === "own" && <span className="fx-hours-own">
-        <input type="text" inputMode="numeric" aria-label="入りの始まり（日本時間）" data-fx-trial-field="hours" value={own.start} onChange={e => { const value = e.target.value; setOwn(o => ({ ...o, start: value })); }} />〜
-        <input type="text" inputMode="numeric" aria-label="入りの終わり（日本時間）" value={own.end} onChange={e => { const value = e.target.value; setOwn(o => ({ ...o, end: value })); }} />に建て、
-        <input type="text" inputMode="numeric" aria-label="手じまいの時刻（日本時間）" placeholder="なし" value={own.flat} onChange={e => { const value = e.target.value; setOwn(o => ({ ...o, flat: value })); }} />に手じまい
+        {tn("fxt.own.line", {
+          start: <input type="text" inputMode="numeric" aria-label={t("fxt.own.startAria")} data-fx-trial-field="hours" value={own.start} onChange={e => { const value = e.target.value; setOwn(o => ({ ...o, start: value })); }} />,
+          end: <input type="text" inputMode="numeric" aria-label={t("fxt.own.endAria")} value={own.end} onChange={e => { const value = e.target.value; setOwn(o => ({ ...o, end: value })); }} />,
+          flat: <input type="text" inputMode="numeric" aria-label={t("fxt.own.flatAria")} placeholder={t("fxt.own.none")} value={own.flat} onChange={e => { const value = e.target.value; setOwn(o => ({ ...o, flat: value })); }} />,
+        })}
       </span>}
-      <button type="button" disabled={Boolean(why) || busy} onClick={() => void run()}>{busy ? "試算しています…" : "試算する"}</button>
+      <button type="button" disabled={Boolean(why) || busy} onClick={() => void run()}>{busy ? t("trial.running") : t("trial.run")}</button>
     </div>
-    {hours && <p className="muted">{hoursText(hours)}ます（日本時間、終わりの時刻は含みません）。時間帯の外でも、持っている建玉の損切り・利確・決済の条件は見続けます。{!scriptHours && hoursKey !== "own" && exampleFor((anyPair ? pair : (varyRules ?? rules)?.asset) ?? "").key !== hoursKey ? `このペアには「${exampleFor((anyPair ? pair : (varyRules ?? rules)?.asset) ?? "").label}」の例もあります。` : ""}</p>}
+    {hours && <p className="muted">{t("fxt.hours.line", { text: hoursText(hours) })}{!scriptHours && hoursKey !== "own" && exampleFor((anyPair ? pair : (varyRules ?? rules)?.asset) ?? "").key !== hoursKey ? t("fxt.hours.example", { label: t(exampleFor((anyPair ? pair : (varyRules ?? rules)?.asset) ?? "").label) }) : ""}</p>}
     {crypto
-      ? <p className="muted">日本時間で数えます。暗号資産の足は約定の値で BID・ASK<Term name="BID・ASK" /> が無いので、約定の値の上下にスプレッドの半分ずつ離した値を BID・ASK と仮定します（10 なら値の0.1%の幅）。持ち越しの費用は、建玉が日本時間6:00をまたぐたびに建てた値に対する割合で引きます（取引所の率が1日0.04%なら 4）。どちらも決まった値は置かないので、入れた値が結果を決めます。slippage は足したい分だけ入れます（1 は0.01%）。</p>
-      : <p className="muted">日本時間で数えます。BIDとASK<Term name="BID・ASK" />の差は約定の値段に入っているので、slippage は足したい分だけ入れます（1 は0.01%）。</p>}
+      ? <p className="muted">{tn("fxt.note.crypto", { term: <Term name="BID・ASK" /> })}</p>
+      : <p className="muted">{tn("fxt.note.fx", { term: <Term name="BID・ASK" /> })}</p>}
     {why && !busy && <p role="status" className="strategy-blocked">{why}</p>}
     {error && <p role="alert">{error}</p>}
     {varying && <FxVaryRunner rules={varying} blocked={why} onApply={apply} described={described} strategy={varyRules && strategy ? strategy : undefined}
       conditions={why ? undefined : { asset: varying.asset ?? assetOfPair(pair), from, to, slippage_bps: bps, ...costs, hours, ...(scriptHours ? { hoursFixed: true } : {}) }} />}
     {result && <div className="qql-page fx-trial-result">
-      {demoOf(result) && <p role="note" className="fx-trial-demo">{demoOf(result)!.note || TRIAL_DEMO_NOTE}</p>}
-      {result.run_page && <p><a href={result.run_page}>この試算の結果のページを開く</a></p>}
+      {demoOf(result) && <p role="note" className="fx-trial-demo">{demoOf(result)!.note || t("fxt.demoTrial")}</p>}
+      {result.run_page && <p><a href={result.run_page}>{t("fxt.resultLink")}</a></p>}
       <FxTrial saved={result} />
     </div>}
   </section>;

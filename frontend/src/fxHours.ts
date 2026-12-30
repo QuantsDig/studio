@@ -14,9 +14,9 @@ const ZONES: Record<string, MessageKey> = { "Europe/London": keyOf("fx.clock.lon
 export const hoursClock = (h: FxHours | FxZoneHours) => "zone" in h ? t("fx.clock.dst", { name: ZONES[h.zone] ? t(ZONES[h.zone]) : h.zone }) : t("fx.clock.jst");
 
 /** The examples on the screen (2026-12-01: the hours the spread is as usual). NZD pairs close earlier. */
-export const HOURS_EXAMPLES: { key: string; label: string; hours: FxHours }[] = [
-  { key: "0900-0530", label: "9:00〜翌5:30（5:30に手じまい）", hours: { entry_jst: [["09:00", "05:30"]], flat_jst: "05:30" } },
-  { key: "0900-0230", label: "9:00〜翌2:30（2:30に手じまい）", hours: { entry_jst: [["09:00", "02:30"]], flat_jst: "02:30" } },
+export const HOURS_EXAMPLES: { key: string; label: MessageKey; hours: FxHours }[] = [
+  { key: "0900-0530", label: keyOf("fxt.hours.ex0530"), hours: { entry_jst: [["09:00", "05:30"]], flat_jst: "05:30" } },
+  { key: "0900-0230", label: keyOf("fxt.hours.ex0230"), hours: { entry_jst: [["09:00", "02:30"]], flat_jst: "02:30" } },
 ];
 
 /** The example for a pair (`NZD_JPY`, or an asset `gmo.fx.nzdjpy.m1`): 2:30 for NZD, else 5:30. */
