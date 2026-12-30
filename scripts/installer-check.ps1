@@ -51,12 +51,13 @@ function Get-Api($path) { Invoke-RestMethod -TimeoutSec 20 "http://127.0.0.1:810
 function Wait-Up { for ($i = 0; $i -lt 90; $i++) { if ((Status '/api/health') -eq 200) { return $true }; Start-Sleep 2 }; return $false }
 function Listed { @(Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -eq 'Quants Dig Studio' } | ForEach-Object DisplayVersion) -join ', ' }
 
-$newFile = Get-ChildItem installers\new -Filter *setup.exe -Recurse | Select-Object -First 1
-$releasedFile = Get-ChildItem installers\previous -Filter *setup.exe -Recurse | Select-Object -First 1
-if (-not $newFile -or -not $releasedFile) { throw 'an installer is missing under installers\' }
+. (Join-Path $PSScriptRoot 'installer-name.ps1')
+# One installer in each folder, by either name (scripts/installer-name.ps1); not one, or more than one, stops.
+$newFile = Find-Installer 'installers\new'
+$releasedFile = Find-Installer 'installers\previous'
 $new = $newFile.FullName
 $released = $releasedFile.FullName
-$newVersion = [regex]::Match($newFile.Name, '_([^_]+)_x64-.*setup\.exe$').Groups[1].Value
+$newVersion = Get-InstallerVersion $newFile.Name
 $dir = "$env:LOCALAPPDATA\Quants Dig Studio"
 $exe = "$dir\quantsdig-desktop.exe"
 $identifierRoot = "$env:LOCALAPPDATA\$identifier"

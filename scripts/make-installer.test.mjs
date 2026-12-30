@@ -135,8 +135,8 @@ test("without a folder of connectors: the steps of the workflow in their order, 
   assert.ok(at.every((i) => i >= 0) && at.every((i, k) => k === 0 || i > at[k - 1]), `${order.join(" | ")} in ${log.join(" | ")}`);
   assert.match(log.find((l) => l.startsWith("RUSTFLAGS=")), /--remap-path-prefix=\/home\/tester=\/home --remap-path-prefix=\/home\/tester\/\.cargo=\/cargo/);
   assert.deepEqual(configOf(log), { version: "2026.12.29" });
-  // The installer without its space, the checksum that names it, the ledger's line.
-  const name = "QuantsDigStudio_2026.12.29_x64-setup.exe";
+  // The installer under the name it is put by (no space, no `+`), the checksum that names it, the ledger's line.
+  const name = "QuantsDig-Setup-2026.12.29.exe";
   assert.deepEqual(fs.readdirSync(f.bundle).sort(), [name, "SHA256SUMS.txt", "ledger-entry.json"]);
   const sha = crypto.createHash("sha256").update("installer bytes").digest("hex");
   assert.equal(fs.readFileSync(path.join(f.bundle, "SHA256SUMS.txt"), "utf8"), `${sha}  ${name}\n`);
@@ -149,6 +149,24 @@ test("without a folder of connectors: the steps of the workflow in their order, 
   assert.deepEqual(entry.artifacts, [{ kind: "installer", name, sha256: sha }]);
 });
 
+test("a tag's version (YYYY.M.D+N) names the installer YYYY.M.D.N, the same in the file, SHA256SUMS.txt and the ledger's line; a version with a space stops before the installer is built", { skip }, () => {
+  const f = fixture();
+  const r = f.run(["-Version", "2026.12.24+3"]);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.deepEqual(configOf(f.lines()), { version: "2026.12.24+3" });
+  const name = "QuantsDig-Setup-2026.12.24.3.exe";
+  assert.deepEqual(fs.readdirSync(f.bundle).sort(), [name, "SHA256SUMS.txt", "ledger-entry.json"]);
+  const sha = crypto.createHash("sha256").update("installer bytes").digest("hex");
+  assert.equal(fs.readFileSync(path.join(f.bundle, "SHA256SUMS.txt"), "utf8"), `${sha}  ${name}\n`);
+  const entry = JSON.parse(fs.readFileSync(path.join(f.bundle, "ledger-entry.json"), "utf8"));
+  assert.deepEqual(entry.artifacts, [{ kind: "installer", name, sha256: sha }]);
+  const bad = fixture();
+  const stop = bad.run(["-Version", "2026.12.24 3"]);
+  assert.equal(stop.status, 2, stop.stdout + stop.stderr);
+  assert.match(stop.stderr, /-Version has a character a file name should not have/);
+  assert.ok(!bad.lines().some((l) => l.startsWith("npm") || l.startsWith("npx")), bad.lines().join("\n"));
+});
+
 test("without -Checks the app's checks are not run, and a build that is not of a tag is named by the day of its commit; -Ai off and -Sign", { skip }, () => {
   const f = fixture();
   const r = f.run(["-Ai", "off"]);
@@ -157,7 +175,7 @@ test("without -Checks the app's checks are not run, and a build that is not of a
   assert.ok(!log.some((l) => /^cargo (fmt|clippy|test)/.test(l)), log.join("\n"));
   const day = new Date(Number(sh(f.repo, "show", "-s", "--format=%ct", "HEAD")) * 1000);
   assert.deepEqual(configOf(log), { version: `${day.getUTCFullYear()}.${day.getUTCMonth() + 1}.${day.getUTCDate()}` });
-  assert.ok(fs.readdirSync(f.bundle).some((n) => /_x64-noai-setup\.exe$/.test(n)), fs.readdirSync(f.bundle).join(","));
+  assert.ok(fs.readdirSync(f.bundle).some((n) => /^QuantsDig-Setup-\d+\.\d+\.\d+-noai\.exe$/.test(n)), fs.readdirSync(f.bundle).join(","));
   // -Sign without the key stops before anything is made; with it, the config asks for the update files.
   const stop = f.run(["-Sign"], { TAURI_SIGNING_PRIVATE_KEY: "" });
   assert.equal(stop.status, 2);

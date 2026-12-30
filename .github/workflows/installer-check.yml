@@ -31,7 +31,7 @@ jobs:
       - name: fetch the two installers
         shell: pwsh
         run: |
-          gh release download $env:PREVIOUS -R $env:GITHUB_REPOSITORY -p '*setup.exe' -D installers/previous
+          gh release download $env:PREVIOUS -R $env:GITHUB_REPOSITORY -p '*setup.exe' -p 'QuantsDig-Setup-*.exe' -D installers/previous
           if ($LASTEXITCODE) { throw "no installer in the release $env:PREVIOUS" }
           # A build without the screen's AI (`ai=off`, handed out from beta2) names its artifact -noai.
           gh run download $env:RUN_ID -R $env:GITHUB_REPOSITORY -n quantsdig-desktop-windows -D installers/new
