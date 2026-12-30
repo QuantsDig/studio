@@ -45,6 +45,8 @@ const REREAD_EVERY_MS: i64 = 30_000;
 /// An entry sent with no answer, of which the provider answers that it has no record: waited
 /// for this long after it was sent (a record may show late), then let go.
 pub(crate) const NO_RECORD_FOR_MS: i64 = 600_000;
+/// A close sent with no answer: the person is told if its result is still not known after this long.
+pub(crate) const CLOSE_TELLS_MS: i64 = 120_000;
 
 /// How long the positions of the account may stay unread, with an entry unsettled, before the person is told.
 const UNREAD_TELLS_MS: i64 = NO_RECORD_FOR_MS;
@@ -936,6 +938,16 @@ fn settle(
             log(json!({"event": "fx_auto_gone", "pair": pair, "strategy": strategy}));
             continue;
         };
+        // A close sent before with no known result is looked up before another is sent: one that is at the broker (or
+        // filled) is not sent again. It is taken for not taken when the broker says it was refused, cancelled or
+        // expired, or has no record of it after [`NO_RECORD_FOR_MS`] with the position still of the size it was sent
+        // for (a list that leaves out the orders that are filled says "no record" of one that was). While it is not
+        // known, nothing is sent.
+        if unsettled_close(
+            account, ledger, venue, &book, entry, position, pair, now, log,
+        )? {
+            continue;
+        }
         let plan_id = new_plan_id(now);
         let mut steps: Vec<Value> = Vec::new();
         for guard in guards(&book.plans, id) {
@@ -968,6 +980,71 @@ fn settle(
         send(account, ledger, venue, line, now, log)?;
     }
     Ok(())
+}
+
+/// Whether a close sent for the entry `entry` with no known result is still not known (so that no other is sent).
+/// Each look asks the broker about it; what is found is written to the ledger. `position` is the one held now.
+#[allow(clippy::too_many_arguments)]
+fn unsettled_close(
+    account: &BoundAccount,
+    ledger: &Ledger,
+    venue: &dyn Venue,
+    book: &Book,
+    entry: &PlanState,
+    position: &Position,
+    pair: &str,
+    now: i64,
+    log: &dyn Fn(Value),
+) -> Result<bool, Response> {
+    let mut waiting = false;
+    for old in book.after("exit", entry.id()) {
+        let Some(index) = old.steps.iter().position(|s| {
+            s["kind"] == "MARKET"
+                && s["position_effect"] == "CLOSE"
+                && matches!(s["state"].as_str(), Some("SENT" | "UNKNOWN"))
+        }) else {
+            continue;
+        };
+        let close = old.steps[index].clone();
+        let n = close["n"].as_u64().unwrap_or(0);
+        let sent = close["sent_at"].as_i64().unwrap_or(now);
+        let mut old = old.clone();
+        let mut here = false;
+        match lookup(venue, account, &close["client_id"]) {
+            Lookup::Found(record) => {
+                let changed = of_record(&record);
+                let state = changed["state"].as_str().unwrap_or_default().to_owned();
+                seen(ledger, &mut old, n, now, changed)?;
+                // At the broker, or filled: not sent again. Refused, cancelled or expired: it did not close.
+                here = !matches!(state.as_str(), "REJECTED" | "CANCELLED" | "EXPIRED");
+            }
+            Lookup::Absent
+                if now - sent >= NO_RECORD_FOR_MS
+                    && dec(&close["size"]).is_some_and(|size| size == position.size) =>
+            {
+                set(
+                    ledger,
+                    &mut old,
+                    n,
+                    now,
+                    json!({"state": "REJECTED", "reason": "NO_RECORD"}),
+                )?;
+            }
+            // No record yet, or the broker did not answer: not known.
+            _ => here = true,
+        }
+        if here
+            && now - sent >= CLOSE_TELLS_MS
+            && lock(&CLOSE_TOLD).insert(format!("{}/{}", account.account_id, old.id()))
+        {
+            log(json!({
+                "event": "fx_auto_exit_unsettled", "pair": pair,
+                "strategy": entry.plan["auto"]["strategy"]["id"],
+            }));
+        }
+        waiting |= here;
+    }
+    Ok(waiting)
 }
 
 /// A part of the trade closed (`scale_out`, a lot's `max_bars`): `qty` times the first
@@ -1109,6 +1186,10 @@ fn part(
 static NO_POSITION_TOLD: Mutex<std::collections::BTreeSet<String>> =
     Mutex::new(std::collections::BTreeSet::new());
 const NO_POSITION_TOLD_MOST: usize = 4_096;
+/// The closes sent with no answer whose result was not known for [`CLOSE_TELLS_MS`], as told since the Service
+/// started (account and plan; a start of the Service forgets them).
+static CLOSE_TOLD: Mutex<std::collections::BTreeSet<String>> =
+    Mutex::new(std::collections::BTreeSet::new());
 
 /// Whether anything of the ledger still needs a look: a signal neither ordered for nor
 /// written off, a plan on its way, a limit resting, a position held.
@@ -1423,6 +1504,7 @@ pub(crate) fn restarted() {
     lock(&REREAD).clear();
     lock(&APPEARED).clear();
     lock(&UNREAD_TOLD).clear();
+    lock(&CLOSE_TOLD).clear();
     lock(&UNSETTLED_TOLD).clear();
     lock(&SIGNALS.0).clear();
     AWAKE.store(true, Ordering::SeqCst);
@@ -1476,6 +1558,9 @@ pub(crate) const UNSETTLED_AUTO_TEXT: &str = "為替の自動の新規の注文�
 
 /// Told once when an entry's result is not known and the positions could not be read for [`UNREAD_TELLS_MS`]: a
 /// position the entry may have opened is then not known, and has no stop and no close from the rules.
+pub(crate) const CLOSE_UNSETTLED_AUTO_SUBJECT: &str =
+    "QuantsDig 為替の自動の決済の結果が分かりません";
+pub(crate) const CLOSE_UNSETTLED_AUTO_TEXT: &str = "為替の自動の決済の注文を送りましたが、結果が分かりません。結果が分かるまで、新しい決済は送りません。建玉が残っていると、損切りのない状態かもしれません。QuantsDig を動かしている機械の画面で、建玉と注文を確かめてください。";
 pub(crate) const UNREAD_AUTO_SUBJECT: &str =
     "QuantsDig 為替の自動の注文で、建玉を確認できていません";
 pub(crate) const UNREAD_AUTO_TEXT: &str = "為替の自動の新規の注文の結果が分からないまま、取引先の建玉を、しばらく確認できていません。その新規が建っていると、規則の損切りや手じまいは出ません。同じ結び付けの新しい新規は送りません。QuantsDig を動かしている機械の画面で、建玉と注文を確かめてください。";
@@ -1489,6 +1574,9 @@ pub(crate) fn told_of(line: &Value) -> Option<(&'static str, &'static str)> {
         }
         Some("fx_auto_unsettled_position") => Some((UNSETTLED_AUTO_SUBJECT, UNSETTLED_AUTO_TEXT)),
         Some("fx_auto_unsettled_unread") => Some((UNREAD_AUTO_SUBJECT, UNREAD_AUTO_TEXT)),
+        Some("fx_auto_exit_unsettled") => {
+            Some((CLOSE_UNSETTLED_AUTO_SUBJECT, CLOSE_UNSETTLED_AUTO_TEXT))
+        }
         _ => None,
     }
 }

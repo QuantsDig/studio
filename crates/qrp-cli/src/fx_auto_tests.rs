@@ -1538,7 +1538,7 @@ fn an_exit_of_the_time_of_an_entry_that_follows_it_does_not_close_that_entrys_po
 // An entry sent whose result is not known: no new entry until it is (an order the broker took
 // may be filled; a second one for the next call would double the position).
 
-use super::super::auto::NO_RECORD_FOR_MS;
+use super::super::auto::{CLOSE_TELLS_MS, NO_RECORD_FOR_MS};
 
 fn entries_sent(m: &Marked) -> usize {
     m.desk
@@ -1798,6 +1798,15 @@ fn a_second_close_read_from_a_late_position_is_refused_and_opens_nothing() {
     m.look();
     assert_eq!(m.events("fx_plan_stopped"), 1);
     m.desk.later(11_000);
+    m.look();
+    assert_eq!(
+        closes_sent(&m),
+        1,
+        "nothing is sent while the first is not known"
+    );
+    // The broker has no record of it, and the position still reads as it did: after the wait for a record that may
+    // show late, a second close is sent.
+    m.desk.later(NO_RECORD_FOR_MS);
     m.look();
     // A second close is sent, for the one position by its number: the broker refuses it (a close
     // of a position that is not there, provider.md §4.6), and nothing is opened by it.
@@ -2211,4 +2220,139 @@ fn an_entry_is_not_let_go_while_the_positions_cannot_be_read() {
     m.desk.later(31_000);
     m.look();
     assert_eq!(m.lines("gone").len(), 1, "read, and nothing stands: let go");
+}
+
+// ---------------------------------------------------------------------------------------
+// A close that was sent and whose result is not known: no other close is sent until it is.
+
+/// An entry held, then its exit sent, the exit's answer lost, and the exit's plan stopped for want of an answer.
+/// `reaches`: the exit was taken and filled at the broker (its record cannot be read for now); else it never
+/// reached the broker.
+fn exit_with_no_answer(reaches: bool) -> Marked {
+    let m = Marked::new();
+    m.call(&mark(), &signal(true, T0));
+    assert_eq!(m.desk.fake.positions.borrow().len(), 1);
+    m.desk.later(BAR);
+    let held = m.desk.fake.positions.borrow().clone();
+    if reaches {
+        m.desk.fake.lose_answer.set(true);
+    } else {
+        m.desk.fake.drop_order.set(true);
+    }
+    m.call(&mark(), &signal(false, T0 + BAR));
+    if reaches {
+        m.desk.fake.list_fails.set(true);
+        // The close was taken and filled at the broker; the reading of the positions is late: it still shows the
+        // position.
+        *m.desk.fake.stale_positions.borrow_mut() = Some(held);
+    }
+    m.desk.later(16_000);
+    m.look();
+    assert_eq!(m.events("fx_plan_stopped"), 1);
+    assert_eq!(closes_sent(&m), 1);
+    m
+}
+
+#[test]
+fn a_close_with_no_record_is_waited_for_and_the_person_is_told_once() {
+    let _one = super::super::auto::one_worker();
+    let m = exit_with_no_answer(false);
+    for _ in 0..3 {
+        m.desk.later(31_000);
+        m.look();
+    }
+    assert_eq!(closes_sent(&m), 1, "no second close while it is not known");
+    assert_eq!(m.events("fx_auto_exit_unsettled"), 0, "not yet");
+    m.desk.later(CLOSE_TELLS_MS);
+    m.look();
+    m.desk.later(31_000);
+    m.look();
+    assert_eq!(m.events("fx_auto_exit_unsettled"), 1, "said once");
+    assert_eq!(closes_sent(&m), 1);
+    // Told, and the words carry no pair, account or number.
+    let (subject, text) = told_of(&json!({"event": "fx_auto_exit_unsettled"})).unwrap();
+    assert!(subject.contains("決済") && !text.chars().any(|c| c.is_ascii_digit()));
+    // The broker has no record after the wait, and the position is as it was: not taken, and another close goes.
+    m.desk.later(NO_RECORD_FOR_MS);
+    m.look();
+    assert_eq!(closes_sent(&m), 2);
+    assert!(m.desk.fake.positions.borrow().is_empty(), "closed by it");
+    let first = m
+        .lines("step")
+        .iter()
+        .find(|l| l["set"]["reason"] == "NO_RECORD")
+        .cloned()
+        .expect("the first close is written as not taken");
+    assert_eq!(first["set"]["state"], "REJECTED");
+}
+
+#[test]
+fn a_close_whose_position_is_not_the_size_it_was_sent_for_is_not_sent_again_without_a_record() {
+    let _one = super::super::auto::one_worker();
+    let m = exit_with_no_answer(false);
+    // Part of the position went (the first close may have been filled in part).
+    m.desk.fake.positions.borrow_mut()[0]["quantity"] = json!("40");
+    m.desk.later(NO_RECORD_FOR_MS + 31_000);
+    m.look();
+    m.desk.later(NO_RECORD_FOR_MS);
+    m.look();
+    assert_eq!(
+        closes_sent(&m),
+        1,
+        "nothing is sent over what may be a part"
+    );
+    assert_eq!(m.events("fx_auto_exit_unsettled"), 1);
+}
+
+#[test]
+fn a_close_whose_record_cannot_be_read_is_never_sent_again_and_is_told() {
+    let _one = super::super::auto::one_worker();
+    let m = exit_with_no_answer(false);
+    m.desk.fake.list_fails.set(true);
+    for _ in 0..4 {
+        m.desk.later(NO_RECORD_FOR_MS);
+        m.look();
+    }
+    assert_eq!(closes_sent(&m), 1);
+    assert_eq!(m.events("fx_auto_exit_unsettled"), 1);
+    // The list answers again, with no record (the wait is long past): another close goes.
+    m.desk.fake.list_fails.set(false);
+    m.desk.later(31_000);
+    m.look();
+    assert_eq!(closes_sent(&m), 2);
+}
+
+#[test]
+fn a_close_found_filled_is_not_sent_again_though_the_position_still_reads() {
+    let _one = super::super::auto::one_worker();
+    let m = exit_with_no_answer(true);
+    assert!(
+        m.desk.fake.positions.borrow().is_empty(),
+        "the close was filled"
+    );
+    m.desk.fake.list_fails.set(false);
+    for _ in 0..3 {
+        m.desk.later(31_000);
+        m.look();
+    }
+    assert_eq!(closes_sent(&m), 1, "found filled: no second close");
+    let found = m
+        .lines("step")
+        .iter()
+        .any(|l| l["set"]["state"] == "FILLED");
+    assert!(found, "what was found is written");
+}
+
+#[test]
+fn a_close_the_broker_refused_is_sent_again_at_once() {
+    let _one = super::super::auto::one_worker();
+    let m = exit_with_no_answer(false);
+    let id = m.desk.fake.placed().last().unwrap()["client_id"].clone();
+    m.desk.fake.orders.borrow_mut().push(json!({
+        "client_id": id, "state": "REJECTED", "filled_quantity": "0", "reason": "BROKER_REJECTED",
+    }));
+    m.desk.later(31_000);
+    m.look();
+    assert_eq!(closes_sent(&m), 2, "refused: it did not close");
+    assert!(m.desk.fake.positions.borrow().is_empty());
 }

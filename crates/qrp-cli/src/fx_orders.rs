@@ -2125,11 +2125,46 @@ pub(crate) fn advance(
                     return Ok(());
                 }
             }
-            Called::Refused(code) | Called::Later(code) if guard => {
+            // A protective order is sent again, with the same values and a name of its own, only when it is plain
+            // that the broker did not take it (nothing is open because of the call) and that sending it later may be
+            // taken: the provider says the call may be made again (`retryable`), or the broker refused it
+            // (`BROKER_REJECTED`: the rate may have been in the way). A refusal that the same values cannot get
+            // past (the rules, the unit, a consent, a right, an account) is not sent again: the plan stops at once
+            // and the person is told. A call with no answer is looked up, never sent again.
+            Called::Later(code) => {
+                if guard {
+                    again(ledger, plan, n, now, &json!(code))?;
+                    continue;
+                }
+                set(
+                    ledger,
+                    plan,
+                    n,
+                    now,
+                    json!({"state": "REJECTED", "reason": code}),
+                )?;
+            }
+            Called::Refused(code) if guard && code == "BROKER_REJECTED" => {
                 again(ledger, plan, n, now, &json!(code))?;
                 continue;
             }
-            Called::Refused(code) | Called::Later(code) => {
+            Called::Refused(code) if guard => {
+                set(
+                    ledger,
+                    plan,
+                    n,
+                    now,
+                    json!({"state": "REJECTED", "reason": code}),
+                )?;
+                return stop(
+                    ledger,
+                    plan,
+                    now,
+                    "PROTECT_NOT_ATTACHED",
+                    "損切り・利確の注文を付けられませんでした。同じ値では通らない断りなので、送り直しません。建玉は守られていません。建玉の行から付け直すか、決済してください",
+                );
+            }
+            Called::Refused(code) => {
                 set(
                     ledger,
                     plan,
