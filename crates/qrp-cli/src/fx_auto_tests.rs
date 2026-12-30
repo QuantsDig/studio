@@ -2758,3 +2758,115 @@ fn a_stop_put_again_for_a_part_that_the_broker_refuses_is_not_put_again_at_every
     assert_eq!(tried, 1, "one try for the part not known");
     assert_eq!(part_orders(&m).len(), 1);
 }
+
+// ---------------------------------------------------------------------------------------
+// An answer that does not say "not taken" is not read as "not taken": the entry is looked up, and nothing new is
+// sent for the binding until the look-up settles it.
+
+/// An entry whose `orders.place` is answered as `wire`; `taken` is whether the broker took the order all the same.
+fn entry_answered(taken: bool, wire: Result<Value, qrp_provider::session::CallError>) -> Marked {
+    let m = Marked::new();
+    *m.desk.fake.answer_as.borrow_mut() = Some((taken, wire));
+    m.call(&mark(), &signal(true, T0));
+    assert_eq!(entries_sent(&m), 1);
+    m
+}
+
+/// The binding is called once more, and looked at again and again with the Service started again between, for as long
+/// as the window of "no record" has not passed: no entry is sent.
+fn nothing_new_goes(m: &Marked, rounds: i64, what: &str) {
+    m.desk.later(4_000);
+    m.call(&mark(), &signal(true, T0 + 20_000));
+    assert_eq!(entries_sent(m), 1, "{what}: the call that comes");
+    for round in 0..rounds {
+        super::super::auto::restarted();
+        m.desk.later(31_000);
+        m.look();
+        assert_eq!(entries_sent(m), 1, "{what}: round {round}");
+    }
+}
+
+#[test]
+fn an_entry_answered_with_what_does_not_say_it_was_not_taken_is_looked_up_and_not_sent_again() {
+    let _one = super::super::auto::one_worker();
+    let answers = || -> Vec<(&'static str, Result<Value, qrp_provider::session::CallError>)> {
+        vec![
+            ("INTERNAL", wire_error("INTERNAL", false)),
+            ("INTERNAL retryable", wire_error("INTERNAL", true)),
+            ("a code no one knows", wire_error("SOMETHING_NEW", false)),
+            ("a retryable code no one knows", wire_error("SOMETHING_NEW", true)),
+            ("the connection ended", Err(qrp_provider::session::CallError::Closed("eof".to_owned()))),
+            ("a line cut off (an answer with no fields)", Ok(json!({}))),
+            ("an answer that is not a record", Ok(json!({"ok": true}))),
+            ("an answer with no name of the order", Ok(json!({"state": "FILLED", "filled_quantity": "100"}))),
+        ]
+    };
+    for taken in [true, false] {
+        for (what, wire) in answers() {
+            let m = entry_answered(taken, wire);
+            // Not "refused": the plan is not written off as not sent.
+            assert_eq!(m.lines("skip").len(), 0, "{what} taken={taken}");
+            nothing_new_goes(&m, 10, &format!("{what} taken={taken}"));
+            if taken {
+                // The broker's record shows it: the entry is the binding's, and the call that came is not sent.
+                assert_eq!(entries_sent(&m), 1, "{what}");
+                assert_eq!(m.lines("skip")[0]["reason"], "HELD", "{what}");
+            } else {
+                // The broker has none, and says so, for as long as the window needs: only then it is let go.
+                m.desk.later(NO_RECORD_FOR_MS);
+                for _ in 0..3 {
+                    m.desk.later(31_000);
+                    m.look();
+                }
+                assert_eq!(m.lines("gone").len(), 1, "{what}");
+                m.call(&mark(), &signal(true, m.desk.fake.now.get()));
+                assert_eq!(entries_sent(&m), 2, "{what}: let go, a new call goes");
+            }
+        }
+    }
+}
+
+#[test]
+fn an_entry_the_provider_plainly_refused_is_not_waited_for() {
+    let _one = super::super::auto::one_worker();
+    let m = entry_answered(false, wire_error("BROKER_REJECTED", false));
+    assert!(m.lines("gone").is_empty());
+    m.desk.later(31_000);
+    m.look();
+    m.call(&mark(), &signal(true, m.desk.fake.now.get()));
+    assert_eq!(
+        entries_sent(&m),
+        2,
+        "a refusal says nothing is open: the next call goes"
+    );
+}
+
+/// The broker's record of the entry says it is cancelled, and says nothing of how much was filled: that is not "0
+/// filled", so the entry is not written off, and no new one goes, until the number comes.
+#[test]
+fn a_cancelled_entry_with_no_filled_quantity_is_not_read_as_nothing_filled() {
+    let _one = super::super::auto::one_worker();
+    let m = Marked::new();
+    m.desk.fake.lose_answer.set(true);
+    m.desk.fake.rest_entries.set(1);
+    m.call(&mark(), &signal(true, T0));
+    assert_eq!(entries_sent(&m), 1);
+    {
+        let mut orders = m.desk.fake.orders.borrow_mut();
+        orders[0]["state"] = json!("CANCELLED");
+        orders[0].as_object_mut().unwrap().remove("filled_quantity");
+    }
+    for _ in 0..6 {
+        m.desk.later(31_000);
+        m.look();
+        m.call(&mark(), &signal(true, m.desk.fake.now.get()));
+        assert_eq!(entries_sent(&m), 1, "the quantity filled is not known");
+    }
+    // The number comes (nothing filled): the entry is over, and the binding is free.
+    m.desk.fake.orders.borrow_mut()[0]["filled_quantity"] = json!("0");
+    for _ in 0..3 {
+        m.desk.later(31_000);
+        m.look();
+    }
+    assert_eq!(entries_sent(&m), 2, "the call that waited goes now");
+}
