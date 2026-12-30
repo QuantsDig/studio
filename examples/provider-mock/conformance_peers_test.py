@@ -40,6 +40,14 @@ def serve(low, high, kind):
         request = json.loads(line)
         method, params = request["method"], request.get("params") or {}
         out = {"id": request["id"]}
+        if method == "hello" and kind in ("echo-secret", "echo-secret-part", "quiet-secret"):
+            # 渡された鍵の扱い: そのまま・先頭6文字だけを標準エラーに書く相手と、受けても書かない相手(作り物の値だけ)。
+            for value in (params.get("secrets") or {}).values():
+                if kind == "echo-secret":
+                    sys.stderr.write("connecting with " + value + "\n")
+                elif kind == "echo-secret-part":
+                    sys.stderr.write("trace " + value[:6] + " done\n")
+            sys.stderr.flush()
         if method == "hello":
             asked = params["protocol"]
             common = min(version(asked["max"]), version(high))
@@ -128,6 +136,15 @@ class StandardError(unittest.TestCase):
         "a monkey and a keyboard, key pressed",
         "GET https://example.invalid/data?mail=someone@example.invalid",
         "contact someone@example.invalid about the session",
+        # 値の無い普通の文(語はあるが、後に値らしい並びが続かない)
+        "authorization failed (401)",
+        "cookie expired",
+        "token expired, refreshing",
+        "invalid api key",
+        "password incorrect",
+        "missing credential in request",
+        "the secret is not set",
+        "no token given",
     ]
 
     def test_each_form_that_may_hold_a_key_is_caught_without_showing_the_line(self):
@@ -141,6 +158,15 @@ class StandardError(unittest.TestCase):
     def test_an_ordinary_line_is_not_taken_for_a_key(self):
         for line in self.PLAIN_LINES:
             conformance.check_process(peer("0.1", "0.2", "stderr=" + line), False)
+
+    def test_a_word_alone_is_not_a_key_but_a_value_after_it_is(self):
+        # 語の後に値らしい並びが続く時だけ。代入の形(: =)は8文字以上、空白だけの形は数字・大文字・記号を含むか20文字以上。
+        for line in ("token expired, token abc123def456", "bearer eyJhbGciOiJIUzI1.e30.a", "api_key=sk_live_0123456789abcdef", '"api key": "0123456789abcdef0123"'):
+            self.assertTrue(conformance.SECRET_WORDS.search(line), line)
+        for line in ("token expired", "token is expired", "bearer is missing", "cookie: none", "password: ok"):
+            self.assertFalse(conformance.SECRET_WORDS.search(line), line)
+        # 限り(見逃す): 空白だけの形で、英小文字だけの値。
+        self.assertFalse(conformance.SECRET_WORDS.search("token abcdefghij"))
 
     def test_pit_check_hides_the_same_lines_and_pieces_of_a_passed_value(self):
         import importlib.util
@@ -285,6 +311,60 @@ class DataOnly(unittest.TestCase):
         self.assertEqual(code, 1, text)
         self.assertIn("FAIL  2 spec", text)
         self.assertIn("rules.ruleset", text)
+
+
+class HandedSecret(unittest.TestCase):
+    """隣の provider.json が secret を宣言していれば、検査は作り物の鍵を hello に渡し、その値が標準エラーに出たら落とす(語に頼らない)。"""
+
+    def run_with(self, kind, declare=True, **flags):
+        import tempfile
+        with tempfile.TemporaryDirectory() as folder:
+            script = os.path.join(folder, "peer.py")
+            with open(script, "w", encoding="utf-8") as handle:
+                handle.write("# the peer is the test file itself; this file only stands beside provider.json\n")
+            if declare:
+                with open(os.path.join(folder, "provider.json"), "w", encoding="utf-8") as handle:
+                    json.dump({"name": "peer", "version": "1", "params": [{"name": "subscription_key", "kind": "secret", "label": "x"}]}, handle)
+            command = peer("0.1", "0.2", kind) + [script]
+            before = conformance.PROBE_SECRET
+            conformance.PROBE_SECRET = flags.get("probe", True)
+            try:
+                conformance.check_process(command, False)
+            finally:
+                conformance.PROBE_SECRET = before
+
+    def test_a_provider_that_writes_the_handed_key_to_stderr_fails_without_showing_the_line(self):
+        with self.assertRaises(AssertionError) as why:
+            self.run_with("echo-secret")
+        text = str(why.exception)
+        self.assertIn("作り物の鍵の値(の一部)が出ている(1 行", text)
+        self.assertNotIn(conformance.FAKE_SECRET, text)
+
+    def test_the_first_six_characters_alone_are_caught(self):
+        with self.assertRaises(AssertionError) as why:
+            self.run_with("echo-secret-part")
+        self.assertIn("作り物の鍵の値(の一部)が出ている", str(why.exception))
+
+    def test_a_provider_that_takes_the_key_and_writes_nothing_passes(self):
+        self.run_with("quiet-secret")
+
+    def test_nothing_is_handed_without_a_declaration_or_with_the_flag(self):
+        # 宣言が隣に無い: 作り物の鍵は渡さない(提供元の鍵なしの動きを変えない)=書く相手も、書く物が無いので通る。
+        self.run_with("echo-secret", declare=False)
+        # --no-secret-probe: 渡さない。
+        self.run_with("echo-secret", probe=False)
+
+    def test_only_the_names_declared_as_secret_are_handed(self):
+        command = peer("0.1", "0.2")
+        self.assertEqual(conformance.secrets_to_hand(command), {})
+        import tempfile
+        with tempfile.TemporaryDirectory() as folder:
+            script = os.path.join(folder, "p.py")
+            open(script, "w").close()
+            with open(os.path.join(folder, "provider.json"), "w", encoding="utf-8") as handle:
+                json.dump({"params": [{"name": "host", "kind": "string"}, {"name": "api_key", "kind": "secret"}, "x", {"kind": "secret"}]}, handle)
+            self.assertEqual(conformance.secrets_to_hand([script]), {"api_key": conformance.FAKE_SECRET})
+            self.assertEqual(list(conformance.handed_pieces()), [conformance.FAKE_SECRET, conformance.FAKE_SECRET[:6], conformance.FAKE_SECRET[-6:]])
 
 
 if __name__ == "__main__":

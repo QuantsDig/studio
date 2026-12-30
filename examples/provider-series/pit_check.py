@@ -356,11 +356,31 @@ class Budget:
         self.last = time.monotonic()
 
 
-# 鍵が混ざりうる行の印(conformance.py と同じ形)。語(api key のように空白・_・-・. をはさむ形も)、Authorization・Bearer・Cookie、
-# URL の中の user:pw@ と user@(接続先に鍵を埋めた形)。普通の文を消しすぎないよう、key だけ・session だけの語は入れない。
-SECRET_WORDS = re.compile(
-    r"pass(?:word|wd)|secret|(?:api|access|private|auth)[\s_.-]*key|token|authorization|bearer|cookie|credential"
-    r"|[a-z][a-z0-9+.-]*://[^/\s@]+@", re.I)
+# 鍵が混ざりうる行の印(conformance.py と pit_check.py で同じ形)。**語があるだけでは落とさない**: 語(api key のように空白・_・-・. を
+# はさむ形も、Authorization・Bearer・Cookie も)の後に、値らしい並びが続く時だけ。代入の形(`:` か `=`)は 8 文字以上の並び、
+# 空白だけの形(`bearer xxxx`)は、数字・大文字・記号を含む並びか 20 文字以上の並び(英小文字だけの普通の単語 `expired` は通す)。
+# URL の中の user:pw@ と user@ は今までどおり。「authorization failed (401)」「cookie expired」のような値の無い文は鍵らしい行にしない。
+# 限り: 空白だけの形で、英小文字だけの鍵は見逃す。値そのものは、検査が渡した作り物の鍵(conformance.py)・渡した環境変数の値(pit_check.py)で別に見る。
+class _SecretLine:
+    _WORD = r"(?:pass(?:word|wd)|secret|(?:api|access|private|auth)[\s_.-]*key|token|authorization|bearer|cookie|credential)"
+    _VALUE = r"""["']?(?:Bearer\s+|Basic\s+)?["']?(?P<v>[A-Za-z0-9+/=_~.\-]{8,})"""
+    _URL = r"[a-z][a-z0-9+.-]*://[^/\s@]+@"
+    _ASSIGN = _WORD + r"""["']?\s*[:=]\s*""" + _VALUE
+    _LOOSE = _WORD + r"""["']?\s+""" + _VALUE
+    pattern = "|".join([_ASSIGN, _LOOSE, _URL])  # 2つの道具が同じ式かを見るための文字列
+
+    def __init__(self):
+        self._assign = re.compile(self._ASSIGN, re.I)
+        self._loose = re.compile(self._LOOSE, re.I)
+        self._url = re.compile(self._URL, re.I)
+
+    def search(self, line):
+        if self._url.search(line) or self._assign.search(line):
+            return True
+        return any(re.search(r"[0-9A-Z+/=_~.\-]", m.group("v")) or len(m.group("v")) >= 20 for m in self._loose.finditer(line))
+
+
+SECRET_WORDS = _SecretLine()
 PIECE = 6           # 値が長い時、先頭と末尾のこの文字数だけが混ざっていても伏せる
 PIECE_FROM = 12     # 値がこの長さ以上で、空白・/・:・\ を含まない時(鍵らしい値)だけ。パスや URL の値の一部は、普通の文に出やすい
 TAIL_LINES = 5      # 起動できなかった時に出す、標準エラーの最後の行数
