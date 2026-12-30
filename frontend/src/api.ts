@@ -2115,10 +2115,20 @@ export type FxAuto = {
  * `positions_unread` (a Service that has the field) is true when the last look could not read the positions (then `held_unlisted` and `checked_at` are null),
  * and `unread_since` is the time of the first look that could not (UTC ms; null while they are read). Absent: an older Service, which cannot tell "not read yet" from "cannot read".
  */
+/**
+ * `exit_unsettled` of a row of `standing` (a Service that has it; absent from an older one; null when there is no such fact): a close of the automatic
+ * entry whose result is not known (`CLOSE_UNKNOWN`: all of it, `PART_UNKNOWN`: a part), or one the Service did not send because the rule's size is larger than
+ * the position (`OVER_SIZE`, with `wanted` and `held` as numbers in text). `since` is when the close was sent (UTC ms). `stop` is the state of the stop on the position.
+ */
+export type FxExitUnsettled = {
+  kind: "CLOSE_UNKNOWN" | "PART_UNKNOWN" | "OVER_SIZE"; since?: number;
+  stop: "RESTING" | "MISSING" | "NOT_PLACEABLE" | "NONE" | "UNVERIFIED"; wanted?: string; held?: string;
+};
 export type FxStanding = {
   plan_id: string; pair: string; strategy: { id: string; version: number }; decided?: number;
   stands: "ENTERING" | "HELD" | "UNSETTLED"; held_unlisted?: boolean | null; checked_at?: number | null; positions_unread?: boolean; unread_since?: number | null;
   step?: { state?: string; sent_at?: number; side?: string } | null;
+  exit_unsettled?: FxExitUnsettled | null;
 };
 /** `GET /api/fx/auto?account=`: what the signals' orders of the account stand at (the day's signals, plans and reasons are not used by the screen). */
 export type FxAutoBook = { account: string; standing: FxStanding[] };
