@@ -659,3 +659,57 @@ fn only_the_sum_of_the_series_sends_a_price_inside_the_windows_bound_back() {
     same(&mine, &theirs, "1e7 over 40,000 bars");
     assert_eq!(gained(before).taken, 1);
 }
+
+/// Rules of several prices and several windows (one window in several pairs) worked out in one
+/// evaluation, in any order: what the signs of a pair are held for (the price and the two
+/// windows) tells them apart, and each rule is the evaluator's.
+#[test]
+fn rules_of_other_prices_and_windows_in_one_evaluation_keep_their_own_signs() {
+    let _one = lock();
+    let cal = JpDays::default();
+    let mut bars = bars_of(&walk(3000, 150_000, 5, 0.001, 3), 0.004);
+    for k in 0..4 {
+        bars.bid[k] = walk(3000, 150_000, 5, 0.001, 30 + k as u64);
+        bars.ask[k] = bars.bid[k]
+            .iter()
+            .enumerate()
+            .map(|(t, b)| {
+                format!("{:.5}", b + 0.001 * (1 + (t * 7 + k) % 5) as f64)
+                    .parse()
+                    .unwrap()
+            })
+            .collect();
+    }
+    let mut programs = Vec::new();
+    for field in ["close", "bid_close", "ask_close", "open"] {
+        for (a, b) in [(5, 20), (20, 50), (5, 50), (50, 5)] {
+            let (fast, slow) = (
+                format!("rolling_mean(c.{field}, {a})"),
+                format!("rolling_mean(c.{field}, {b})"),
+            );
+            for text in [
+                format!("(({fast} > {slow}) & (lag({fast}, 1) <= lag({slow}, 1)))"),
+                format!("({fast} < {slow})"),
+            ] {
+                programs.push(
+                    BarProgram::compile(&format!("input primary c: fx_bar\n{text}"), &[]).unwrap(),
+                );
+            }
+        }
+    }
+    let mut stepped: Vec<usize> = (0..programs.len()).step_by(5).collect();
+    stepped.extend((0..programs.len()).filter(|i| i % 5 != 0));
+    let orders = [
+        (0..programs.len()).collect::<Vec<_>>(),
+        (0..programs.len()).rev().collect(),
+        stepped,
+    ];
+    for order in orders {
+        let refs: Vec<&BarProgram> = order.iter().map(|&i| &programs[i]).collect();
+        let before = cross_stats();
+        let mine = evaluate_bars(&refs, &bars, &cal).unwrap();
+        assert_eq!(gained(before).taken, 1, "the integer road is taken");
+        let theirs = by_evaluator(|| evaluate_bars(&refs, &bars, &cal).unwrap());
+        same(&mine, &theirs, "prices and windows");
+    }
+}
