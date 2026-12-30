@@ -3038,3 +3038,401 @@ fn a_close_with_no_known_result_says_that_the_stop_taken_off_was_not_put_again()
             .contains("付け直していません")
     );
 }
+
+// ---------------------------------------------------------------------------------------
+// A close after a cancel: what is said when it does not finish, and what is done when the cancelled order had been
+// partly filled.
+
+/// The stop that was taken off for a close is not put again when the close is not known or refused: the stop of the
+/// position is gone, which the person is told, unless another stop still rests on it.
+#[test]
+fn a_whole_close_that_does_not_finish_says_that_the_stop_taken_off_is_not_put_again() {
+    // Not known (its record does not show): stopped as unknown.
+    let desk = Desk::new();
+    let plan = closing_all(&desk);
+    desk.fake.hide_record.set(true);
+    let (_, pressed) = desk.press(&plan);
+    for _ in 0..4 {
+        desk.later(30_000);
+        desk.tick();
+    }
+    let seen = desk.orders();
+    let ours = seen["plans"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["plan_id"] == pressed["plan_id"])
+        .unwrap();
+    assert_eq!(ours["stopped"]["code"], "ORDER_UNKNOWN", "{ours}");
+    let message = ours["stopped"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("外した損切り・利確は付け直していません"),
+        "{message}"
+    );
+    // Refused by the company: the step shows the refusal as it is and the plan is not "stopped" (no message of its
+    // own, as before); only a close that is not known or timed out says the words.
+    let desk = Desk::new();
+    let plan = closing_all(&desk);
+    desk.fake.refuse_markets.set(1);
+    let (_, pressed) = desk.press(&plan);
+    assert_eq!(pressed["steps"][1]["state"], "REJECTED", "{pressed}");
+    assert!(pressed["stopped"].is_null(), "{pressed}");
+    // The plan is over (its state is not changed), and the words about the stop are in `notice`, on the answer to
+    // the press and on the day's orders.
+    assert_eq!(pressed["state"], "DONE", "{pressed}");
+    let words = "外した損切り・利確は付け直していません";
+    assert!(
+        pressed["notice"].as_str().unwrap().contains(words),
+        "{pressed}"
+    );
+    let seen = desk.orders();
+    let ours = seen["plans"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["plan_id"] == pressed["plan_id"])
+        .unwrap();
+    assert!(ours["notice"].as_str().unwrap().contains(words), "{ours}");
+    // Pressed again: the same answer.
+    let (_, again) = desk.press(&plan);
+    assert!(again["notice"].as_str().unwrap().contains(words), "{again}");
+}
+
+/// A close that is refused while another stop still rests on the position says nothing of a stop; a close that is
+/// done has no notice.
+#[test]
+fn a_refused_close_with_another_stop_resting_and_a_done_close_have_no_notice() {
+    let desk = Desk::new();
+    let plan = closing_all(&desk);
+    let (status, other) = desk.arm(
+        json!({"pair": "USD_JPY", "action": "protect", "position": "p0",
+        "stop_pips": "30"}),
+    );
+    assert_eq!(status, 200, "{other}");
+    let (_, put) = desk.press(&other);
+    assert_eq!(put["state"], "DONE", "{put}");
+    desk.fake.refuse_markets.set(1);
+    let (_, pressed) = desk.press(&plan);
+    assert_eq!(pressed["steps"][1]["state"], "REJECTED", "{pressed}");
+    assert!(pressed["notice"].is_null(), "{pressed}");
+    let desk = Desk::new();
+    let plan = closing_all(&desk);
+    let (_, done) = desk.press(&plan);
+    assert_eq!(done["state"], "DONE", "{done}");
+    assert!(done["notice"].is_null(), "{done}");
+}
+
+/// Another stop that still rests on the position (put after the plan was made, so not taken off by it) is not
+/// "no stop": the words are not said.
+#[test]
+fn another_stop_that_rests_is_not_called_no_stop() {
+    let desk = Desk::new();
+    let plan = closing_all(&desk);
+    // A stop put on the position after the close was made: the close's plan does not take it off.
+    let (status, other) = desk.arm(
+        json!({"pair": "USD_JPY", "action": "protect", "position": "p0",
+        "stop_pips": "30"}),
+    );
+    assert_eq!(status, 200, "{other}");
+    let (_, put) = desk.press(&other);
+    assert_eq!(put["state"], "DONE", "{put}");
+    desk.fake.hide_record.set(true);
+    let (_, pressed) = desk.press(&plan);
+    for _ in 0..4 {
+        desk.later(30_000);
+        desk.tick();
+    }
+    let seen = desk.orders();
+    let ours = seen["plans"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["plan_id"] == pressed["plan_id"])
+        .unwrap();
+    assert_eq!(ours["stopped"]["code"], "ORDER_UNKNOWN", "{ours}");
+    let message = ours["stopped"]["message"].as_str().unwrap();
+    assert!(!message.contains("付け直していません"), "{message}");
+}
+
+/// The stop that was cancelled had been partly filled: the close is not sent at the size pressed for, nothing is cut
+/// down, and the person is told (with the words about the stop).
+#[test]
+fn a_cancelled_order_that_was_partly_filled_stops_the_close_before_it_is_sent() {
+    for lost_answer in [false, true] {
+        let desk = Desk::new();
+        let plan = closing_all(&desk);
+        let stop_id = plan["steps"][0]["cancel"].clone();
+        for order in desk.fake.orders.borrow_mut().iter_mut() {
+            if order["client_id"] == stop_id {
+                order["filled_quantity"] = json!("30");
+            }
+        }
+        if lost_answer {
+            *desk.fake.cancel_as.borrow_mut() =
+                Some((true, Err(qrp_provider::session::CallError::Timeout)));
+        }
+        let (_, pressed) = desk.press(&plan);
+        assert_eq!(pressed["state"], "STOPPED", "lost={lost_answer}: {pressed}");
+        assert_eq!(
+            pressed["stopped"]["code"], "CANCEL_PART_FILLED",
+            "{pressed}"
+        );
+        let message = pressed["stopped"]["message"].as_str().unwrap();
+        assert!(
+            message.contains("一部約定していたので、決済は送っていません"),
+            "{message}"
+        );
+        assert!(message.contains("もう一度押してください"), "{message}");
+        assert!(
+            message.contains("外した損切り・利確は付け直していません"),
+            "{message}"
+        );
+        assert_eq!(
+            closes_placed(&desk),
+            0,
+            "nothing was sent at the size pressed for"
+        );
+        assert_eq!(calls_of(&desk, "orders.cancel"), 1);
+    }
+}
+
+/// A cancel of an order that was not filled is as before: the close goes.
+#[test]
+fn a_cancelled_order_that_was_not_filled_lets_the_close_go() {
+    let desk = Desk::new();
+    let plan = closing_all(&desk);
+    let (_, pressed) = desk.press(&plan);
+    assert_eq!(pressed["state"], "DONE", "{pressed}");
+    assert_eq!(closes_placed(&desk), 1);
+}
+
+/// A cancel with nothing after it is done as it was, whether or not the order had been partly filled: the close that
+/// is stopped for a part fill is the one that follows a cancel.
+#[test]
+fn a_cancel_with_no_step_after_it_is_done_though_the_order_was_partly_filled() {
+    let desk = Desk::new();
+    let (_, plan) = desk.arm(buy(Some("20")));
+    desk.press(&plan);
+    desk.later(1_000);
+    let (_, held) = (0, desk.held());
+    let stop = held["positions"][0]["protect"]["client_ids"][0].clone();
+    for order in desk.fake.orders.borrow_mut().iter_mut() {
+        if order["client_id"] == stop {
+            order["filled_quantity"] = json!("30");
+        }
+    }
+    let (status, plan) =
+        desk.arm(json!({"pair": "USD_JPY", "action": "cancel", "client_ids": [stop]}));
+    assert_eq!(status, 200, "{plan}");
+    let (_, pressed) = desk.press(&plan);
+    assert_eq!(pressed["state"], "DONE", "{pressed}");
+    assert!(pressed["stopped"].is_null(), "{pressed}");
+}
+
+/// The words about the stop are said for a close that is not done, and not for one that is (a stop put after it
+/// that is not known has its own words).
+#[test]
+fn the_words_about_the_stop_not_put_again_follow_the_close_and_the_stop_after_it() {
+    let step = |kind: &str, state: &str, extra: Value| {
+        let mut s = json!({"kind": kind, "state": state, "position": "p0"});
+        for (k, v) in extra.as_object().unwrap() {
+            s[k] = v.clone();
+        }
+        s
+    };
+    let plan = |close: &str, stop: &str| PlanState {
+        plan: json!({"plan_id": "x", "action": "close"}),
+        steps: vec![
+            step("CANCEL", "CANCELLED", json!({"cancel": "s0"})),
+            step("MARKET", close, json!({"position_effect": "CLOSE"})),
+            step(
+                "STOP",
+                stop,
+                json!({"position_effect": "CLOSE", "when": "AFTER"}),
+            ),
+        ],
+        stopped: None,
+    };
+    // The close is not done, the stop after it is not sent: said.
+    let plans = [plan("UNKNOWN", "PLANNED")];
+    assert!(protect_not_put(&plans, &plans[0]).is_some());
+    // The close is done, the stop after it was sent and is not known: not said (it may rest).
+    let plans = [plan("FILLED", "UNKNOWN")];
+    assert!(protect_not_put(&plans, &plans[0]).is_none());
+    // The close is done and the stop is still to be put: said.
+    let plans = [plan("FILLED", "PLANNED")];
+    assert!(protect_not_put(&plans, &plans[0]).is_some());
+}
+
+/// A half close that is refused has its stop put again on the rest by the plan itself, so there is no notice.
+#[test]
+fn a_refused_half_close_has_no_notice_since_the_stop_is_put_again() {
+    let desk = Desk::new();
+    let (_, plan) = desk.arm(buy(Some("20")));
+    desk.press(&plan);
+    desk.later(1_000);
+    let (status, plan) =
+        desk.arm(json!({"pair": "USD_JPY", "action": "close", "position": "p0", "size": "50"}));
+    assert_eq!(status, 200, "{plan}");
+    desk.fake.refuse_markets.set(1);
+    let (_, pressed) = desk.press(&plan);
+    assert_eq!(pressed["steps"][1]["state"], "REJECTED", "{pressed}");
+    assert_eq!(pressed["steps"][2]["state"], "PENDING", "{pressed}");
+    assert!(pressed["notice"].is_null(), "{pressed}");
+}
+
+// ---------------------------------------------------------------------------------------
+// The words about the stop not put again are not kept once the position is closed, and are kept while it may be left.
+
+fn refused_whole_close(desk: &Desk) -> Value {
+    let plan = closing_all(desk);
+    desk.fake.refuse_markets.set(1);
+    let (_, pressed) = desk.press(&plan);
+    assert_eq!(pressed["steps"][1]["state"], "REJECTED", "{pressed}");
+    assert!(pressed["notice"].is_string(), "{pressed}");
+    pressed
+}
+
+fn notice_of(desk: &Desk, plan_id: &Value) -> Value {
+    let seen = desk.orders();
+    seen["plans"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["plan_id"] == *plan_id)
+        .unwrap()["notice"]
+        .clone()
+}
+
+fn close_plan(desk: &Desk, size: &str) -> Value {
+    let (status, plan) =
+        desk.arm(json!({"pair": "USD_JPY", "action": "close", "position": "p0", "size": size}));
+    assert_eq!(status, 200, "{plan}");
+    plan
+}
+
+/// Pressed again and the whole close went through: the earlier plan's words are gone.
+#[test]
+fn the_notice_goes_when_a_later_plan_closes_the_whole_position() {
+    let desk = Desk::new();
+    let refused = refused_whole_close(&desk);
+    desk.later(1_000);
+    let again = close_plan(&desk, "100");
+    let (_, done) = desk.press(&again);
+    assert_eq!(done["state"], "DONE", "{done}");
+    assert_eq!(done["steps"][0]["state"], "FILLED", "{done}");
+    assert!(notice_of(&desk, &refused["plan_id"]).is_null());
+}
+
+/// A stop put again that is reached later closes the position: the words that went while it rested do not come back.
+#[test]
+fn the_notice_does_not_come_back_when_a_stop_put_later_is_reached() {
+    let desk = Desk::new();
+    let refused = refused_whole_close(&desk);
+    desk.later(1_000);
+    let (status, put) = desk.arm(
+        json!({"pair": "USD_JPY", "action": "protect", "position": "p0",
+        "stop_pips": "30"}),
+    );
+    assert_eq!(status, 200, "{put}");
+    let (_, put) = desk.press(&put);
+    assert_eq!(put["state"], "DONE", "{put}");
+    assert!(
+        notice_of(&desk, &refused["plan_id"]).is_null(),
+        "a stop rests"
+    );
+    // It is reached: filled at the broker, and the position is gone.
+    let stop = put["steps"][0]["client_id"].clone();
+    for order in desk.fake.orders.borrow_mut().iter_mut() {
+        if order["client_id"] == stop {
+            order["state"] = json!("FILLED");
+            order["filled_quantity"] = json!("100");
+        }
+    }
+    desk.fake.positions.borrow_mut().clear();
+    desk.later(1_000);
+    desk.tick();
+    let seen = desk.orders();
+    let stop_step = seen["plans"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|p| p["steps"].as_array().unwrap().clone())
+        .find(|s| s["client_id"] == stop)
+        .unwrap();
+    assert_eq!(stop_step["state"], "FILLED", "{stop_step}");
+    assert!(
+        notice_of(&desk, &refused["plan_id"]).is_null(),
+        "the position is closed"
+    );
+}
+
+/// A later close that was refused, is not known, or is only a part of the size leaves the words.
+#[test]
+fn the_notice_stays_when_a_later_close_is_refused_not_known_or_only_a_part() {
+    // Refused again.
+    let desk = Desk::new();
+    let refused = refused_whole_close(&desk);
+    desk.later(1_000);
+    desk.fake.refuse_markets.set(1);
+    let again = close_plan(&desk, "100");
+    let (_, second) = desk.press(&again);
+    assert_eq!(second["steps"][0]["state"], "REJECTED", "{second}");
+    assert!(notice_of(&desk, &refused["plan_id"]).is_string());
+    // Not known.
+    let desk = Desk::new();
+    let refused = refused_whole_close(&desk);
+    desk.later(1_000);
+    desk.fake.hide_record.set(true);
+    let again = close_plan(&desk, "100");
+    desk.press(&again);
+    assert!(notice_of(&desk, &refused["plan_id"]).is_string());
+    // Only a part (half) closed: what is left has no stop.
+    let desk = Desk::new();
+    let refused = refused_whole_close(&desk);
+    desk.later(1_000);
+    let half = close_plan(&desk, "50");
+    let (_, done) = desk.press(&half);
+    assert_eq!(done["steps"][0]["state"], "FILLED", "{done}");
+    assert!(notice_of(&desk, &refused["plan_id"]).is_string());
+}
+
+/// The words about the stop are joined to what the stop said with a full stop between, whether or not the words
+/// before ended with one (`CANCEL_FILLED_UNKNOWN` and `CANCEL_UNCONFIRMED` end without one).
+#[test]
+fn the_words_about_the_stop_are_joined_with_a_full_stop() {
+    let said = "外した損切り・利確は付け直していません";
+    // CANCEL_FILLED_UNKNOWN: the cancel was answered with no quantity.
+    let desk = Desk::new();
+    let plan = closing_all(&desk);
+    let id = plan["steps"][0]["cancel"].clone();
+    *desk.fake.cancel_as.borrow_mut() =
+        Some((true, Ok(json!({"client_id": id, "state": "CANCELLED"}))));
+    let (_, pressed) = desk.press(&plan);
+    assert_eq!(
+        pressed["stopped"]["code"], "CANCEL_FILLED_UNKNOWN",
+        "{pressed}"
+    );
+    let message = pressed["stopped"]["message"].as_str().unwrap();
+    assert!(
+        message.contains(&format!("確かめてください。{said}")),
+        "{message}"
+    );
+    assert!(!message.contains("。。"), "{message}");
+    // A sentence that already ends with a full stop gets none more.
+    let desk = Desk::new();
+    let plan = closing_all(&desk);
+    desk.fake.hide_record.set(true);
+    let (_, _) = desk.press(&plan);
+    for _ in 0..4 {
+        desk.later(30_000);
+        desk.tick();
+    }
+    let seen = desk.orders();
+    let ours = seen["plans"].as_array().unwrap().last().unwrap().clone();
+    let message = ours["stopped"]["message"].as_str().unwrap();
+    assert!(
+        message.contains(said) && !message.contains("。。"),
+        "{message}"
+    );
+}

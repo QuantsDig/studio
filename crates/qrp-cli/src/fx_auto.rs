@@ -366,26 +366,28 @@ enum Stands {
 }
 
 /// What an entry's step says was filled: a number above zero as written; for `FILLED` (the whole order, by the word
-/// of the provider) the sum of its fills, or the order's size when no fill is kept; for any other state none (a
+/// of the provider) the order's size, or the sum of its fills when no size is there; for any other state none (a
 /// partial fill with no number above zero is not known, and is not read as "the size ordered").
-fn lot_filled(step: &Value) -> Option<Decimal> {
+pub(crate) fn lot_filled(step: &Value) -> Option<Decimal> {
     if let Some(filled) = dec(&step["filled"]).filter(|f| *f > Decimal::ZERO) {
         return Some(filled);
     }
     if step["state"] != "FILLED" {
         return None;
     }
-    let fills: Decimal = step["fills"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|f| dec(&f["quantity"]))
-        .sum();
-    if fills > Decimal::ZERO {
-        Some(fills)
-    } else {
-        dec(&step["size"])
-    }
+    // The provider says the whole order is filled: the size ordered first (the fills kept may be only some of them,
+    // and their sum would count the position short); the fills only when the size is not there.
+    dec(&step["size"])
+        .filter(|n| *n > Decimal::ZERO)
+        .or_else(|| {
+            let fills: Decimal = step["fills"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|f| dec(&f["quantity"]))
+                .sum();
+            (fills > Decimal::ZERO).then_some(fills)
+        })
 }
 
 fn of_binding(plan: &PlanState, strategy: &str, pair: &str) -> bool {

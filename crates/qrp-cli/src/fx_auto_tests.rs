@@ -2973,3 +2973,96 @@ fn a_partly_filled_entry_with_no_number_above_zero_is_not_read_as_the_size_order
     assert_eq!(entries_sent(&m), 1);
     assert!(m.lines("skip").iter().any(|s| s["reason"] == "HELD"));
 }
+
+// ---------------------------------------------------------------------------------------
+// The stop taken off for an exit had been partly filled; what a lot filled is, when the number is not there.
+
+/// The stop that was put again was reached in part before the next exit took it off: that exit is not sent at the
+/// size it was made for; a later look reads what is left of the position and makes the exit again.
+#[test]
+fn an_exit_whose_cancelled_stop_had_been_partly_filled_is_not_sent_at_the_size_made_for() {
+    let _one = super::super::auto::one_worker();
+    let m = exit_with_no_answer(false);
+    let first = m
+        .desk
+        .fake
+        .placed()
+        .iter()
+        .rfind(|o| o["order_type"]["kind"] == "MARKET" && o["position_effect"] == "CLOSE")
+        .unwrap()["client_id"]
+        .clone();
+    // The close was refused by the broker (so a new exit is made at the next look).
+    m.desk.fake.orders.borrow_mut().push(json!({
+        "client_id": first, "state": "REJECTED", "filled_quantity": "0", "reason": "BROKER_REJECTED",
+    }));
+    let stop = stop_orders(&m);
+    assert_eq!(stop.len(), 1, "the stop put again");
+    for order in m.desk.fake.orders.borrow_mut().iter_mut() {
+        if order["client_id"] == stop[0]["client_id"] {
+            order["filled_quantity"] = json!("30");
+        }
+    }
+    m.desk.later(31_000);
+    m.look();
+    let codes = |m: &Marked| -> Vec<String> {
+        m.lines("note")
+            .iter()
+            .filter_map(|l| l["stopped"]["code"].as_str().map(str::to_owned))
+            .collect()
+    };
+    assert!(
+        codes(&m).iter().any(|c| c == "CANCEL_PART_FILLED"),
+        "{:?}",
+        codes(&m)
+    );
+    assert_eq!(closes_sent(&m), 1, "no close at the size made for");
+    let said: Vec<String> = m
+        .lines("note")
+        .iter()
+        .filter_map(|l| l["stopped"]["message"].as_str().map(str::to_owned))
+        .collect();
+    assert!(
+        said.iter()
+            .any(|t| t.contains("読み直して、あとで出し直します")),
+        "{said:?}"
+    );
+    assert!(
+        said.iter().all(|t| !t.contains("もう一度押してください")),
+        "{said:?}"
+    );
+    // Later looks read the position again and make the exit again.
+    for _ in 0..6 {
+        m.desk.later(31_000);
+        m.look();
+    }
+    assert!(closes_sent(&m) >= 2, "the exit is made again");
+}
+
+#[test]
+fn what_a_filled_order_filled_is_the_size_ordered_before_the_fills_kept() {
+    let step = |filled: Value, fills: Value| json!({"state": "FILLED", "size": "100", "filled": filled, "fills": fills});
+    let lot = super::super::auto::lot_filled;
+    // A number above zero, as written.
+    assert_eq!(
+        lot(&step(json!("100"), json!([]))),
+        Some(Decimal::from(100))
+    );
+    // No number (or 0): the size ordered, though the fills kept are only some of them.
+    let some = json!([{"quantity": "40"}]);
+    assert_eq!(
+        lot(&step(json!("0"), some.clone())),
+        Some(Decimal::from(100))
+    );
+    assert_eq!(
+        lot(&step(Value::Null, some.clone())),
+        Some(Decimal::from(100))
+    );
+    // No size either: the fills.
+    let mut no_size = step(json!("0"), some);
+    no_size["size"] = Value::Null;
+    assert_eq!(lot(&no_size), Some(Decimal::from(40)));
+    // A partial fill with no number above zero: not known.
+    let mut part = step(json!("0"), json!([]));
+    part["state"] = json!("PARTIALLY_FILLED");
+    assert_eq!(lot(&part), None);
+}
