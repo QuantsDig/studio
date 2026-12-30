@@ -160,6 +160,12 @@
 - 送り方
   - 新規・決済の区別（`position_effect`）と、決済する建玉（`close.positions`）を必ず書いて送る。`client_id` は `q<plan_id>s<並びの番号>t<試した回数>`（半角英数36文字まで）。
   - 送る前に台帳へ `SENT` と書く。同じ `client_id` は二度と送らないので、注文に `x-first_send: true` を付け、プロバイダーは会社への重複の照会を省いてよい（gmo-fx 0.6.2。約0.24秒速くなる。プロバイダーが同じプロセスで送った ID の確認は残る）。答えが来ない・切れたは `UNKNOWN` にして、**送り直さず** `orders.list`（`client_id`）で確かめる（provider.md §5.3）。15秒たっても見つからなければ並びを止める（`ORDER_UNKNOWN`）。
+  - **書き込み（`orders.place`・`orders.cancel`・`orders.amend`）の答えは、プロバイダーが「取らなかった」とはっきり言った時だけ「取らなかった」と読む**（2026-12-30）。それ以外は、会社が取った可能性が残るので、結果不明（`UNKNOWN`）として一覧で確かめ、確かめるまで同じ結び付けの新規は送らない（再起動をまたいでも）。読み方の表（置き場はコードの `read_call`）:
+    - 取らなかった（断り。`retryable: false` の時だけ）: `ORDER_NOT_ALLOWED`・`CANCEL_NOT_ALLOWED`・`AMEND_NOT_ALLOWED`・`AMEND_LIMIT`・`BROKER_REJECTED`・`READ_ONLY_STAGE`・`ACCOUNT_AMBIGUOUS`・`AUTH_REQUIRED`・`TRADE_LOCK`・`TERMS_ACCEPT_REQUIRED`・`INVALID_PARAMS`・`METHOD_NOT_FOUND`・`PROTOCOL_MISMATCH`。口座の接続が無い（`NO_ACCOUNT_CONNECTION`）も取らなかった。
+    - 送っていない（`retryable: true` の時だけ。同じ呼び出しをまたできる）: `CONNECT`・`NOT_READY`・`SESSION_BUSY`・`RATE_LIMITED`。提供元につながっていない（`PROVIDER_NOT_CONNECTED`）も送っていない。
+    - 結果不明: `TIMEOUT`、`INTERNAL`、知らない `code`、`retryable` が断りの印と食い違う `code`、接続が切れた（提供元のプロセスが落ちた・行が途中で切れた）、`orders.place` の答えの形が注文の記録でない（`client_id` が送ったものと違う・無い、`state` が文字でない・無い。`BAD_ANSWER`。取消・変更の答えの形の検査は別の変更で足す）。
+    - 読むだけの呼び出し（`orders.list` など）は今までどおり（`retryable` なら送っていない、そうでなければ断り）。
+  - **約定した数量が読めない記録は「0 約定」と読まない**（2026-12-30）: 注文の記録の `filled_quantity` が無い・空・数でない・負・提供元が読めなかったと言う（`x-filled_quantity_unknown: true`）とき、状態が約定・一部約定・取消・失効なら、その段は結果不明（`UNKNOWN`、理由 `FILLED_QUANTITY_UNREADABLE`）のままにして、数が来るまで一覧で読み直す。保留・断りの記録は状態のとおり（数量は書かない）。数量が来れば、そのまま決まる。
   - 約定したら付ける注文は、約定の記録（注文の記録に添えられた約定 `x-fills`、無ければ `fills.list`。その `position_id`）が読めてから送る。プロバイダーが断ったら5秒おき（会社の回数の上限 `RATE_LIMITED` のときは1.5秒後。その間は損切りがないため）に、新しい `client_id` で3回まで試す。3回とも付かなければ並びを止めて画面に言う（`PROTECT_NOT_ATTACHED`）。**自動で成行の決済はしない**。
   - 成行が端を外れて成立しなかった（`EXPIRED`）・断られたときは、後ろの付ける注文は出さない（`SKIPPED`）。
   - 取り消しは、消えたこと（`CANCELLED`・`EXPIRED`）を記録で確かめてから次へ進む。消せなければ止める（`CANCEL_NOT_DONE`）。会社が取り消しを受けてまだ済ませていない間（記録の状態が `UNKNOWN`、または約定した IFD・IFDOCO の脚がまだ消えておらず、どの脚も約定していない）は、答えを待つのと同じ15秒まで読み直してから決める（2026-12-08。受けた直後の記録を「消せなかった」と読むと、損切りを外したまま決済を送らずに止まるため）。脚が約定していた時はすぐ止める。

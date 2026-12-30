@@ -31,6 +31,9 @@ struct Fake {
     rate_limit_guards: Cell<u32>,
     /// The next order is taken and its answer is lost.
     lose_answer: Cell<bool>,
+    /// The next `orders.place` is answered as the provider would have it said on the wire (read as the Service
+    /// reads it: [`read_call`]); the flag is whether the broker took the order all the same.
+    answer_as: RefCell<Option<(bool, Result<Value, qrp_provider::session::CallError>)>>,
     /// The next order is taken, with a record that only shows later.
     hide_record: Cell<bool>,
     /// The next order never reaches the broker (its answer is lost, and nothing is kept).
@@ -77,6 +80,7 @@ impl Fake {
             min_unit: RefCell::new(json!(1)),
             rate_limit_guards: Cell::new(0),
             lose_answer: Cell::new(false),
+            answer_as: RefCell::new(None),
             hide_record: Cell::new(false),
             drop_order: Cell::new(false),
             drop_place_number: Cell::new(0),
@@ -367,7 +371,15 @@ impl Venue for Fake {
                     None => Called::Refused("CANCEL_NOT_ALLOWED".to_owned()),
                 }
             }
-            "orders.place" => self.place(params),
+            "orders.place" => {
+                let Some((taken, wire)) = self.answer_as.borrow_mut().take() else {
+                    return self.place(params);
+                };
+                if taken {
+                    let _ = self.place(params);
+                }
+                read_call(method, params, wire)
+            }
             _ => Called::Refused("METHOD_NOT_FOUND".to_owned()),
         }
     }
@@ -2530,4 +2542,207 @@ fn what_is_made_from_the_distances_is_fitted_toward_the_entry_price_and_never_to
     assert_eq!(step["stop_price"], "150.2", "{plan}");
     assert_eq!(step["take_price"], "149.701", "{plan}");
     assert!(desk.fake.placed().is_empty());
+}
+
+// ---------------------------------------------------------------------------------------
+// What the answer of a call that writes comes to: only a plain refusal is "not taken".
+
+/// An error of the provider as it comes on the wire.
+fn wire_error(code: &str, retryable: bool) -> Result<Value, qrp_provider::session::CallError> {
+    Err(qrp_provider::session::CallError::Provider(
+        qrp_provider::ProviderError {
+            code: code.to_owned(),
+            message: "x".to_owned(),
+            retryable,
+            needs_human: false,
+            detail: None,
+        },
+    ))
+}
+
+#[test]
+fn a_call_that_writes_is_not_taken_as_refused_unless_the_provider_plainly_says_so() {
+    let params = json!({"client_id": "c1"});
+    let place = |wire| read_call("orders.place", &params, wire);
+    // Plainly not taken: refused.
+    for code in [
+        "ORDER_NOT_ALLOWED",
+        "CANCEL_NOT_ALLOWED",
+        "AMEND_NOT_ALLOWED",
+        "AMEND_LIMIT",
+        "BROKER_REJECTED",
+        "READ_ONLY_STAGE",
+        "ACCOUNT_AMBIGUOUS",
+        "AUTH_REQUIRED",
+        "TRADE_LOCK",
+        "TERMS_ACCEPT_REQUIRED",
+        "INVALID_PARAMS",
+        "METHOD_NOT_FOUND",
+        "PROTOCOL_MISMATCH",
+    ] {
+        assert_eq!(
+            place(wire_error(code, false)),
+            Called::Refused(code.to_owned()),
+            "{code}"
+        );
+        // The same code said to be one to try again is not plain: nothing is assumed.
+        assert_eq!(
+            place(wire_error(code, true)),
+            Called::Unknown(code.to_owned()),
+            "{code} retryable"
+        );
+    }
+    // Never handed over: later.
+    for code in ["CONNECT", "NOT_READY", "SESSION_BUSY", "RATE_LIMITED"] {
+        assert_eq!(
+            place(wire_error(code, true)),
+            Called::Later(code.to_owned()),
+            "{code}"
+        );
+        assert_eq!(
+            place(wire_error(code, false)),
+            Called::Unknown(code.to_owned()),
+            "{code} not retryable"
+        );
+    }
+    // The rest may have been taken: unknown.
+    for (code, retryable) in [
+        ("TIMEOUT", true),
+        ("TIMEOUT", false),
+        ("INTERNAL", false),
+        ("INTERNAL", true),
+        ("SOMETHING_NEW", false),
+        ("SOMETHING_NEW", true),
+        ("BROKER_5003", true),
+    ] {
+        assert_eq!(
+            place(wire_error(code, retryable)),
+            Called::Unknown(code.to_owned()),
+            "{code}"
+        );
+    }
+    assert_eq!(
+        place(Err(qrp_provider::session::CallError::Timeout)),
+        Called::Unknown("TIMEOUT".to_owned())
+    );
+    assert_eq!(
+        place(Err(qrp_provider::session::CallError::Closed(
+            "eof".to_owned()
+        ))),
+        Called::Unknown("CONNECTION_CLOSED".to_owned())
+    );
+    // Cancel and amend are read the same way; what only reads keeps the plain reading.
+    assert_eq!(
+        read_call("orders.cancel", &params, wire_error("INTERNAL", false)),
+        Called::Unknown("INTERNAL".to_owned())
+    );
+    assert_eq!(
+        read_call("orders.amend", &params, wire_error("SOMETHING_NEW", true)),
+        Called::Unknown("SOMETHING_NEW".to_owned())
+    );
+    assert_eq!(
+        read_call("orders.list", &params, wire_error("INTERNAL", false)),
+        Called::Refused("INTERNAL".to_owned())
+    );
+    assert_eq!(
+        read_call("orders.list", &params, wire_error("SOMETHING_NEW", true)),
+        Called::Later("SOMETHING_NEW".to_owned())
+    );
+}
+
+#[test]
+fn an_answer_to_a_place_that_is_not_the_record_of_the_order_is_unknown() {
+    let params = json!({"client_id": "c1"});
+    let place = |answer: Value| read_call("orders.place", &params, Ok(answer));
+    let bad = Called::Unknown("BAD_ANSWER".to_owned());
+    assert!(place(json!({"client_id": "c1", "state": "PENDING", "filled_quantity": "0"})).is_ok());
+    assert!(
+        place(json!({"client_id": "c1", "state": "PENDING"})).is_ok(),
+        "no number: read by the record"
+    );
+    assert_eq!(place(json!({"client_id": "c1"})), bad, "no state");
+    assert_eq!(place(json!({"state": "FILLED"})), bad, "no name");
+    assert_eq!(
+        place(json!({"client_id": "other", "state": "FILLED"})),
+        bad,
+        "another order's"
+    );
+    assert_eq!(
+        place(json!({"client_id": "c1", "state": 3})),
+        bad,
+        "state is not text"
+    );
+    assert_eq!(place(json!({})), bad);
+    assert_eq!(place(json!(null)), bad);
+    assert_eq!(place(json!("ok")), bad);
+    assert_eq!(place(json!([])), bad);
+}
+
+impl Called {
+    fn is_ok(&self) -> bool {
+        matches!(self, Called::Ok(_))
+    }
+}
+
+#[test]
+fn a_filled_quantity_that_is_missing_or_not_a_number_is_not_read_as_nothing_filled() {
+    let record = |state: &str, filled: Value| {
+        let mut r = json!({"client_id": "c1", "state": state});
+        if !filled.is_null() {
+            r["filled_quantity"] = filled;
+        }
+        r
+    };
+    // A number: as the provider wrote it.
+    let read = of_record(&record("FILLED", json!("100")));
+    assert_eq!(
+        (&read["state"], &read["filled"]),
+        (&json!("FILLED"), &json!("100"))
+    );
+    let read = of_record(&record("CANCELLED", json!("0")));
+    assert_eq!(
+        (&read["state"], &read["filled"]),
+        (&json!("CANCELLED"), &json!("0"))
+    );
+    let read = of_record(&record("CANCELLED", json!(40)));
+    assert_eq!(
+        (&read["state"], &read["filled"]),
+        (&json!("CANCELLED"), &json!("40"))
+    );
+    // Not a number: what the state says of the fill is not known, and no number is made up.
+    for given in [
+        Value::Null,
+        json!(""),
+        json!("  "),
+        json!("many"),
+        json!("-1"),
+        json!(true),
+        json!([]),
+    ] {
+        for state in ["FILLED", "PARTIALLY_FILLED", "CANCELLED", "EXPIRED"] {
+            let read = of_record(&record(state, given.clone()));
+            assert_eq!(read["state"], "UNKNOWN", "{state} {given}");
+            assert_eq!(
+                read["reason"], "FILLED_QUANTITY_UNREADABLE",
+                "{state} {given}"
+            );
+            assert!(
+                read.get("filled").is_none_or(Value::is_null),
+                "{state} {given}: {read}"
+            );
+        }
+        // Nothing is said of a fill by a pending or a refused order: its state stays.
+        for state in ["PENDING", "REJECTED"] {
+            let read = of_record(&record(state, given.clone()));
+            assert_eq!(read["state"], state, "{state} {given}");
+            assert!(
+                read.get("filled").is_none_or(Value::is_null),
+                "{state} {given}: {read}"
+            );
+        }
+    }
+    // The provider says that it could not read the number: the same, whatever it wrote.
+    let mut flagged = record("CANCELLED", json!("0"));
+    flagged["x-filled_quantity_unknown"] = json!(true);
+    assert_eq!(of_record(&flagged)["state"], "UNKNOWN");
 }

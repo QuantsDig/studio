@@ -1764,10 +1764,24 @@ fn seen(
 
 /// What a provider's record of an order sets on its step.
 fn of_record(record: &Value) -> Value {
-    let mut changed = json!({
-        "state": record["state"].as_str().unwrap_or("UNKNOWN"),
-        "filled": record["filled_quantity"].as_str().unwrap_or("0"),
-    });
+    let state = record["state"].as_str().unwrap_or("UNKNOWN");
+    let mut changed = json!({"state": state});
+    // The quantity filled is not made up: a record with none, or one that is not a number (or that the provider
+    // says it could not read: `x-filled_quantity_unknown`), has no `filled`, and a state that says how much was
+    // done (filled, partly filled, cancelled, expired) is then not known: the order stays unsettled and is looked
+    // up again until the number comes. A pending or refused order did nothing yet that a number would tell.
+    let filled = filled_quantity(record);
+    match &filled {
+        Some(number) => changed["filled"] = json!(number),
+        None if matches!(
+            state,
+            "FILLED" | "PARTIALLY_FILLED" | "CANCELLED" | "EXPIRED"
+        ) =>
+        {
+            changed["state"] = json!("UNKNOWN");
+        }
+        None => {}
+    }
     for (ours, theirs) in [
         ("avg_price", "avg_price"),
         ("reason", "reason"),
@@ -1786,7 +1800,24 @@ fn of_record(record: &Value) -> Value {
     if let Some(position) = record["x-fills"][0]["position_id"].as_str() {
         changed["position"] = json!(position);
     }
+    if filled.is_none() && changed["state"] == "UNKNOWN" && state != "UNKNOWN" {
+        changed["reason"] = json!("FILLED_QUANTITY_UNREADABLE");
+    }
     changed
+}
+
+/// The quantity a record says is filled, as the number's text: a decimal string (or a JSON number) that is not
+/// below zero. None when it is missing, empty, not a number, or flagged unknown by the provider.
+fn filled_quantity(record: &Value) -> Option<String> {
+    if record["x-filled_quantity_unknown"] == true {
+        return None;
+    }
+    let given = &record["filled_quantity"];
+    let number = dec(given)?;
+    (number >= Decimal::ZERO).then(|| match given {
+        Value::String(written) => written.trim().to_owned(),
+        _ => text(number),
+    })
 }
 
 /// The order of a step, as `orders.place` takes it.
@@ -1836,6 +1867,79 @@ fn order_of(account: &BoundAccount, pair: &str, step: &Value, now: i64) -> Value
         order["close"] = json!({"positions": [{"id": position, "quantity": step["size"]}]});
     }
     order
+}
+
+/// The methods that change something at the broker: what they came to is read with care (see [`read_call`]).
+fn writes(method: &str) -> bool {
+    matches!(method, "orders.place" | "orders.cancel" | "orders.amend")
+}
+
+/// The codes with which a provider plainly says that it did not take the call (the broker or the provider refused
+/// it; nothing is open because of it).
+const PLAIN_REFUSALS: &[&str] = &[
+    "ORDER_NOT_ALLOWED",
+    "CANCEL_NOT_ALLOWED",
+    "AMEND_NOT_ALLOWED",
+    "AMEND_LIMIT",
+    "BROKER_REJECTED",
+    "READ_ONLY_STAGE",
+    "ACCOUNT_AMBIGUOUS",
+    "AUTH_REQUIRED",
+    "TRADE_LOCK",
+    "TERMS_ACCEPT_REQUIRED",
+    "INVALID_PARAMS",
+    "METHOD_NOT_FOUND",
+    "PROTOCOL_MISMATCH",
+];
+
+/// The codes of a call that never left the provider (it was not connected, busy, or limited): the same call may be
+/// made again.
+const NOT_HANDED_OVER: &[&str] = &["CONNECT", "NOT_READY", "SESSION_BUSY", "RATE_LIMITED"];
+
+/// What a call of the provider came to. A call that changes something at the broker (`orders.place`,
+/// `orders.cancel`, `orders.amend`) is read as "not taken" only when the provider plainly says so; whatever else
+/// comes back (`INTERNAL`, a code no one knows, a time-out, a connection that ended, a line that was cut, an answer
+/// that is not the record of the order) leaves open that the broker took it, and is [`Called::Unknown`]: the order
+/// is looked up, never sent again, and a position it may have opened is not forgotten. A call that only reads keeps
+/// the plain reading (retryable: later; otherwise a refusal).
+pub(crate) fn read_call(
+    method: &str,
+    params: &Value,
+    result: Result<Value, qrp_provider::session::CallError>,
+) -> Called {
+    use qrp_provider::session::CallError;
+    let write = writes(method);
+    match result {
+        Ok(answer) => {
+            // The record of the order that was sent: its own name and a state. Another shape is not an answer.
+            let shapeless = method == "orders.place"
+                && !(answer["client_id"].is_string()
+                    && answer["client_id"] == params["client_id"]
+                    && answer["state"].is_string());
+            if shapeless {
+                Called::Unknown("BAD_ANSWER".to_owned())
+            } else {
+                Called::Ok(answer)
+            }
+        }
+        // The provider's own word for "sent, and no answer" (provider.md §5.3).
+        Err(CallError::Provider(e)) if e.code == "TIMEOUT" => Called::Unknown(e.code),
+        Err(CallError::Provider(e)) if !write && e.retryable => Called::Later(e.code),
+        Err(CallError::Provider(e)) if !write => refusal(e.code, e.detail.as_ref()),
+        Err(CallError::Provider(e))
+            if e.retryable && NOT_HANDED_OVER.contains(&e.code.as_str()) =>
+        {
+            Called::Later(e.code)
+        }
+        Err(CallError::Provider(e))
+            if !e.retryable && PLAIN_REFUSALS.contains(&e.code.as_str()) =>
+        {
+            refusal(e.code, e.detail.as_ref())
+        }
+        Err(CallError::Provider(e)) => Called::Unknown(e.code),
+        Err(CallError::Timeout) => Called::Unknown("TIMEOUT".to_owned()),
+        Err(CallError::Closed(_)) => Called::Unknown("CONNECTION_CLOSED".to_owned()),
+    }
 }
 
 /// A refusal of the provider, with its own class of it when it gave one (`detail["x-class"]`, a string): no
@@ -3011,7 +3115,6 @@ impl Venue for HubVenue<'_> {
     }
 
     fn call(&self, method: &str, params: &Value) -> Called {
-        use qrp_provider::session::CallError;
         match self.hub.call(self.provider, method, params) {
             // A connection with no feature of an account is not "later": nothing was sent, and
             // the same call can never be answered there.
@@ -3019,13 +3122,7 @@ impl Venue for HubVenue<'_> {
                 Called::Refused("NO_ACCOUNT_CONNECTION".to_owned())
             }
             Err(_) => Called::Later("PROVIDER_NOT_CONNECTED".to_owned()),
-            Ok(Ok(answer)) => Called::Ok(answer),
-            // The provider's own word for "sent, and no answer" (provider.md §5.3).
-            Ok(Err(CallError::Provider(e))) if e.code == "TIMEOUT" => Called::Unknown(e.code),
-            Ok(Err(CallError::Provider(e))) if e.retryable => Called::Later(e.code),
-            Ok(Err(CallError::Provider(e))) => refusal(e.code, e.detail.as_ref()),
-            Ok(Err(CallError::Timeout)) => Called::Unknown("TIMEOUT".to_owned()),
-            Ok(Err(CallError::Closed(_))) => Called::Unknown("CONNECTION_CLOSED".to_owned()),
+            Ok(result) => read_call(method, params, result),
         }
     }
 
