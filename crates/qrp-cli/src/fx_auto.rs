@@ -325,6 +325,10 @@ impl Book {
             {
                 Stands::Over
             }
+            // Partly filled, and no number of how much (a row written when a missing number was written as 0): the
+            // size held is not known and is not made up from the size ordered. It is read again until the number
+            // comes.
+            Some("PARTIALLY_FILLED") if lot_filled(step).is_none() => Stands::Unsettled,
             Some("FILLED" | "PARTIALLY_FILLED") => Stands::Held,
             Some("CANCELLED" | "REJECTED" | "EXPIRED" | "SKIPPED") => Stands::Over,
             // Stopped before it was sent, or with no record of it at the broker in the time
@@ -359,6 +363,29 @@ enum Stands {
     /// does not let it go: an answer that never came is not an answer that there is none.
     Unsettled,
     Over,
+}
+
+/// What an entry's step says was filled: a number above zero as written; for `FILLED` (the whole order, by the word
+/// of the provider) the sum of its fills, or the order's size when no fill is kept; for any other state none (a
+/// partial fill with no number above zero is not known, and is not read as "the size ordered").
+fn lot_filled(step: &Value) -> Option<Decimal> {
+    if let Some(filled) = dec(&step["filled"]).filter(|f| *f > Decimal::ZERO) {
+        return Some(filled);
+    }
+    if step["state"] != "FILLED" {
+        return None;
+    }
+    let fills: Decimal = step["fills"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|f| dec(&f["quantity"]))
+        .sum();
+    if fills > Decimal::ZERO {
+        Some(fills)
+    } else {
+        dec(&step["size"])
+    }
 }
 
 fn of_binding(plan: &PlanState, strategy: &str, pair: &str) -> bool {
@@ -1040,19 +1067,56 @@ fn exit_unsettled(book: &Book, entry: &PlanState, account_id: &str) -> Value {
             "MISSING"
         }
     };
+    // The size of the stop that was put again (of a protect plan written since the close, or for the part), and the
+    // size of the position the last look read, with the time it read it: so the screen can say what the stop is for.
+    let sizes = |part: Option<&str>, since: i64| {
+        let put = book
+            .after("protect", entry.id())
+            .filter(|p| match part {
+                Some(id) => p.plan["auto"]["part"] == id,
+                None => p.plan["at"].as_i64().unwrap_or(0) >= since,
+            })
+            .find_map(|p| {
+                p.steps
+                    .iter()
+                    .find_map(|s| s["size"].as_str().map(str::to_owned))
+            });
+        let read = lock(&POSITION_READ)
+            .get(&format!("{account_id}/{}", entry.id()))
+            .cloned();
+        json!({
+            "stop_size": put,
+            "position_size": read.as_ref().map(|(size, _)| size),
+            "position_checked_at": read.as_ref().map(|(_, at)| at),
+        })
+    };
+    let with = |mut row: Value, more: Value| {
+        for (key, value) in more.as_object().cloned().unwrap_or_default() {
+            row[key.as_str()] = value;
+        }
+        row
+    };
     if let Some(close) = book
         .after("exit", entry.id())
         .find_map(|p| unknown_close(p).map(|i| p.steps[i].clone()))
     {
-        return json!({"kind": "CLOSE_UNKNOWN", "since": close["sent_at"],
-            "stop": stop(close["sent_at"].as_i64().unwrap_or(0), entry.steps[0]["stop_price"].as_str().is_some())});
+        let since = close["sent_at"].as_i64().unwrap_or(0);
+        return with(
+            json!({"kind": "CLOSE_UNKNOWN", "since": close["sent_at"],
+                "stop": stop(since, entry.steps[0]["stop_price"].as_str().is_some())}),
+            sizes(None, since),
+        );
     }
     if let Some((part, close)) = book
         .after("part", entry.id())
         .find_map(|p| unknown_close(p).map(|i| (p, p.steps[i].clone())))
     {
         let had = part.steps.iter().any(|s| s["when"] == "AFTER");
-        return json!({"kind": "PART_UNKNOWN", "since": close["sent_at"], "stop": stop(close["sent_at"].as_i64().unwrap_or(0), had)});
+        let since = close["sent_at"].as_i64().unwrap_or(0);
+        return with(
+            json!({"kind": "PART_UNKNOWN", "since": close["sent_at"], "stop": stop(since, had)}),
+            sizes(Some(part.id()), since),
+        );
     }
     over_size(book, entry)
 }
@@ -1100,10 +1164,7 @@ fn over_size(book: &Book, entry: &PlanState) -> Value {
         })
         .filter(|p| book.stands(p) == Stands::Held)
         .map(|lot| {
-            let filled = dec(&lot.steps[0]["filled"]).filter(|f| !f.is_zero());
-            let size = filled
-                .or_else(|| dec(&lot.steps[0]["size"]))
-                .unwrap_or_default();
+            let size = lot_filled(&lot.steps[0]).unwrap_or_default();
             let closed: Decimal = book
                 .after("part", lot.id())
                 .flat_map(|p| p.steps.iter())
@@ -1193,6 +1254,10 @@ fn unsettled_close(
                 "strategy": entry.plan["auto"]["strategy"]["id"],
             }));
         }
+        lock(&POSITION_READ).insert(
+            format!("{}/{}", account.account_id, entry.id()),
+            (text(position.size), now),
+        );
         put_stop_again(
             account, ledger, venue, book, entry, position, sent, now, log,
         )?;
@@ -1517,7 +1582,7 @@ fn part_unsettled(
             }
             if !known && lock(&CLOSE_TOLD).insert(key.clone()) {
                 log(json!({
-                    "event": "fx_auto_exit_unsettled", "pair": old.plan["pair"],
+                    "event": "fx_auto_part_unsettled", "pair": old.plan["pair"],
                     "strategy": entry.plan["auto"]["strategy"]["id"],
                 }));
             }
@@ -1539,6 +1604,12 @@ fn part_unsettled(
         let Some(position) = positions.iter().find(|p| p.id == id) else {
             continue;
         };
+        if !known {
+            lock(&POSITION_READ).insert(
+                format!("{}/{}", account.account_id, entry.id()),
+                (text(position.size), now),
+            );
+        }
         if !resting_now(book, id).is_empty()
             || book
                 .after("protect", entry.id())
@@ -1597,6 +1668,11 @@ static CLOSE_TOLD: Mutex<std::collections::BTreeSet<String>> =
     Mutex::new(std::collections::BTreeSet::new());
 /// The trades whose stop could not be put again while a close is not known, because its value is already past the
 /// rate (account and plan of the entry; read by the screen's field, rebuilt at every look).
+/// The size of the position of a trade whose close is not known, as the last look read it, and when (UTC ms), by
+/// `"{account}/{entry plan}"`: what the screen shows beside the stop that was put again. Memory only.
+static POSITION_READ: Mutex<std::collections::BTreeMap<String, (String, i64)>> =
+    Mutex::new(std::collections::BTreeMap::new());
+
 static CLOSE_STOP_PAST: Mutex<std::collections::BTreeSet<String>> =
     Mutex::new(std::collections::BTreeSet::new());
 
@@ -1915,6 +1991,7 @@ pub(crate) fn restarted() {
     lock(&UNREAD_TOLD).clear();
     lock(&CLOSE_TOLD).clear();
     lock(&CLOSE_STOP_PAST).clear();
+    lock(&POSITION_READ).clear();
     lock(&UNSETTLED_TOLD).clear();
     lock(&SIGNALS.0).clear();
     AWAKE.store(true, Ordering::SeqCst);
@@ -1971,6 +2048,9 @@ pub(crate) const UNSETTLED_AUTO_TEXT: &str = "為替の自動の新規の注文�
 pub(crate) const CLOSE_UNSETTLED_AUTO_SUBJECT: &str =
     "QuantsDig 為替の自動の決済の結果が分かりません";
 pub(crate) const CLOSE_UNSETTLED_AUTO_TEXT: &str = "為替の自動の決済の注文を送りましたが、結果が分かりません。結果が分かるまで、新しい決済は送りません（時間が経っても、送りません）。外した損切りは、付け直せる時は付け直します。建玉が残っていると、損切りのない状態かもしれません。QuantsDig を動かしている機械の画面で、建玉と注文を確かめてください。";
+pub(crate) const PART_UNSETTLED_AUTO_SUBJECT: &str =
+    "QuantsDig 為替の自動の一部決済の結果が分かりません";
+pub(crate) const PART_UNSETTLED_AUTO_TEXT: &str = "為替の自動の一部決済の注文を送りましたが、結果が分かりません。結果が分かるまで、新しい決済は送りません（時間が経っても、送りません）。外した損切り・利確は、残るはずの数量だけ付け直します。建玉が残っていると、損切りのない状態かもしれません。QuantsDig を動かしている機械の画面で、建玉と注文を確かめてください。";
 pub(crate) const PART_OVER_AUTO_SUBJECT: &str = "QuantsDig 為替の自動の一部決済を送りませんでした";
 pub(crate) const PART_OVER_AUTO_TEXT: &str = "規則の一部決済の数量が、QuantsDig が建てて持っている建玉の合計より多いので、送りませんでした（持っている分だけ閉じる、という扱いはしません）。損切り・利確はそのままです。取引先の建玉が、QuantsDig の記録と合っているか、取引先の画面で確かめてください。";
 pub(crate) const UNREAD_AUTO_SUBJECT: &str =
@@ -1988,6 +2068,9 @@ pub(crate) fn told_of(line: &Value) -> Option<(&'static str, &'static str)> {
         Some("fx_auto_unsettled_unread") => Some((UNREAD_AUTO_SUBJECT, UNREAD_AUTO_TEXT)),
         Some("fx_auto_exit_unsettled") => {
             Some((CLOSE_UNSETTLED_AUTO_SUBJECT, CLOSE_UNSETTLED_AUTO_TEXT))
+        }
+        Some("fx_auto_part_unsettled") => {
+            Some((PART_UNSETTLED_AUTO_SUBJECT, PART_UNSETTLED_AUTO_TEXT))
         }
         Some("fx_auto_part_over") => Some((PART_OVER_AUTO_SUBJECT, PART_OVER_AUTO_TEXT)),
         _ => None,
