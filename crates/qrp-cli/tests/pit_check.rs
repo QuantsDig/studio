@@ -56,3 +56,156 @@ fn the_output_has_no_value_of_a_row_and_the_calls_are_capped() {
     assert!(plan.contains("data.read を呼ぶのは、少なくとも"), "{plan}");
     assert!(!plan.contains("読んだ:"), "a dry run reads nothing: {plan}");
 }
+
+// What the checker says about rows with no publication time, and about a provider that does not
+// start. A small provider of its own, so that the rows can be had with, without and with some
+// publication times.
+
+const FAKE: &str = r#"import json, sys, os
+ROWS = json.loads(sys.argv[1])
+MODE = sys.argv[2]
+if MODE == "crash":
+    sys.stderr.write("Traceback (most recent call last):\n")
+    sys.stderr.write("FileNotFoundError: [Errno 2] No such file or directory: 'missing.csv'\n")
+    sys.stderr.write("auth failed with token=abc123SECRETWORD\n")
+    sys.stderr.write("the value is " + os.environ["PIT_TEST_VALUE"] + " here\n")
+    sys.exit(1)
+if MODE == "silent":
+    sys.exit(1)
+SPEC = {"provider": {"name": "fake-pit", "version": "1"}, "protocol": {"min": "0.1", "max": "0.2"},
+        "kind": "external", "execution": "API", "features": {}, "markets": {},
+        "data": {"datasets": [{"id": "d.d1", "shape": "series", "schema_version": 1, "title": "t",
+                 "entity": {"kind": "custom"}, "period": {"kind": "date", "zone": "UTC", "frequency": "P1D"},
+                 "fields": [{"name": "v", "type": "decimal"}],
+                 "publication": {"stamped": True, "availability": "instant"}, "storage": {"sealed": False},
+                 "access": "GRANTED", "terms": {"storable": "YES"}}]}}
+for line in sys.stdin:
+    request = json.loads(line)
+    method, ident = request["method"], request["id"]
+    if method == "hello":
+        result = {"protocol": "0.2", "provider": {"name": "fake-pit", "version": "1"}, "epoch": "e1",
+                  "instance": {"id": "i-1", "started_at": "2026-01-01T00:00:00Z"}}
+    elif method == "spec":
+        result = SPEC
+    elif method == "data.read":
+        result = {"rows": ROWS, "complete": True}
+    else:
+        result = {}
+    print(json.dumps({"id": ident, "result": result}), flush=True)
+    if method == "shutdown":
+        break
+"#;
+
+fn rows(stamped: &[bool]) -> String {
+    let rows: Vec<String> = stamped
+        .iter()
+        .enumerate()
+        .map(|(i, stamped)| {
+            let day = i + 2;
+            let published = if *stamped {
+                format!(r#","published_at":"2026-01-{day:02}T09:00:00Z""#)
+            } else {
+                String::new()
+            };
+            format!(
+                r#"{{"entity":"a","period":"2026-01-{day:02}","fields":{{"v":"{i}"}}{published}}}"#
+            )
+        })
+        .collect();
+    format!("[{}]", rows.join(","))
+}
+
+/// The exit code, standard output and standard error of the checker against the small provider.
+fn check_fake(mode: &str, rows: &str) -> (i32, String, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("fake.py");
+    std::fs::write(&script, FAKE).unwrap();
+    // The rows and the mode reach the provider by a file, which keeps the quoting of the command out of it.
+    std::fs::write(dir.path().join("rows.json"), rows).unwrap();
+    std::fs::write(
+        &script,
+        FAKE.replace(
+            "ROWS = json.loads(sys.argv[1])\nMODE = sys.argv[2]",
+            &format!(
+                "ROWS = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'rows.json')))\nMODE = {mode:?}"
+            ),
+        ),
+    )
+    .unwrap();
+    let words = python_tools::command(&[&format!("\"{}\"", script.display())]);
+    let checker = python_tools::root().join("examples/provider-series/pit_check.py");
+    let mut command = std::process::Command::new(&python_tools::interpreter()[0]);
+    command
+        .args(&python_tools::interpreter()[1..])
+        .args(["-B", checker.to_str().unwrap()])
+        .args([
+            "--provider",
+            &words.join(" "),
+            "--env-pass",
+            "PIT_TEST_VALUE",
+        ])
+        .env("PIT_TEST_VALUE", "hunter2-value");
+    let out = command.output().unwrap();
+    (
+        out.status.code().expect("ended by a signal"),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn rows_with_every_publication_time_are_said_to_come_out_of_a_read_at_a_time() {
+    let (code, text, _) = check_fake("ok", &rows(&[true, true, true, true]));
+    assert_eq!(code, 2, "{text}");
+    assert!(
+        text.contains("公表時刻つき 4 行・公表時刻なし 0 行"),
+        "{text}"
+    );
+    assert!(text.contains("どの行も公表時刻を持つ"), "{text}");
+    assert!(!text.contains("保存されても"), "{text}");
+}
+
+#[test]
+fn rows_with_no_publication_time_are_said_not_to_come_out_of_a_read_at_a_time_for_past_data() {
+    let (code, text, _) = check_fake("ok", &rows(&[false, false, false, false]));
+    // The verdict and the exit code are the ones of the checks, not of this.
+    assert_eq!(code, 2, "{text}");
+    assert!(text.contains("結果: 失敗なし"), "{text}");
+    assert!(
+        text.contains("公表時刻つき 0 行・公表時刻なし 4 行"),
+        "{text}"
+    );
+    assert!(text.contains("公表時刻つきの行が1行も無い"), "{text}");
+    assert!(text.contains("保存されても、時点を指定した読み"), "{text}");
+    // Not that the rows taken one after another cannot be used.
+    assert!(
+        text.contains("続けて取る行は、取り込んだ時刻から読める"),
+        "{text}"
+    );
+}
+
+#[test]
+fn some_rows_with_a_publication_time_and_some_without_are_counted_apart() {
+    let (code, text, _) = check_fake("ok", &rows(&[true, false, true, false]));
+    assert_eq!(code, 2, "{text}");
+    assert!(
+        text.contains("公表時刻つき 2 行・公表時刻なし 2 行"),
+        "{text}"
+    );
+    assert!(!text.contains("1行も無い"), "{text}");
+    assert!(text.contains("保存されても、時点を指定した読み"), "{text}");
+}
+
+#[test]
+fn a_provider_that_does_not_start_shows_the_end_of_its_standard_error_without_what_may_be_a_key() {
+    let (code, _, error) = check_fake("crash", "[]");
+    assert_eq!(code, 3, "{error}");
+    assert!(error.contains("最後の"), "{error}");
+    assert!(error.contains("FileNotFoundError"), "{error}");
+    // A line with a word that looks like a secret, or the value of a passed variable, is not shown.
+    assert!(!error.contains("SECRETWORD"), "{error}");
+    assert!(!error.contains("hunter2-value"), "{error}");
+    let (code, _, error) = check_fake("silent", "[]");
+    assert_eq!(code, 3, "{error}");
+    assert!(error.contains("何も書かずに終わりました"), "{error}");
+}

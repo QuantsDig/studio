@@ -1,4 +1,4 @@
-<!-- i18n: source=README.md sha256=70d4aae2a619 -->
+<!-- i18n: source=README.md sha256=755253d9ed16 -->
 English edition of [README.md](README.md) (the Japanese text is the original; `node scripts/i18n-sync.mjs check` reports when it changed after this text was written). The checking tools print Japanese by default; add `--lang en` to get English lines (the order of the lines and the exit code are the same). Some files this text points to are in Japanese: `provider.py` (comments), `story.json`, and the documents of the main source tree (`docs/spec/data.md`, `qql.md`, `dsl.md`, `runtime.md`), which are not translated yet.
 
 # A sample of a provider that hands over a series (read-only)
@@ -82,6 +82,10 @@ python .\pit_check.py --provider '"C:\Program Files\My Provider\provider.exe" --
 | 3 | (the reason on standard error) | The check could not start, or it stopped at the upper limit of calls |
 
 Even a pass is not a proof that there is no look-ahead. It is the range of these six properties. Checking that an expression has no look-ahead is another layer.
+
+**"Can it be used in past trials", printed before the `結果:` line**, is a **separate statement of fact** from the verdict above (the verdict and the exit code do not change). "No failure" means that no suspicion of looking ahead was found; it does not mean that the rows can be read in a past trial. It prints the number of rows with and without a publication time in the last answer that read the whole period. A row with no publication time, taken in as past data, is stored but does not show up in a read at a given point in time (`as_of` in QQL, `import alt` in a Strategy). Rows you go on taking after the intake has once reached its end can be read from the time they were taken in (the guide [README.md](../../docs/provider-guide/README.md) section 2, "Passing a file of your own").
+
+**When the provider could not start** (exit code 3), it prints the last few lines of the provider's standard error. A line that may hold a key is not shown (a line with a word such as `password`, `secret`, `api_key` or `token`, or with the value of an environment variable you passed with `--env-pass`). When a provider that needs an environment variable was run without `--env-pass`, the reason shows here.
 
 ## Three points to watch when you add a series
 

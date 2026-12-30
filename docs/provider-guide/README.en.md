@@ -1,4 +1,4 @@
-<!-- i18n: source=README.md sha256=9771658ece52 -->
+<!-- i18n: source=README.md sha256=d55257378051 -->
 # Build your own provider
 
 English edition of [README.md](README.md). The Japanese text is the original; `node scripts/i18n-sync.mjs check` reports when the Japanese changed after this text was written. Some sentences you will meet are still in Japanese: the messages of the QuantsDig Service itself (for example the errors of QQL), the sample providers' own code comments, the main source tree's documents that the samples point to, and the default output of the checking tools (add `--lang en`, see step 3 of section 3).
@@ -36,6 +36,25 @@ Start with **read-only**. Add orders only after the reads are confirmed correct 
 
 A provider that sends orders moves real money when it is wrong. Check the shapes with the mock (`mock`) and the checking tools, and try it first on the company's demo or paper account if there is one.
 
+### Passing a file of your own (CSV and the like) as a series: the publication time
+
+If you pass a file you have (a CSV, an export from a spreadsheet) as a series, **whether you know the publication time of each row, `published_at` (when the source published that value)**, decides from when QuantsDig lets the row be read (specification [data.md](../spec/data.md) 4.23).
+
+| A row of the file | What to do | From when it can be read |
+| --- | --- | --- |
+| The publication time is known (it is in the file, or a document of the source fixes it) | Put it in `published_at` as a UTC RFC 3339 time (`2026-03-03T08:30:00Z`). If it is written in Japan time, turn it into UTC | From that time (for past data and for the ordinary intake alike). It shows up in a read at a given point in time |
+| The publication time is not known | **Do not guess one** (the end of the observation day, 17:30 every day, and the like). Leave out `published_at` (specification [provider.md](../spec/provider.md) 4.8). `pit_check.py` reports a suspected guess as a note in C6 | As below. Past data does not show up in a read at a given point in time |
+
+How a row with no publication time is read (a fact: what QuantsDig does now):
+
+- **When it is taken in as past data** (rows before the intake of that dataset has once reached its end, and rows read again for a period you give): it is stored, but it does **not show up in a read at a given point in time** (`as_of` of `series_rows` in QQL, `import alt` in a Strategy). A `series_rows` that gives no point in time returns all the rows it holds.
+- **What you go on taking from now on** (the ordinary intake after the intake has once reached its end): it can be read from the time it was taken in. It does not show up in a trial at a point in time before that.
+- There is no way, for now, to make past data with no publication time readable by a record of publication dates or by `publication.lag` (the specification says "display only for now; the way to choose is not implemented"). **If you want to use it in a past trial, the only way now is to put the publication time in the row.** If you do not know it, treat the row as one that cannot be used in a past trial.
+
+At the end, `pit_check.py` prints "can it be used in past trials" **apart from** the verdict of the checks. "No failure" means that no suspicion of looking ahead was found; it does not mean that the rows can be read in a past trial. It prints the number of rows with and without a publication time, and how the rows without are read (the verdict and the exit code do not change).
+
+When you start from the sample, replace the `SOURCE` (10 lines) of `examples/provider-series/provider.py` with code that reads your file. If the place of the file is set by an environment variable, write its name in `env_pass` of `provider.json` (QuantsDig passes nothing but `PATH`), and give `pit_check.py` `--env-pass <name>` (or `--provider-json`) too.
+
 ### When QuantsDig does not use a series, and when it refuses an answer
 
 A series you declare with `data.datasets` is **not taken in unless the declaration and the answers are in the form QuantsDig accepts**. What happens differs by whether the declaration or the answer is wrong. (In both cases the verdicts of QuantsDig are fixed in one [table of verdicts](../../crates/qrp-cli/tests/golden/provider_data_verdicts.json), and the test of QuantsDig and the test of the kit read the same table.)
@@ -72,6 +91,8 @@ If any one row of one answer of `data.read` hits one of the following, **all the
 
 ## 3. Steps to build one (read)
 
+**If you only pass data (a series), start from `provider-series`** (not from the template that reads accounts). Copy `examples/provider-series/` to your own working place, and replace the `SOURCE` (10 lines) of `provider.py` with code that reads your data. Besides `conformance.py --readonly` in 3. below, run `pit_check.py` too (section 2, "Passing a file of your own"). For a series of daily bars or of exchange rates, start from the samples in the table of section 2. Steps 1. and 2. below are for a provider that reads accounts.
+
 1. Copy `examples/provider-template/` to your own working place.
 2. In `provider.py`, replace the three functions marked `★ここを書く` ("write here": `read_accounts`, `read_balance`, `read_positions`) with code that calls the company's API. Decide `NAME` and `VERSION`.
 3. Run the check. Fix until it ends with a pass line (the tool prints in Japanese by default: `適合: 落ちた検査なし`; with `--lang en` it prints `Conformance: no check failed`). In the output, a SKIP line saying `対象なし` ("not applicable") means the checks of a feature you did not declare (accounts, orders and so on) were not run. `PART`, and the last line `ただし実データの検査は未実行` ("but the checks against real data were not run"), mean the form of the declaration was checked and the rows you fetched were not looked at (the rows are checked only against the `--mock` counterpart). Neither is a failure, and neither confirms that the values you fetched are right. The exit code differs between the tools: `conformance.py` exits 0 even with a `PART` (1 only when a check failed), and `pit_check.py` exits 2 when something was "unchecked" (1 with `--strict`). Run with no arguments (the bundled sample is the counterpart; it has one key, so C3 is unchecked), `pit_check.py` exits 2. That is not a failure.
@@ -96,6 +117,17 @@ If any one row of one answer of `data.read` hits one of the following, **all the
 3. Open "Data settings" → "View providers" on the QuantsDig screen. If you put the files there after starting QuantsDig, press "Reload". The list also shows the bundled providers (such as gmo-fx) as "unapproved" until they are approved. Choose yours, read the start command and the fingerprint, and **approve**. The approval is for the bytes of that `provider.json`. If you rewrite it later it goes back to unapproved.
 4. Fill in the fields for the destination or the key, if there are any, and save. After the approval a "Check connection" button appears; press it and read the result (whether `hello` passed and whether `spec` could be read). "Check status" is a different display: a list of the facts of the present state. From the command line: `quantsdig provider status <name>` and `quantsdig provider doctor <name>`. The detail shows "Checked on a real account: no (paper only)". This means QuantsDig has no record of having checked that provider on a real account, and today it shows so for every provider. Which account your provider is connected to shows in `env` of the account list.
 5. On the "Accounts" screen, register the provider's account as a QuantsDig account. Before the registration you pass the "confirm before reading" window twice (before reading the account list, and before reading a sample of the balance). The stage at registration is fixed at 1 (read); you change it after the registration. With the template as it is, the account appears as "the template's account" marked [simulated] (because `env` is `SIMULATED`). When you connect your own account, set `env` to the fact (`REAL` for a live account, `PAPER` for a company's demo). The template returns cash only, not buying power or net liquidation value (add them in `read_balance` if you return them).
+
+6. **A provider that passes a series takes the series in, instead of registering an account in 5.** With QuantsDig running (`quantsdig start`), and the provider approved and connected, type these in order. The screen has no way to take a series in.
+   ```
+   quantsdig provider data <name>
+   quantsdig provider data <name> <dataset id>
+   quantsdig provider data <name> <dataset id> --yes
+   ```
+   The first line lists the datasets the provider declared (the place they are taken into, `<name>.<dataset id>.v<schema_version>`, and the fields; for a declaration QuantsDig does not use, the reason). The second prints the plan of the intake only (it asks the provider for nothing and stores nothing: the conditions of storing, the number of rows already taken in, and so on). The third is the intake itself, and when it ends it prints "取り込んだ" (taken in), the place, the number of requests, the rows added, the rows not added because the value was the same, and the rows with no publication time that are not read. The last number is the rows that, as said under "Passing a file of your own" above, do not show up in a read at a given point in time. Add `--yes` only after you have seen the plan. For a dataset whose `terms.storable` is `CONDITIONAL`, add `--terms-ok` too, after you have read the conditions. To read a period again, add `--period-from` and `--period-to`. The API is `POST /api/providers/<name>/data` and passes the same checks.
+   - To take it in every day by itself, write `<name> <dataset id>`, one per line, in the file `provider-data-follow` in the QuantsDig home. Only what comes after you have run the first intake by hand to its end is taken automatically (specification [data.md](../spec/data.md) 4.23).
+   - **What you read it with is QQL**: `{"kind": "series_catalog"}` shows the names and fields, and `{"kind": "series_rows", "relation": "<the place>", "entity": "<key>", "as_of": "<date>"}` shows the rows that could be read at that point in time (`qql_run` of MCP, `POST /api/qql/run` of HTTP; how to write it is in the handbook `docs/handbook/08-qql.md`, "Looking at the catalog and the rows of added data"). A Strategy expression reads it with `import alt` (shut in the distributed build).
+   - A reply to one `data.read` times out after 30 seconds. For a large file or a slow API, cut it in pieces and continue with `next_cursor` (specification provider.md 4.8).
 
 There is no way to rewrite the start command from the screen, the API or an AI. The person in front of that machine places it and approves it.
 

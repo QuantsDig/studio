@@ -6,6 +6,17 @@ Japanese message changes, change its key here (the test `i18n_catalog_test.py` f
 import re
 
 EN = {
+    '\n# 過去の試算で使えるか(上の合否とは別。最後に全期間を読んだ答え %d 行について)': '\n# can it be used in past trials (separate from the verdict above; about the %d rows of the last answer that read the whole period)',
+    '  公表時刻つき %d 行・公表時刻なし %d 行': '  %d rows with a publication time, %d rows without',
+    '  どの行も公表時刻を持つ。過去分として取り込んでも、その公表時刻から、時点を指定した読みに出る(公表時刻が取得元の事実かは、この検査では分からない。C6 の行を見る)': "  Every row has a publication time. Taken in as past data, each row shows up in a read at a given point in time from its publication time (this check cannot tell whether the publication times are the source's facts; see the C6 line)",
+    '  公表時刻つきの行が1行も無い。': '  There is not one row with a publication time.',
+    '  - 公表時刻の無い行は、過去分として取り込む場合(最初の取り込みが最後まで届く前の行、期間を指定して読み直した行)、保存されても、時点を指定した読み(QQL の as_of、Strategy の import alt)には出ない': '  - A row without a publication time, when taken in as past data (rows before the first intake has reached its end, and rows read again for a period given), is stored but does not show up in a read at a given point in time (QQL as_of, Strategy import alt)',
+    '  - 取り込みが一度最後まで届いた後に、続けて取る行は、取り込んだ時刻から読める(この行まで使えないという意味ではない)': '  - Rows taken one after another after the intake has once reached its end can be read from the time they were taken in (this does not mean that those rows cannot be used)',
+    '  - 公表時刻が分かるなら published_at に入れる。分からないなら、推し量って入れない(provider.md 4.8)': '  - If the publication time is known, put it in published_at. If it is not known, do not guess one (provider.md 4.8)',
+    '(秘密らしい語か、渡した環境変数の値を含むので、この行は出さない)': '(this line is not shown: it holds a word that looks like a secret, or the value of an environment variable that was passed)',
+    '…(長いので切った)': '… (cut: too long)',
+    'プロバイダーの標準エラーの最後の %d 行(秘密らしい語・渡した環境変数の値を含む行は出さない):': "The last %d lines of the provider's standard error (lines with a word that looks like a secret or with the value of a passed environment variable are not shown):",
+    'プロバイダーは標準エラーに何も書かずに終わりました(起動コマンド・パス・必要な環境変数(--env-pass)を確かめてください)': 'The provider ended without writing anything to its standard error (check the start command, the paths and the environment variables it needs (--env-pass))',
     "期間も鍵も見ない(任意の引数を無視する正しい実装)": "ignores both the period and the keys (a correct implementation that ignores the optional arguments)",
     "観測の期間が2つ未満(切り詰めて比べられない)": "fewer than two observation periods (cannot be compared after cutting)",
     "公表の時刻を未来へずらす": "shift the publication time into the future",
