@@ -997,6 +997,24 @@ fn the_codes_that_wait_for_a_person_say_so() {
         assert_eq!(e["retryable"], false, "{code}");
     }
     for code in ["BROKER_REJECTED", "CONNECT", "TIMEOUT", "ORDER_NOT_ALLOWED"] {
-        assert_eq!(Fail::new(code, "x").to_json()["needs_human"], false, "{code}");
+        assert_eq!(
+            Fail::new(code, "x").to_json()["needs_human"],
+            false,
+            "{code}"
+        );
     }
+}
+
+#[test]
+fn a_refusal_can_carry_a_detail_and_the_code_is_read_as_before() {
+    let plain = Fail::new("BROKER_REJECTED", "x").to_json();
+    assert!(plain.get("detail").is_none(), "{plain}");
+    let with = Fail::new("BROKER_REJECTED", "x")
+        .with_detail(json!({"x-broker_code": "ERR-423", "x-class": "POSITION"}))
+        .to_json();
+    assert_eq!(with["detail"]["x-class"], "POSITION");
+    assert_eq!(
+        (with["code"].clone(), with["retryable"].clone()),
+        (plain["code"].clone(), plain["retryable"].clone())
+    );
 }
