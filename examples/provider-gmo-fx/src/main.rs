@@ -130,6 +130,8 @@ fn parse_args(args: &[String]) -> Result<Config, String> {
 struct Fail {
     code: &'static str,
     message: String,
+    /// 仕様 §5.1 の `detail`(任意)。`x-` で始まる欄だけを入れる。
+    detail: Option<Value>,
 }
 
 impl Fail {
@@ -137,7 +139,15 @@ impl Fail {
         Fail {
             code,
             message: message.into(),
+            detail: None,
         }
+    }
+
+    /// `detail` を付ける(受け手は知らない欄を無視するので、`code` の読み方は変わらない)。
+    #[cfg_attr(not(feature = "account"), allow(dead_code))] // 使うのは口座の部分だけ
+    fn with_detail(mut self, detail: Value) -> Self {
+        self.detail = Some(detail);
+        self
     }
 
     fn to_json(&self) -> Value {
@@ -145,8 +155,15 @@ impl Fail {
             self.code,
             "CONNECT" | "TIMEOUT" | "RATE_LIMITED" | "NOT_READY"
         );
-        let needs_human = matches!(self.code, "AUTH_REQUIRED" | "TRADE_LOCK" | "TERMS_ACCEPT_REQUIRED");
-        json!({"code": self.code, "message": self.message, "retryable": retryable, "needs_human": needs_human})
+        let needs_human = matches!(
+            self.code,
+            "AUTH_REQUIRED" | "TRADE_LOCK" | "TERMS_ACCEPT_REQUIRED"
+        );
+        let mut out = json!({"code": self.code, "message": self.message, "retryable": retryable, "needs_human": needs_human});
+        if let Some(detail) = &self.detail {
+            out["detail"] = detail.clone();
+        }
+        out
     }
 }
 
