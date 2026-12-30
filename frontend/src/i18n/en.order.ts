@@ -26,5 +26,9 @@ export const enOrder: Partial<Record<MessageKey, string>> = {
   "fxo.f.trailAtrMult": "Trailing ATR multiple",
   "fxo.round": "A width worked out by a rule is rounded down to steps of 0.1 pips, the side nearer the entry. A stop-loss width (recent low or high, ATR, or a stop measured again from the IFDOCO limit) is rounded down so that the loss is never larger than the rule says. A take-profit width (a multiple of the stop-loss) is the rounded-down stop-loss width times the multiple, rounded down again. If it rounds down to 0, nothing is sent and the reason is shown. The value that will be used shows in the strip at the first press. It is sent only at the second press, after you have checked it.",
   "fxo.set.bad": "The order settings hold values that are not accepted ({list}). Nothing is sent until they are corrected in the order settings.",
-  "fxo.close.big": "The size in the order settings ({size} units) is larger than the position to close ({held} units), so nothing is sent. Close it with \"Close all\" or \"Close half\" in the position's row.",
+  "fxo.close.big": "The size in the order settings ({size} units) is larger than the position to close ({held} units), so nothing is sent. Close it with \"Close all\" in the position's row.",
+  "fxo.close.bigPart": "The size in the order settings ({size} units) is larger than the position to close ({held} units), so nothing is sent. Close it with \"Close all\" or \"{button}\" in the position's row.",
+  "fxo.pos.all": "Close all",
+  "fxo.pos.half": "Close half",
+  "fxo.pos.part": "Close {size} units",
 };
