@@ -2303,6 +2303,8 @@ export type FxOrderStep = {
 export type FxOrderRun = {
   plan_id: string; at: number; pair: string; action: FxOrderAction; state: "RUNNING" | "DONE" | "STOPPED";
   stopped: { code: string; message: string } | null; steps: FxOrderStep[];
+  /** Words the Service adds to a plan that is over without being stopped: its close was refused after the stop and take-profit were taken off (state stays DONE). Absent or null: nothing to say. */
+  notice?: string | null;
   /** Who sent it when not the person: `webmcp:<name>`, an AI in the browser by a tool of the screen. */
   by?: string;
 };

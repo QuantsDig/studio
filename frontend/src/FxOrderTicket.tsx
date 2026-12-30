@@ -359,8 +359,8 @@ export default function FxOrderButtons({ trade, quote, pair, pip, bars, settings
     const pressedAt = Date.now(), plan = armed.plan;
     setSending(true);
     try {
-      await fxOrdersApi.send(plan.plan_id, pressedAt);
-      disarm(`送りました（${sideText(armed.side)}）。`); trade.refresh();
+      const run = await fxOrdersApi.send(plan.plan_id, pressedAt);
+      disarm(run.notice ? `決済は通りませんでした。${run.notice}` : `送りました（${sideText(armed.side)}）。`); trade.refresh();
     } catch (e) {
       const code = e instanceof ApiError ? e.code : undefined;
       if (code === "FX_PLAN_BUSY") disarm(`前の注文の並びがまだ途中なので送っていません。${e instanceof ApiError && e.message ? e.message : ""}`);
@@ -515,10 +515,15 @@ function FxOrderSettingsEditor({ value, rule, close, save }: { value: FxOrderSet
 export function FxOrderDesk({ trade, pair, pip, quote }: { trade: FxTrading; pair: string; pip: number; quote?: FxQuote }) {
   const { positions, orders } = trade;
   const stopped = orders?.plans.filter(p => p.state === "STOPPED") ?? [];
+  // A plan that is DONE can still carry words (a close refused after its stop was taken off): said as loudly as a stopped one, never as done only.
+  const noticed = orders?.plans.filter(p => p.state !== "STOPPED" && typeof p.notice === "string" && p.notice !== "") ?? [];
   const stale = positions && Date.now() - positions.as_of > 60_000;
   return <>
     {stopped.map(p => <div key={p.plan_id} role="alert" className="fx-order-stopped">
       <strong>{pairText(p.pair)} の注文が止まりました</strong>（{jstText(p.at)}・{ACTIONS[p.action] ?? p.action}）: {p.stopped?.message ?? p.stopped?.code}
+    </div>)}
+    {noticed.map(p => <div key={`notice-${p.plan_id}`} role="alert" className="fx-order-stopped">
+      <strong>{pairText(p.pair)} の{ACTIONS[p.action] ?? p.action}は通りませんでした</strong>（{jstText(p.at)}）: {p.notice}
     </div>)}
     {/* Its line is there before the positions are read (about 3 s): coming in then, it pushed the Strategy box down. */}
     {!trade.unavailable && trade.account && !positions && !trade.refusal && <details className="fx-order-desk" aria-busy="true">
