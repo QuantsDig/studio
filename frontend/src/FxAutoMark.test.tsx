@@ -1,6 +1,6 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, test, vi } from "vitest";
-import { AutoCell, autoText } from "./FxAutoMark";
+import { AutoCell, autoText, unmarkFacts } from "./FxAutoMark";
 import { setLang } from "./i18n";
 import { rawKeysIn } from "./i18n/rawKeys";
 import { accountApi, fxViewApi, qqlApi, setupApi, type FxWatchRow } from "./api";
@@ -31,6 +31,7 @@ test("a mark is taken off, and offered to be put on, on any device", async () =>
   await waitFor(() => expect(sent).toHaveBeenCalledTimes(2));
   shown.rerender(cell(null));
   expect((await screen.findByRole("status")).textContent).toContain("印を外しました。印を外すと新しい建ては止まりますが、持っている建玉と待っている指値はすぐには消えず");
+  expect((await screen.findByRole("status")).textContent).toContain("結果が分からない新規の注文があるときは、印を外すと、QuantsDig はその注文の結果を追うのをやめます。付け直す前に、取引先の画面で建玉があるか確かめてください。");
   shown.unmount();
 
   render(<AutoCell pair="USD_JPY" binding={row(null)} name="EMAの交差" busy={false} done={done} failed={() => {}} />);
@@ -106,4 +107,9 @@ test("the dialog of a new mark reads in English: the terms, the fields, the stop
   expect(text()).toContain("In the trial of the last year (");
   expect(text().match(/[\u3040-\u30ff\u3400-\u9fff]+/g)).toBeNull();
   expect(rawKeysIn(text())).toEqual([]);
+});
+
+test("says in English too that taking the mark off stops following an entry order with no known result", () => {
+  setLang("en");
+  expect(unmarkFacts()).toContain("If an entry order has no known result, taking the mark off makes QuantsDig stop following it. Before putting the mark back, check at the broker whether a position was opened.");
 });
