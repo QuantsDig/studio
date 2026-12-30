@@ -16,13 +16,14 @@
 //! - The ledger (`<data root>/fx/manual/<account>/<YYYY-MM>.ndjson`, appended only, outside the
 //!   Data Plane) is the person's record of what was shown, sent and filled. It holds prices, so
 //!   it is read only at this machine's screen; the currency log gets times and pips, no price.
-//! - The limits are the user's (2026-11-27): at most [`SIZE_MAX`] of the base currency an
-//!   order; a new position with no stop is warned of, and refused when the positions after it
-//!   would be worth more than [`LEVERAGE_MAX_WITHOUT_STOP`] times the account; whether a
-//!   position may be opened against one of the other side is the account's setting
-//!   (`hedging`). The account's budget, where it has one, is the most the positions after a
-//!   new order may need as margin (one in [`MARGIN_ONE_IN`] of what they are worth, 2026-12-18).
-//!   No count of orders and no loss of a day is limited.
+//! - The person's own orders have no fixed size or leverage limit (2026-12-30, the user: "手動の為替注文の
+//!   固定上限2つは外して良いです"): the size is what the person types, in whole units of the venue's
+//!   `min_unit` (a unit that cannot be read is refused, not guessed); a new position with no stop is warned
+//!   of; whether a position may be opened against one of the other side is the account's setting
+//!   (`hedging`). The account's budget, where it has one, is the most the positions after a new order may
+//!   need as margin (one in [`MARGIN_ONE_IN`] of what they are worth, 2026-12-18). No count of orders and no
+//!   loss of a day is limited. What an AI may send is not loosened: it keeps the two limits the person's
+//!   orders had ([`AI_SIZE_MAX`], [`AI_LEVERAGE_MAX_WITHOUT_STOP`]), asked at its press.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
@@ -39,11 +40,11 @@ use crate::http::Response;
 
 type Answer = Result<Response, Response>;
 
-/// The most of the base currency one order may be for.
-pub const SIZE_MAX: u64 = 100;
-/// A new position with no stop is refused when the positions after it would be worth more
-/// than this many times the account.
-pub const LEVERAGE_MAX_WITHOUT_STOP: u64 = 2;
+/// The most of the base currency one order an AI sends may be for (the person's own orders have no such limit).
+pub const AI_SIZE_MAX: u64 = 100;
+/// A new position with no stop that an AI sends is refused when the positions after it would be worth more than
+/// this many times the account (the person's own orders have no such limit).
+pub const AI_LEVERAGE_MAX_WITHOUT_STOP: u64 = 2;
 /// The part of what the positions are worth that is their margin: one in this many (the
 /// leverage of a person's currency account in Japan, 25).
 pub const MARGIN_ONE_IN: u64 = 25;
@@ -858,7 +859,9 @@ fn worth(
 
 /// The terms of ordering the provider declares for the currency market.
 pub(crate) struct Terms {
-    unit: Decimal,
+    /// The size of one unit of the base currency the venue takes (`min_unit`); none when it is not given or not a
+    /// positive number: no unit is made up for it.
+    pub(crate) unit: Option<Decimal>,
     kinds: Vec<(String, String)>,
     effects: bool,
     /// The protective kinds a new LIMIT order takes with it (`attach: AT_ENTRY`): IFD, IFDOCO.
@@ -880,9 +883,7 @@ pub(crate) fn terms(spec: &Value) -> Terms {
     };
     let effects = first("position_effects");
     Terms {
-        unit: dec(&first("min_unit"))
-            .filter(|u| *u > Decimal::ZERO)
-            .unwrap_or(Decimal::ONE),
+        unit: dec(&first("min_unit")).filter(|u| *u > Decimal::ZERO),
         kinds: first("order_types")
             .as_array()
             .into_iter()
@@ -1094,11 +1095,35 @@ fn invalid(message: &str) -> Response {
     refuse(400, "INVALID_FX_ORDER", message)
 }
 
-/// The limits the screen shows beside the positions.
-fn limits(account: &BoundAccount) -> Value {
+/// The size must be whole units of the venue's `min_unit`; a venue that gives none (or one that is not a positive
+/// number) is not guessed at: the order is refused, since no unit it takes is known.
+fn unit_check(terms: &Terms, size: Decimal) -> Check {
+    match terms.unit {
+        Some(unit) => Check::of(
+            "unit",
+            (size % unit).is_zero(),
+            &format!("数量は {} 通貨の倍数です", text(unit)),
+        )
+        .with("step", json!(text(unit))),
+        None => Check::of(
+            "unit",
+            false,
+            "取引先が数量の単位（min_unit）を示していないか、読めません。単位が分からないので、送りません",
+        ),
+    }
+}
+
+/// What the screen shows beside the positions: the unit of the size the venue takes (`size_unit`, the provider's
+/// `min_unit` as a string, or null when it is not given or cannot be read: no unit is guessed), and the account's
+/// settings. No fixed most of the size and no most of the leverage is given for the person's orders.
+fn limits(account: &BoundAccount, venue: &dyn Venue) -> Value {
+    let unit = venue
+        .spec()
+        .ok()
+        .and_then(|spec| terms(&spec).unit)
+        .map(text);
     json!({
-        "size_max": SIZE_MAX.to_string(),
-        "leverage_max_without_stop": LEVERAGE_MAX_WITHOUT_STOP.to_string(),
+        "size_unit": unit,
         "hedging": account.hedging,
         "ai_trading": account.ai_trading,
         "new_orders_open": account.stage >= 2,
@@ -1208,6 +1233,8 @@ fn draft(
         |kind: &str, effect: &str| terms.kinds.iter().any(|(k, e)| k == kind && e == effect);
     let mut steps: Vec<Value> = Vec::new();
     let mut estimates = json!({});
+    // Why an AI may not send this plan (the person's own press is not asked this); none: it may.
+    let mut ai_refused: Option<String> = None;
     match action {
         "open" | "add" => {
             let side = field("side")
@@ -1266,19 +1293,7 @@ fn draft(
                 account.hedging || !against,
                 "反対の向きの建玉があります。この口座は両建てをしない設定です（決済は建玉から出します）",
             ));
-            checks.push(
-                Check::of(
-                    "size_limit",
-                    size <= Decimal::from(SIZE_MAX),
-                    &format!("1回の数量は {SIZE_MAX} 通貨までです"),
-                )
-                .with("limit", json!(SIZE_MAX.to_string())),
-            );
-            checks.push(Check::of(
-                "unit",
-                (size % terms.unit).is_zero(),
-                &format!("数量は {} 通貨の倍数です", text(terms.unit)),
-            ));
+            checks.push(unit_check(&terms, size));
             if entry == "IFDOCO" {
                 checks.push(Check::of(
                     "entry_stop",
@@ -1314,23 +1329,33 @@ fn draft(
             let leverage = after
                 .zip(equity(&row))
                 .map(|(worth, equity)| (worth / equity).round_dp(2));
-            let limit = Decimal::from(LEVERAGE_MAX_WITHOUT_STOP);
-            let mut guard = Check::of(
-                "leverage",
-                stop.is_some() || leverage.is_some_and(|l| l <= limit),
-                &match leverage {
-                    Some(l) => format!(
-                        "損切りがなく、送った後の実効レバレッジが {} 倍で {LEVERAGE_MAX_WITHOUT_STOP} 倍を超えます。損切りを付けるか、数量を減らしてください",
-                        text(l)
-                    ),
-                    None => "損切りがなく、実効レバレッジを計算できません（レートか口座の時価が読めません）".to_owned(),
-                },
-            )
-            .with("limit", json!(LEVERAGE_MAX_WITHOUT_STOP.to_string()));
+            // The leverage after the order is told, and a new position with no stop is warned of (`stop_present`); it
+            // is no longer refused for it (2026-12-30). What an AI may send keeps the old limit, asked at its press.
+            let mut guard = Check::of("leverage", true, "");
             if let Some(l) = leverage {
                 guard = guard.with("effective", json!(text(l)));
+                if stop.is_none() {
+                    guard.warning = Some(format!(
+                        "損切りがなく、送った後の実効レバレッジは {} 倍です",
+                        text(l)
+                    ));
+                }
             }
             checks.push(guard);
+            // What an AI would be refused for (it keeps the two limits the person's orders had); the person's
+            // own press is not asked this.
+            let ai_limit = if size > Decimal::from(AI_SIZE_MAX) {
+                Some(format!("AI が1回に送れる数量は {AI_SIZE_MAX} 通貨までです"))
+            } else if stop.is_none()
+                && !leverage.is_some_and(|l| l <= Decimal::from(AI_LEVERAGE_MAX_WITHOUT_STOP))
+            {
+                Some(format!(
+                    "損切りがなく、送った後の実効レバレッジが {AI_LEVERAGE_MAX_WITHOUT_STOP} 倍を超えるか計算できないので、AI は送れません。損切りを付けるか、数量を減らしてください"
+                ))
+            } else {
+                None
+            };
+            ai_refused = ai_limit;
             // The account's budget is the most its positions may need as margin (the user,
             // 2026-12-18): the person's order and an AI's alike. An account with no budget
             // is not looked at here (an AI cannot send for one: `post`).
@@ -1507,11 +1532,12 @@ fn draft(
                     size <= position.size,
                     "数量が建玉より多いです",
                 ));
-                checks.push(Check::of(
-                    "unit",
-                    (size % terms.unit).is_zero(),
-                    &format!("数量は {} 通貨の倍数です", text(terms.unit)),
-                ));
+                // The whole of the position is closed whatever the unit (a position the broker shows with an odd
+                // quantity after a partial fill, or a unit that cannot be read, must not keep it open); a part is
+                // asked to be whole units.
+                if size != position.size {
+                    checks.push(unit_check(&terms, size));
+                }
                 checks.push(Check::of(
                     "order_type",
                     declares("MARKET", "CLOSE"),
@@ -1641,6 +1667,7 @@ fn draft(
         "steps": steps,
         "checks": checks.iter().map(Check::json).collect::<Vec<_>>(),
         "estimates": estimates,
+        "ai_refused": ai_refused,
         "dry_run_only": false,
     }))
 }
@@ -2544,6 +2571,13 @@ pub(crate) fn post(
             "この注文の構えは切れています。もう一度構えてください",
         ));
     }
+    // What an AI may send keeps the limits the person's own orders had (size and the leverage of a position with no
+    // stop): the person's press is not asked this. The plan stays for the person to press.
+    if by.is_some()
+        && let Some(why) = held.plan["ai_refused"].as_str()
+    {
+        return Err(refuse(403, "FX_AI_LIMIT", why));
+    }
     // Nothing is asked of the provider between the press and the order (the checks are those
     // of the first press, at most thirty seconds old; the broker has the last word on the
     // position and the margin). What is looked at again is what the Service holds itself:
@@ -2929,7 +2963,7 @@ pub(crate) fn held(
                 "net_liquidation": row["net_liquidation"],
                 "margin": row["x-margin"], "margin_ratio": margin_ratio(&row),
             },
-            "limits": limits(account),
+            "limits": limits(account, venue),
             "as_of": now,
         }),
     ))

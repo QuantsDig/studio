@@ -23,6 +23,8 @@ struct Fake {
     refuse_guards: Cell<u32>,
     /// The code of the refusals of the protective orders (`BROKER_REJECTED` unless set).
     refuse_code: RefCell<Option<String>>,
+    /// What the provider's `min_unit` is (`1` unless set; `null` or a word: it is not given or cannot be read).
+    min_unit: RefCell<Value>,
     /// The class the provider gives to those refusals (`x-class`; none unless set).
     refuse_class: RefCell<Option<String>>,
     /// The next protective orders are refused for the company's rate (`RATE_LIMITED`).
@@ -72,6 +74,7 @@ impl Fake {
             refuse_guards: Cell::new(0),
             refuse_code: RefCell::new(None),
             refuse_class: RefCell::new(None),
+            min_unit: RefCell::new(json!(1)),
             rate_limit_guards: Cell::new(0),
             lose_answer: Cell::new(false),
             hide_record: Cell::new(false),
@@ -276,7 +279,7 @@ impl Fake {
 impl Venue for Fake {
     fn spec(&self) -> Result<Value, Response> {
         Ok(json!({"features": {"orders.place": {
-        "position_effects": ["OPEN", "CLOSE"], "min_unit": 1,
+        "position_effects": ["OPEN", "CLOSE"], "min_unit": self.min_unit.borrow().clone(),
         "order_types": [
             {"kind": "MARKET", "position_effect": "OPEN", "bound": true},
             {"kind": "LIMIT", "position_effect": "OPEN", "attach": "AT_ENTRY", "protect": ["STOP", "OCO"]},
@@ -586,7 +589,9 @@ fn the_second_press_sends_what_was_shown_and_puts_the_stop_on_the_fill() {
     // Times are UTC ms for the screen, whatever form the provider gave.
     assert_eq!(held["positions"][0]["opened_at"], 1_795_737_600_000_i64);
     assert_eq!(pressed["steps"][0]["position"], "p0");
-    assert_eq!(held["limits"]["size_max"], "100");
+    assert_eq!(held["limits"]["size_unit"], "1");
+    assert!(held["limits"].get("size_max").is_none());
+    assert!(held["limits"].get("leverage_max_without_stop").is_none());
     assert_eq!(held["limits"]["hedging"], false);
     // The ledger has the plan, its steps and the fill, with the price.
     let lines = desk.ledger();
@@ -709,40 +714,224 @@ fn one_plan_at_a_time() {
     assert_eq!(desk.fake.placed().len(), 1);
 }
 
+/// The person's own orders have no fixed size or leverage limit (2026-12-30): what they type, in whole units of the
+/// venue's, is what is confirmed, sent and asked of the provider, once each.
 #[test]
-fn the_limits_are_one_hundred_and_twice_the_account_without_a_stop() {
+fn a_size_over_one_hundred_and_a_leverage_over_twice_the_account_go_as_typed() {
     let desk = Desk::new();
+    // 200 with a stop: the plan, the press and the order are 200, and one of each.
     let mut more = buy(Some("20"));
     more["size"] = json!("200");
-    let (status, refused) = desk.arm(more);
-    assert_eq!(status, 409);
-    assert_eq!(check(&refused, "size_limit")["ok"], false);
-    // 100 at 150 against 10,000 is 1.5 times: a warning, and it goes.
-    let (status, plan) = desk.arm(buy(None));
-    assert_eq!(status, 200);
+    let (status, plan) = desk.arm(more);
+    assert_eq!(status, 200, "{plan}");
+    assert!(
+        plan["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["name"] != "size_limit")
+    );
+    assert_eq!(plan["steps"][0]["size"], "200");
+    assert!(
+        plan["ai_refused"].as_str().is_some(),
+        "an AI is still held to 100"
+    );
+    let (status, pressed) = desk.press(&plan);
+    assert_eq!(
+        (status, &pressed["state"]),
+        (200, &json!("DONE")),
+        "{pressed}"
+    );
+    let placed = desk.fake.placed();
+    assert_eq!(
+        placed
+            .iter()
+            .filter(|o| o["position_effect"] == "OPEN")
+            .count(),
+        1
+    );
+    assert_eq!(placed[0]["quantity"], "200");
+    assert_eq!(desk.fake.positions.borrow()[0]["quantity"], "200");
+    // 200 held at 150 against 10,000 is 3 times: another 100 with no stop is taken (it was refused above 2 times),
+    // with the warning and the leverage said.
+    let mut add = buy(None);
+    add["action"] = json!("add");
+    let (status, plan) = desk.arm(add);
+    assert_eq!(status, 200, "{plan}");
+    assert_eq!(check(&plan, "leverage")["ok"], true);
+    assert_eq!(check(&plan, "leverage")["effective"], "4.5");
+    assert!(
+        check(&plan, "leverage")["warning"]
+            .as_str()
+            .unwrap()
+            .contains("4.5")
+    );
+    assert!(check(&plan, "leverage").get("limit").is_none());
     assert_eq!(
         check(&plan, "stop_present")["warning"],
         "損切りが付いていません"
     );
-    assert_eq!(check(&plan, "leverage")["ok"], true);
-    // With a position held, the same order comes to 3 times: refused without a stop, taken
-    // with one.
+    let (status, pressed) = desk.press(&plan);
+    assert_eq!(
+        (status, &pressed["state"]),
+        (200, &json!("DONE")),
+        "{pressed}"
+    );
+    let placed = desk.fake.placed();
+    let adds: Vec<&Value> = placed
+        .iter()
+        .filter(|o| o["position_effect"] == "OPEN")
+        .collect();
+    assert_eq!(adds.len(), 2);
+    assert_eq!(adds[1]["quantity"], "100");
+    // An account whose worth cannot be read: no leverage to say, and the order is not refused for it.
+    *desk.fake.equity.borrow_mut() = "0".to_owned();
+    let (status, plan) = desk.arm(buy(None));
+    assert_eq!(status, 200, "{plan}");
+    assert!(check(&plan, "leverage").get("effective").is_none());
+}
+
+/// What is still asked of every order: the unit of the venue, the position for a close, the budget.
+#[test]
+fn what_is_kept_is_still_refused_the_unit_the_position_and_the_budget() {
+    let mut desk = Desk::new();
+    *desk.fake.min_unit.borrow_mut() = json!(100);
+    let mut off = buy(Some("20"));
+    off["size"] = json!("250");
+    let (status, refused) = desk.arm(off);
+    assert_eq!(status, 409);
+    assert_eq!(check(&refused, "unit")["ok"], false);
+    assert_eq!(check(&refused, "unit")["step"], "100");
+    assert!(desk.fake.placed().is_empty());
+    let mut ok = buy(Some("20"));
+    ok["size"] = json!("1000");
+    assert_eq!(desk.arm(ok).0, 200);
+    assert_eq!(desk.held()["limits"]["size_unit"], "100");
+    // A close over the position is refused.
     desk.fake.holds("p9", "USD_JPY", "BUY", "100", "150.000");
+    let close = json!({"pair": "USD_JPY", "action": "close", "position": "p9", "size": "200"});
+    let (status, refused) = desk.arm(close);
+    assert_eq!(status, 409, "{refused}");
+    assert_eq!(check(&refused, "size_limit")["ok"], false);
+    // A budget of the account is exceeded by a large order: refused, and nothing is sent.
+    desk.fake.positions.borrow_mut().clear();
+    desk.account.budget = Some("1000".to_owned());
+    let mut big = buy(Some("20"));
+    big["size"] = json!("200");
+    let (status, refused) = desk.arm(big);
+    assert_eq!(status, 409, "{refused}");
+    assert_eq!(check(&refused, "margin_limit")["ok"], false);
+    assert!(desk.fake.placed().is_empty());
+}
+
+/// A unit the venue does not give, or gives as something that is not a positive number, is not guessed at.
+#[test]
+fn a_unit_that_cannot_be_read_is_not_made_up_and_the_order_is_refused() {
+    for given in [json!(null), json!("many"), json!(0), json!(-100)] {
+        let desk = Desk::new();
+        *desk.fake.min_unit.borrow_mut() = given.clone();
+        let (status, refused) = desk.arm(buy(Some("20")));
+        assert_eq!(status, 409, "{given}: {refused}");
+        assert_eq!(check(&refused, "unit")["ok"], false, "{given}");
+        assert!(desk.fake.placed().is_empty());
+        assert!(desk.held()["limits"]["size_unit"].is_null(), "{given}");
+    }
+}
+
+/// Closing the whole of a position is not held to the unit (a unit that cannot be read, a position the broker shows
+/// with an odd quantity after a partial fill must be closable); a part is.
+#[test]
+fn the_whole_of_a_position_is_closed_whatever_the_unit_and_a_part_is_not() {
+    let desk = Desk::new();
+    *desk.fake.min_unit.borrow_mut() = json!(null);
+    desk.fake.holds("p9", "USD_JPY", "BUY", "100", "150.000");
+    desk.fake.holds("p8", "USD_JPY", "BUY", "133.5", "150.000");
+    let close = |position: &str, size: &str| json!({"pair": "USD_JPY", "action": "close", "position": position, "size": size});
+    // A part, with a unit that cannot be read: refused.
+    let (status, refused) = desk.arm(close("p9", "60"));
+    assert_eq!(status, 409, "{refused}");
+    assert_eq!(check(&refused, "unit")["ok"], false);
+    // The whole: no unit is asked, and the close goes (once, for what the position holds).
+    let (status, plan) = desk.arm(close("p9", "100"));
+    assert_eq!(status, 200, "{plan}");
+    assert!(
+        plan["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["name"] != "unit")
+    );
+    let (status, pressed) = desk.press(&plan);
+    assert_eq!(
+        (status, &pressed["state"]),
+        (200, &json!("DONE")),
+        "{pressed}"
+    );
+    // An odd quantity, with a unit of 1 that it is not a multiple of: the whole still goes.
+    *desk.fake.min_unit.borrow_mut() = json!(1);
+    let (status, refused) = desk.arm(close("p8", "50.5"));
+    assert_eq!(status, 409, "{refused}");
+    let (status, plan) = desk.arm(close("p8", "133.5"));
+    assert_eq!(status, 200, "{plan}");
+    let (status, pressed) = desk.press(&plan);
+    assert_eq!(
+        (status, &pressed["state"]),
+        (200, &json!("DONE")),
+        "{pressed}"
+    );
+    let closes = desk
+        .fake
+        .placed()
+        .iter()
+        .filter(|o| o["position_effect"] == "CLOSE")
+        .count();
+    assert_eq!(closes, 2);
+}
+
+/// An AI keeps the two limits the person's orders had: asked at its press; the person's press of the same plan goes.
+#[test]
+fn an_ai_keeps_the_size_and_leverage_limits_the_persons_orders_no_longer_have() {
+    let mut desk = Desk::new();
+    desk.account.ai_trading = true;
+    desk.account.budget = Some("100000".to_owned());
+    let mut more = buy(Some("20"));
+    more["size"] = json!("200");
+    let (status, plan) = desk.arm(more);
+    assert_eq!(status, 200, "{plan}");
+    desk.later(400);
+    let (status, refused) = desk.post(by_ai(&plan, desk.fake.now.get()));
+    assert_eq!(
+        (status, &refused["error"]["code"]),
+        (403, &json!("FX_AI_LIMIT")),
+        "{refused}"
+    );
+    assert!(desk.fake.placed().is_empty());
+    // The same plan, pressed by the person, goes.
+    let (status, pressed) = desk.press(&plan);
+    assert_eq!(
+        (status, &pressed["state"]),
+        (200, &json!("DONE")),
+        "{pressed}"
+    );
+    assert_eq!(desk.fake.placed()[0]["quantity"], "200");
+    // No stop and more than twice the account: an AI is refused, 100 held already.
     let mut add = buy(None);
     add["action"] = json!("add");
-    let (status, refused) = desk.arm(add.clone());
-    assert_eq!(status, 409, "{refused}");
-    assert_eq!(check(&refused, "leverage")["ok"], false);
-    assert_eq!(check(&refused, "leverage")["effective"], "3");
-    add["stop_pips"] = json!("20");
-    assert_eq!(desk.arm(add).0, 200);
-    // An account whose worth cannot be read: no stop, no order.
-    *desk.fake.equity.borrow_mut() = "0".to_owned();
-    desk.fake.positions.borrow_mut().clear();
-    let (status, refused) = desk.arm(buy(None));
+    let (status, plan) = desk.arm(add);
+    assert_eq!(status, 200, "{plan}");
+    let (status, refused) = desk.post(by_ai(&plan, desk.fake.now.get()));
     assert_eq!(
-        (status, &check(&refused, "leverage")["ok"]),
-        (409, &json!(false))
+        (status, &refused["error"]["code"]),
+        (403, &json!("FX_AI_LIMIT")),
+        "{refused}"
+    );
+    // 100 with a stop is within what an AI keeps, whatever is held: the AI's press goes.
+    let (_, plan) = desk.arm(buy(Some("20")));
+    let (status, sent) = desk.post(by_ai(&plan, desk.fake.now.get()));
+    assert_eq!(status, 200, "{sent}");
+    assert_eq!(
+        desk.fake.placed().last().unwrap()["order_type"]["kind"],
+        "STOP"
     );
 }
 
@@ -2089,11 +2278,18 @@ fn what_an_ai_may_not_plan_is_refused_as_the_persons_is() {
     let mut desk = Desk::new();
     desk.account.ai_trading = true;
     desk.account.budget = Some("10000".to_owned());
-    // More than one order may be for: refused at the first step, for anyone.
+    // More than an AI may send (the person's own orders have no such limit): planned, and refused at an AI's press.
     let mut intent = buy(Some("20"));
     intent["size"] = json!("101");
-    let (status, refused) = desk.arm(intent);
-    assert_ne!(status, 200, "{refused}");
+    let (status, plan) = desk.arm(intent);
+    assert_eq!(status, 200, "{plan}");
+    let (status, refused) = desk.post(by_ai(&plan, desk.fake.now.get()));
+    assert_eq!(
+        (status, &refused["error"]["code"]),
+        (403, &json!("FX_AI_LIMIT")),
+        "{refused}"
+    );
+    assert!(desk.fake.placed().is_empty());
     // A plan that was never made, or has run out, is not sent.
     let (status, gone) = desk.post(json!({"plan_id": "zz", "by": "webmcp:some-ai"}));
     assert_eq!(
