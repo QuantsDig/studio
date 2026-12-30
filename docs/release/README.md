@@ -169,6 +169,14 @@ Windows の配布物を、アプリの更新の仕組み（Tauri の updater）�
 - 置く順番: インストーラと `SHA256SUMS.txt` → ダウンロードページ → **最後に** `latest.json`（先に置くと、まだ落とせない版を知らせてしまいます）。
 - 注意（【未決】は段Bの比べ方だけ）: アプリの版は `YYYY.M.D`（タグを打つと `YYYY.M.D+N`）。Tauri の更新機能の既定の比べ方は semver で、ビルドの付記（`+N`）は大きさに入らないため、**同じ日に2回出した版は、そのままでは更新として新しくなりません**。段A（Service が `latest.json` を読んでお知らせを出す側、旧番号 998）は `+N` を4つめの数として比べるので、`2026.12.10+1` は `2026.12.10` より新しいと判定します（試験あり）。段B（Tauri の更新機能で取得・入れ替え）は、同じ4つの数で比べる形に差し替える予定です（`plugins.updater` と `serde_json` の依存を足す段BのPRと一緒）。それまで `sign` は使えません。
 
+## Windows のインストーラを GitHub Actions なしで作る（`scripts/make-installer.ps1`）
+
+workflow `desktop` が踏む道（配る dist → デモ・同梱の注意書き → アプリの検査 → インストーラ → 名前 → `SHA256SUMS.txt`）を、手元の Windows で1つの手順にした物です。workflow もこの手順を呼ぶので、道は1本です。署名はしません（`-Sign` は更新用の署名で、Windows のコード署名ではありません）。
+
+- 例: `powershell -ExecutionPolicy Bypass -File scripts\make-installer.ps1 -Version 2026.12.29 -Checks`。できる物は `desktop\src-tauri\target\release\bundle\nsis\` の、インストーラ・`SHA256SUMS.txt`・`ledger-entry.json`（台帳に入れる行。**この手順は台帳に書き足しません**。配る時に入れます）。
+- 接続の部品のソースを渡されたフォルダから作る時は `-ConnectorsDir <フォルダ> [-ConnectorSources <ファイル>]`。make-dist がそのフォルダから部品を作って台帳つきの dist（`connectors.json` 入り）にし、この手順は、その dist に `connectors.json` が無ければインストーラを作る前に止まり、同梱の注意書きも同じフォルダから作り、デモと注意書きを入れた後の dist をもう一度 `dist-check` にかけてから、インストーラにします。渡さない時の作り方は、これまでと同じです（この木だけから作る）。
+- `-Ledger <台帳>` を付けると、インストーラを作る前に、同じ BUILD_ID を別の木から配っていないか、BUILD_ID が commit か、を台帳で確かめて止まります（ビルドに十数分かかるので、先に止めます）。
+
 ## Web デモ
 
 Web デモは、作り方だけがこのリポジトリにあります(`deploy/web-demo/README.md`)。載せ方・戻し方は運用側の手順です。

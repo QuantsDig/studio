@@ -48,35 +48,6 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020  # v4.4.0
         with:
           node-version: 24
-      - name: make the dist the app bundles
-        run: |
-          # make-dist refuses a dist that is already there.
-          if (Test-Path -LiteralPath desktop/dist) { Remove-Item -LiteralPath desktop/dist -Recurse -Force }
-          # -HandedOut: the app is handed out to other people, so it keeps the features of docs/release/shut.json shut.
-          ./scripts/make-dist.ps1 desktop/dist -HandedOut
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          # The installer carries the connectors: a dist made without them (make-dist.ps1 -WithoutConnectors) is not bundled.
-          if (Test-Path -LiteralPath desktop/dist/connectors-not-included.txt) { throw 'the dist lacks the connectors (connectors-not-included.txt); the installer is not made from it' }
-          # The synthetic demo a distribution carries (runtime.md 1.6): the check below sees it.
-          cargo run --release --locked -p qrp-data --example make_demo -- desktop/dist/demo
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          # The dist's notices again, with what the app's window is built from (Tauri) as well.
-          node scripts/third-party-notices.mjs --out desktop/dist/THIRD-PARTY-NOTICES.txt --desktop
-          if ($LASTEXITCODE -ne 0) { throw 'third-party-notices failed' }
-      - name: keep the runner's paths out of the app
-        # As make-dist does for quantsdig.exe: the dependencies' source paths in quantsdig-desktop.exe are
-        # written as /cargo/… and /home/… (the later flag wins). The runner's paths hold no space.
-        run: |
-          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
-          [IO.File]::AppendAllText($env:GITHUB_ENV, "RUSTFLAGS=--remap-path-prefix=$($env:USERPROFILE)=/home --remap-path-prefix=$cargoHome=/cargo`n")
-      - name: cargo fmt, clippy and test
-        working-directory: desktop/src-tauri
-        run: |
-          cargo fmt --check
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo clippy --all-targets --locked -- -D warnings
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --locked
       - name: name the app's version after the tag
         id: version
         # What the person who started the run typed (a branch or tag name, the inputs) reaches the script through the
@@ -99,53 +70,24 @@ jobs:
           Write-Host "app version: $version"
           [IO.File]::AppendAllText($env:GITHUB_STEP_SUMMARY, "app version $version, screen AI: $($env:INPUT_AI), signed update files: $($env:INPUT_SIGN)`n")
           [IO.File]::AppendAllText($env:GITHUB_OUTPUT, "version=$version`n")
-          # With `sign`, the config also asks for the update files (the installer's .sig), which need the signing key.
-          $config = @{ version = $version }
-          if ($env:INPUT_SIGN -eq 'true') { $config.bundle = @{ createUpdaterArtifacts = $true } }
-          [IO.File]::WriteAllText("$PWD/desktop/version.json", ($config | ConvertTo-Json -Depth 5 -Compress))
       - name: build the installer
-        working-directory: desktop
+        # One script for the whole way (scripts/make-installer.ps1): the dist the app bundles (make-dist.ps1 -HandedOut), its
+        # demo and notices, the app's checks, the installer, its name, SHA256SUMS.txt and the ledger's line (ledger-entry.json).
+        # Anyone can take the same way by hand, with a folder of the connectors' sources too (-ConnectorsDir); see the script.
         # The signing key (a secret of this repository, set by the owner; never written in a file or a log) reaches the
         # build only when `sign` is asked: Tauri signs the installer with it.
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ inputs.sign && secrets.TAURI_SIGNING_PRIVATE_KEY || '' }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ inputs.sign && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
           INPUT_SIGN: ${{ inputs.sign }}
+          INPUT_AI: ${{ inputs.ai }}
+          APP_VERSION: ${{ steps.version.outputs.version }}
         run: |
           if ($env:INPUT_SIGN -eq 'true' -and -not $env:TAURI_SIGNING_PRIVATE_KEY) { throw 'sign was asked, but the secret TAURI_SIGNING_PRIVATE_KEY is empty' }
-          # An installer left in bundle/nsis would be taken for this build's (and its stale .sig with it). Clear it first.
-          $bundle = Join-Path $PWD 'src-tauri/target/release/bundle/nsis'
-          if (Test-Path -LiteralPath $bundle) { Remove-Item -LiteralPath $bundle -Recurse -Force }
-          npm ci --no-audit --no-fund
+          $arguments = @{ Version = $env:APP_VERSION; Ai = $env:INPUT_AI; Checks = $true }
+          if ($env:INPUT_SIGN -eq 'true') { $arguments.Sign = $true }
+          ./scripts/make-installer.ps1 @arguments
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          npx tauri build --ci --config version.json
-      - name: name the installer
-        env:
-          INPUT_AI: ${{ inputs.ai }}
-        # No space in the name of a file that is downloaded and whose name is written in SHA256SUMS.txt and latest.json
-        # (`QuantsDigStudio_…_x64-setup.exe`). A build without the screen's AI (off) is only for checks, and must not be
-        # taken for the one that is handed out when they are put side by side: its installer is `…_x64-noai-setup.exe`.
-        # The signature is of the file's bytes, so the .sig stays valid under the new name (renamed with it); latest.json
-        # and the checksums below are made from the new name.
-        run: |
-          $dir = 'desktop/src-tauri/target/release/bundle/nsis'
-          $installers = @(Get-ChildItem "$dir/*-setup.exe")
-          if ($installers.Count -ne 1) { throw "expected one installer in $dir, found $($installers.Count)" }
-          $installer = $installers[0]
-          $newName = $installer.Name -replace ' ', ''
-          if ($env:INPUT_AI -ne 'key') { $newName = $newName -replace '-setup\.exe$', '-noai-setup.exe' }
-          if ($newName -eq $installer.Name) { throw "the installer's name was not changed: $($installer.Name)" }
-          $sig = "$($installer.FullName).sig"
-          Rename-Item -LiteralPath $installer.FullName -NewName $newName
-          if (Test-Path -LiteralPath $sig) { Rename-Item -LiteralPath $sig -NewName "$newName.sig" }
-          Write-Host "installer: $newName"
-      - name: write the checksum
-        run: |
-          $dir = 'desktop/src-tauri/target/release/bundle/nsis'
-          $installer = Get-ChildItem "$dir/*-setup.exe"
-          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $installer.FullName).Hash.ToLower()
-          [IO.File]::WriteAllText("$dir/SHA256SUMS.txt", "$hash  $($installer.Name)`n")
-          Write-Host "installer sha256 $hash"
       - name: make the update file (latest.json)
         if: ${{ inputs.sign }}
         # What the updater reads (https://v2.tauri.app/plugin/updater/, static JSON): the version, the notice, the date, and per
@@ -178,12 +120,14 @@ jobs:
           # The mark of a build without the screen AI is in the artifact's name too: quantsdig-desktop-windows (key, handed out)
           # or quantsdig-desktop-windows-noai (off, for checks).
           name: quantsdig-desktop-windows${{ inputs.ai != 'key' && '-noai' || '' }}
-          # The installer and SHA256SUMS.txt; with sign, also the installer's .sig and latest.json.
+          # The installer, SHA256SUMS.txt and the ledger's line of the build (ledger-entry.json); with sign, also the installer's
+          # .sig and latest.json.
           path: |
             desktop/src-tauri/target/release/bundle/nsis/*.exe
             desktop/src-tauri/target/release/bundle/nsis/*.exe.sig
             desktop/src-tauri/target/release/bundle/nsis/latest.json
             desktop/src-tauri/target/release/bundle/nsis/SHA256SUMS.txt
+            desktop/src-tauri/target/release/bundle/nsis/ledger-entry.json
           if-no-files-found: error
 
   launch:
