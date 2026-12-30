@@ -232,6 +232,8 @@ struct Book {
     waiting: Vec<Value>,
     /// The entry plans whose position is no longer at the broker.
     gone: std::collections::BTreeSet<String>,
+    /// The signal lines of the parts closed that were not sent for being more than the lots held (`OVER_SIZE`).
+    over: Vec<Value>,
 }
 
 impl Book {
@@ -243,15 +245,19 @@ impl Book {
             done: Default::default(),
             waiting: Vec::new(),
             gone: Default::default(),
+            over: Vec::new(),
         };
         let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
         let mut signals = Vec::new();
+        let mut parts = Vec::new();
+        let mut over_ids = std::collections::BTreeSet::new();
         for line in lines {
             match line["kind"].as_str() {
                 Some("signal") => {
                     book.taken.insert(text(&line["id"]));
                     // A part closed is done at once or not at all: it never waits.
                     if line["call"] == "part" {
+                        parts.push(line);
                         book.done.insert(text(&line["id"]));
                     } else {
                         signals.push(line);
@@ -259,6 +265,9 @@ impl Book {
                 }
                 Some("skip") => {
                     book.done.insert(text(&line["id"]));
+                    if line["reason"] == "OVER_SIZE" {
+                        over_ids.insert(text(&line["id"]));
+                    }
                 }
                 Some("plan") if line["auto"]["role"] == "entry" => {
                     book.done.insert(text(&line["auto"]["signal"]));
@@ -271,6 +280,11 @@ impl Book {
         }
         let waits = |s: &&&Value| !book.done.contains(s["id"].as_str().unwrap_or_default());
         book.waiting = signals.iter().filter(waits).map(|s| (*s).clone()).collect();
+        book.over = parts
+            .iter()
+            .filter(|s| over_ids.contains(s["id"].as_str().unwrap_or_default()))
+            .map(|s| (*s).clone())
+            .collect();
         book
     }
 
@@ -831,7 +845,10 @@ fn settle(
     now: i64,
     log: &dyn Fn(Value),
 ) -> Result<(), Response> {
-    let book = Book::of(&ledger.lines());
+    let mut book = Book::of(&ledger.lines());
+    if part_unsettled(account, ledger, venue, &book, now, log)? {
+        book = Book::of(&ledger.lines());
+    }
     let mut held_now: Option<Vec<Position>> = None;
     for entry in book.role("entry") {
         let stands = book.stands(entry);
@@ -996,32 +1013,126 @@ fn settle(
 /// was sent and its result is not known), `NONE` (the rules had none), `NOT_PLACEABLE` (its value is already past
 /// the rate, so it was not put), `MISSING` (none rests).
 fn exit_unsettled(book: &Book, entry: &PlanState, account_id: &str) -> Value {
-    let Some(close) = book
+    let stop = |since: i64, has_stop: bool| {
+        let rests = entry.steps[0]["position"]
+            .as_str()
+            .is_some_and(|id| !resting_now(book, id).is_empty());
+        // Only what was put since the close that is not known: an older plan's answer says nothing of this.
+        let unverified = book
+            .after("protect", entry.id())
+            .filter(|p| p.plan["at"].as_i64().unwrap_or(0) >= since)
+            .any(|p| {
+                p.steps
+                    .iter()
+                    .any(|s| matches!(s["state"].as_str(), Some("SENT" | "UNKNOWN")))
+            });
+        if rests {
+            "RESTING"
+        } else if unverified {
+            "UNVERIFIED"
+        } else if !has_stop {
+            "NONE"
+        } else if lock(&CLOSE_STOP_PAST).contains(&format!("{account_id}/{}", entry.id())) {
+            "NOT_PLACEABLE"
+        } else {
+            "MISSING"
+        }
+    };
+    if let Some(close) = book
         .after("exit", entry.id())
         .find_map(|p| unknown_close(p).map(|i| p.steps[i].clone()))
-    else {
+    {
+        return json!({"kind": "CLOSE_UNKNOWN", "since": close["sent_at"],
+            "stop": stop(close["sent_at"].as_i64().unwrap_or(0), entry.steps[0]["stop_price"].as_str().is_some())});
+    }
+    if let Some((part, close)) = book
+        .after("part", entry.id())
+        .find_map(|p| unknown_close(p).map(|i| (p, p.steps[i].clone())))
+    {
+        let had = part.steps.iter().any(|s| s["when"] == "AFTER");
+        return json!({"kind": "PART_UNKNOWN", "since": close["sent_at"], "stop": stop(close["sent_at"].as_i64().unwrap_or(0), had)});
+    }
+    over_size(book, entry)
+}
+
+/// A part closed that was not sent for being more than the lots held (`OVER_SIZE`), while it stands: the trade
+/// is not over and no later close of the binding (a part or an exit decided after the call) was made. `wanted` is
+/// what the rules asked to close, `held` what the ledger's fills leave of the binding's lots (the lots' sizes less
+/// the parts filled; the broker's own count is not kept, so it may differ if a position was changed outside).
+fn over_size(book: &Book, entry: &PlanState) -> Value {
+    let strategy = &entry.plan["auto"]["strategy"]["id"];
+    let pair = &entry.plan["pair"];
+    let latest = book
+        .over
+        .iter()
+        .filter(|s| s["strategy"]["id"] == *strategy && s["pair"] == *pair)
+        .max_by_key(|s| s["decided"].as_i64().unwrap_or(0));
+    let Some(call) = latest else {
         return Value::Null;
     };
-    let rests = entry.steps[0]["position"]
-        .as_str()
-        .is_some_and(|id| !guards(&book.plans, id).is_empty());
-    let unverified = book.after("protect", entry.id()).any(|p| {
-        p.steps
-            .iter()
-            .any(|s| matches!(s["state"].as_str(), Some("SENT" | "UNKNOWN")))
+    let decided = call["decided"].as_i64().unwrap_or(0);
+    let later = book.plans.iter().any(|p| {
+        matches!(p.plan["auto"]["role"].as_str(), Some("part" | "exit"))
+            && p.plan["auto"]["strategy"]["id"] == *strategy
+            && p.plan["pair"] == *pair
+            && p.plan["auto"]["decided"].as_i64().unwrap_or(0) > decided
     });
-    let stop = if rests {
-        "RESTING"
-    } else if unverified {
-        "UNVERIFIED"
-    } else if entry.steps[0]["stop_price"].as_str().is_none() {
-        "NONE"
-    } else if lock(&CLOSE_STOP_PAST).contains(&format!("{account_id}/{}", entry.id())) {
-        "NOT_PLACEABLE"
-    } else {
-        "MISSING"
-    };
-    json!({"kind": "CLOSE_UNKNOWN", "since": close["sent_at"], "stop": stop})
+    if later {
+        return Value::Null;
+    }
+    let wanted = dec(&call["size"])
+        .zip(
+            call["qty"]
+                .as_f64()
+                .and_then(|q| Decimal::from_str(&q.to_string()).ok()),
+        )
+        .map(|(size, qty)| size * qty);
+    let held: Decimal = book
+        .role("entry")
+        .filter(|p| {
+            of_binding(
+                p,
+                strategy.as_str().unwrap_or_default(),
+                pair.as_str().unwrap_or_default(),
+            )
+        })
+        .filter(|p| book.stands(p) == Stands::Held)
+        .map(|lot| {
+            let filled = dec(&lot.steps[0]["filled"]).filter(|f| !f.is_zero());
+            let size = filled
+                .or_else(|| dec(&lot.steps[0]["size"]))
+                .unwrap_or_default();
+            let closed: Decimal = book
+                .after("part", lot.id())
+                .flat_map(|p| p.steps.iter())
+                .filter(|s| s["kind"] == "MARKET" && s["state"] == "FILLED")
+                .filter_map(|s| dec(&s["size"]))
+                .sum();
+            (size - closed).max(Decimal::ZERO)
+        })
+        .sum();
+    json!({"kind": "OVER_SIZE", "since": decided, "stop": Value::Null,
+        "wanted": wanted.map(text), "held": text(held)})
+}
+
+/// The stops and take-profits the ledger shows resting on the position, less the ones a cancel of the ledger took
+/// off (a cancel that went through is known even while the broker's list cannot be read to show it).
+fn resting_now<'a>(book: &'a Book, position: &str) -> Vec<&'a Value> {
+    let cancelled: std::collections::BTreeSet<&str> = book
+        .plans
+        .iter()
+        .flat_map(|p| &p.steps)
+        .filter(|s| s["kind"] == "CANCEL" && s["state"] == "CANCELLED")
+        .filter_map(|s| s["cancel"].as_str())
+        .collect();
+    guards(&book.plans, position)
+        .into_iter()
+        .filter(|g| {
+            !g["client_id"]
+                .as_str()
+                .is_some_and(|id| cancelled.contains(id))
+        })
+        .collect()
 }
 
 /// The step of a plan that closes at the market and has no known result (sent, or sent with no answer).
@@ -1106,7 +1217,7 @@ fn put_stop_again(
 ) -> Result<(), Response> {
     let key = format!("{}/{}", account.account_id, entry.id());
     lock(&CLOSE_STOP_PAST).remove(&key);
-    if !guards(&book.plans, &position.id).is_empty() {
+    if !resting_now(book, &position.id).is_empty() {
         return Ok(());
     }
     let Some(price) = entry.steps[0]["stop_price"]
@@ -1130,24 +1241,52 @@ fn put_stop_again(
         lock(&CLOSE_STOP_PAST).insert(key);
         return Ok(());
     }
-    let plan_id = new_plan_id(now);
-    let mut step = guard_step(
-        1,
-        &position.side,
+    send_protect(
+        account,
+        ledger,
+        venue,
+        entry,
+        position,
         position.size,
-        Some(json!({"price": text(price)})),
-        None,
-    );
+        (Some(json!({"price": text(price)})), None),
+        ("CLOSE_UNKNOWN", None),
+        now,
+        log,
+    )
+}
+
+/// A stop (and take-profit) put on the position by its number, as a plan of its own (`role: protect`) of the
+/// entry `entry`: `size` of it, `levels` the stop and the take. `why`: what it is for, and the plan of the part
+/// whose close is not known when it is for that.
+#[allow(clippy::too_many_arguments)]
+fn send_protect(
+    account: &BoundAccount,
+    ledger: &Ledger,
+    venue: &dyn Venue,
+    entry: &PlanState,
+    position: &Position,
+    size: Decimal,
+    levels: (Option<Value>, Option<Value>),
+    why: (&str, Option<&str>),
+    now: i64,
+    log: &dyn Fn(Value),
+) -> Result<(), Response> {
+    let plan_id = new_plan_id(now);
+    let mut step = guard_step(1, &position.side, size, levels.0, levels.1);
     step["position"] = json!(position.id);
     step["when"] = json!("NOW");
     step["client_id"] = json!(client_id(ledger.head, &plan_id, 1, 0));
+    let mut auto = json!({"role": "protect", "of": entry.id(), "strategy": entry.plan["auto"]["strategy"],
+        "decided": entry.plan["auto"]["decided"], "series": entry.plan["auto"]["series"]});
+    if let Some(part) = why.1 {
+        auto["part"] = json!(part);
+    }
     let line = json!({
         "kind": "plan", "plan_id": plan_id, "account": account.account_id,
         "pair": position.pair, "action": "protect", "pressed_at": now, "confirmed_at": now,
         "steps": [step],
-        "auto": {"role": "protect", "of": entry.id(), "strategy": entry.plan["auto"]["strategy"],
-            "decided": entry.plan["auto"]["decided"], "series": entry.plan["auto"]["series"]},
-        "at_send": {"why": "CLOSE_UNKNOWN"},
+        "auto": auto,
+        "at_send": {"why": why.0},
     });
     send(account, ledger, venue, line, now, log)
 }
@@ -1202,12 +1341,43 @@ fn part(
         return skip("UNIT");
     }
     let held = positions(venue, account)?;
-    // The lots held of the binding, the oldest first (the plans are in the order written).
-    let mut lots: Vec<&PlanState> = book
+    // What the binding holds is not known while an entry of it has no known result, or a close of one of its lots
+    // has none: nothing is closed on a guess (a part is never tried again, so it is not sent now).
+    let binding: Vec<&PlanState> = book
         .role("entry")
-        .filter(|p| of_binding(p, strategy, pair) && book.stands(p) == Stands::Held)
+        .filter(|p| of_binding(p, strategy, pair))
         .collect();
+    if binding.iter().any(|p| book.stands(p) == Stands::Unsettled) {
+        return skip("ORDER_UNSETTLED");
+    }
+    // The lots held of the binding, the oldest first (the plans are in the order written).
+    let mut lots: Vec<&PlanState> = binding
+        .into_iter()
+        .filter(|p| book.stands(p) == Stands::Held)
+        .collect();
+    if lots.iter().any(|p| close_unknown_of(book, p).is_some()) {
+        return skip("CLOSE_UNSETTLED");
+    }
     lots.sort_by_key(|p| p.plan["auto"]["decided"].as_i64().unwrap_or(0));
+    // More than the lots hold is not closed "up to what is held": nothing is sent, no stop is taken off, and the
+    // person is told (the rules' own numbers and the broker's no longer agree, which the trial cannot show).
+    let on_hand: Vec<&Position> = lots
+        .iter()
+        .filter_map(|lot| {
+            let id = lot.steps[0]["position"].as_str()?;
+            held.iter().find(|p| p.id == id && p.pair == pair)
+        })
+        .collect();
+    if on_hand.is_empty() {
+        return skip("NO_LOT");
+    }
+    if rest > on_hand.iter().map(|p| p.size).sum::<Decimal>() {
+        log(
+            json!({"event": "fx_auto_part_over", "pair": pair, "strategy": strategy,
+            "decided": decided}),
+        );
+        return skip("OVER_SIZE");
+    }
     let mut sent = false;
     for lot in lots {
         if rest <= Decimal::ZERO {
@@ -1276,14 +1446,143 @@ fn part(
     if !sent {
         return skip("NO_LOT");
     }
-    if rest > Decimal::ZERO {
-        // More was to be closed than the lots held (one was closed at the broker already).
-        log(
-            json!({"event": "fx_auto_part_short", "pair": pair, "strategy": strategy,
-            "decided": decided}),
-        );
-    }
     Ok(())
+}
+
+/// The close of the lot `entry` that has no known result, if one has: its exit, or a part of it (the step).
+fn close_unknown_of(book: &Book, entry: &PlanState) -> Option<Value> {
+    ["exit", "part"].into_iter().find_map(|role| {
+        book.after(role, entry.id())
+            .find_map(|p| unknown_close(p).map(|i| p.steps[i].clone()))
+    })
+}
+
+/// A part closed whose result is not known (the plan stopped for want of an answer): its stop and take-profit were
+/// taken off before it and the plan, stopped, never puts them back, so the lot is left with none, whether the part
+/// was taken or not. They are put again here, once for each such part, by the position's number, at the same
+/// values, for what is left of the lot if the part was taken and never for more than the position holds: the size
+/// the plan meant (the lot less the part) while the part is not known, the position's own once it is. The part
+/// itself is never sent again. The person is told at the first look. Returns whether the ledger was written.
+fn part_unsettled(
+    account: &BoundAccount,
+    ledger: &Ledger,
+    venue: &dyn Venue,
+    book: &Book,
+    now: i64,
+    log: &dyn Fn(Value),
+) -> Result<bool, Response> {
+    let mut written = false;
+    let mut held: Option<Vec<Position>> = None;
+    for old in book.role("part") {
+        let Some(after) = old
+            .steps
+            .iter()
+            .find(|s| s["when"] == "AFTER" && s["state"] == "PLANNED")
+            .cloned()
+        else {
+            continue;
+        };
+        // Only a plan that has stopped before it put the stop back.
+        if old.state() == "RUNNING" {
+            continue;
+        }
+        let Some(close) = old
+            .steps
+            .iter()
+            .position(|s| s["kind"] == "MARKET")
+            .map(|i| old.steps[i].clone())
+        else {
+            continue;
+        };
+        let Some(entry) = book.plans.iter().find(|p| p.id() == old.plan["auto"]["of"]) else {
+            continue;
+        };
+        if book.stands(entry) != Stands::Held {
+            continue;
+        }
+        let key = format!("{}/{}", account.account_id, old.id());
+        let mut old = old.clone();
+        let mut known = false;
+        if matches!(close["state"].as_str(), Some("SENT" | "UNKNOWN")) {
+            if let Lookup::Found(record) = lookup(venue, account, &close["client_id"]) {
+                let n = close["n"].as_u64().unwrap_or(0);
+                seen(ledger, &mut old, n, now, of_record(&record))?;
+                written = true;
+                known = !matches!(
+                    record["state"].as_str(),
+                    Some("SENT" | "UNKNOWN" | "PENDING")
+                );
+            }
+            if !known && lock(&CLOSE_TOLD).insert(key.clone()) {
+                log(json!({
+                    "event": "fx_auto_exit_unsettled", "pair": old.plan["pair"],
+                    "strategy": entry.plan["auto"]["strategy"]["id"],
+                }));
+            }
+        } else {
+            // Not sent, or refused: known.
+            known = true;
+        }
+        let positions = match &held {
+            Some(held) => held.clone(),
+            None => {
+                let read = positions(venue, account)?;
+                held = Some(read.clone());
+                read
+            }
+        };
+        let Some(id) = after["position"].as_str() else {
+            continue;
+        };
+        let Some(position) = positions.iter().find(|p| p.id == id) else {
+            continue;
+        };
+        if !resting_now(book, id).is_empty()
+            || book
+                .after("protect", entry.id())
+                .any(|p| p.plan["auto"]["part"] == old.id())
+        {
+            continue;
+        }
+        let meant = dec(&after["size"]).unwrap_or(position.size);
+        let size = if known {
+            position.size
+        } else {
+            meant.min(position.size)
+        };
+        let level = |key: &str| after[key].as_str().map(|price| json!({"price": price}));
+        let (stop, take) = (level("stop_price"), level("take_price"));
+        // A stop the rate has already passed is not put (the broker would take it as a close at once).
+        let long = position.side == "BUY";
+        let passed = stop
+            .as_ref()
+            .and_then(|s| dec(&s["price"]))
+            .is_some_and(|price| {
+                venue
+                    .quote(&position.pair)
+                    .is_some_and(|q| if long { price >= q.bid } else { price <= q.ask })
+            });
+        let past_key = format!("{}/{}", account.account_id, entry.id());
+        lock(&CLOSE_STOP_PAST).remove(&past_key);
+        if passed {
+            lock(&CLOSE_STOP_PAST).insert(past_key);
+            continue;
+        }
+        send_protect(
+            account,
+            ledger,
+            venue,
+            entry,
+            position,
+            size,
+            (stop, take),
+            ("PART_UNKNOWN", Some(old.id())),
+            now,
+            log,
+        )?;
+        written = true;
+    }
+    Ok(written)
 }
 
 /// The entries whose exit could not be sent for want of their position, as told since the
@@ -1670,6 +1969,8 @@ pub(crate) const UNSETTLED_AUTO_TEXT: &str = "為替の自動の新規の注文�
 pub(crate) const CLOSE_UNSETTLED_AUTO_SUBJECT: &str =
     "QuantsDig 為替の自動の決済の結果が分かりません";
 pub(crate) const CLOSE_UNSETTLED_AUTO_TEXT: &str = "為替の自動の決済の注文を送りましたが、結果が分かりません。結果が分かるまで、新しい決済は送りません（時間が経っても、送りません）。外した損切りは、付け直せる時は付け直します。建玉が残っていると、損切りのない状態かもしれません。QuantsDig を動かしている機械の画面で、建玉と注文を確かめてください。";
+pub(crate) const PART_OVER_AUTO_SUBJECT: &str = "QuantsDig 為替の自動の一部決済を送りませんでした";
+pub(crate) const PART_OVER_AUTO_TEXT: &str = "規則の一部決済の数量が、QuantsDig が建てて持っている建玉の合計より多いので、送りませんでした（持っている分だけ閉じる、という扱いはしません）。損切り・利確はそのままです。取引先の建玉が、QuantsDig の記録と合っているか、取引先の画面で確かめてください。";
 pub(crate) const UNREAD_AUTO_SUBJECT: &str =
     "QuantsDig 為替の自動の注文で、建玉を確認できていません";
 pub(crate) const UNREAD_AUTO_TEXT: &str = "為替の自動の新規の注文の結果が分からないまま、取引先の建玉を、しばらく確認できていません。その新規が建っていると、規則の損切りや手じまいは出ません。同じ結び付けの新しい新規は送りません。QuantsDig を動かしている機械の画面で、建玉と注文を確かめてください。";
@@ -1686,6 +1987,7 @@ pub(crate) fn told_of(line: &Value) -> Option<(&'static str, &'static str)> {
         Some("fx_auto_exit_unsettled") => {
             Some((CLOSE_UNSETTLED_AUTO_SUBJECT, CLOSE_UNSETTLED_AUTO_TEXT))
         }
+        Some("fx_auto_part_over") => Some((PART_OVER_AUTO_SUBJECT, PART_OVER_AUTO_TEXT)),
         _ => None,
     }
 }
