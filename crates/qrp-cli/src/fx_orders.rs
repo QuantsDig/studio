@@ -675,6 +675,23 @@ impl PlanState {
         }
     }
 
+    /// [`json`](Self::json), and for a plan that is over with its close refused (it is not "stopped", so no words of a
+    /// stop come with it) the same words a stopped plan would carry about the stop that was taken off, as `notice`
+    /// (the state of the plan is not changed; the screen shows the field as it is).
+    fn json_in(&self, plans: &[PlanState]) -> Value {
+        let mut plan = self.json();
+        let refused = self.steps.iter().any(|s| {
+            s["kind"] == "MARKET" && s["position_effect"] == "CLOSE" && s["state"] == "REJECTED"
+        });
+        if refused
+            && self.state() == "DONE"
+            && let Some(words) = protect_not_put(plans, self)
+        {
+            plan["notice"] = json!(words);
+        }
+        plan
+    }
+
     fn json(&self) -> Value {
         let mut plan = json!({
             "plan_id": self.plan["plan_id"], "at": self.plan["at"], "pair": self.plan["pair"],
@@ -1710,11 +1727,11 @@ fn set(
     Ok(())
 }
 
-/// What is added to the words of a stop of a plan of the person's own when it stopped with a stop or a take-profit it
-/// was to put still unput: said only then. After a new order that was to have its stop put on the fill, the position
-/// (if the order opened one) has none; after a close that took the stop off first, what is left of the position has
-/// none until the person puts one.
-fn protect_not_put(plan: &PlanState) -> Option<&'static str> {
+/// What is added to the words of a stop of a plan of the person's own when the position it touched is left without a
+/// stop or a take-profit: said only then. After a new order that was to have its stop put on the fill, the position
+/// (if the order opened one) has none; after a close that took the stop off first and is not done (or whose stop for
+/// what is left is still unput), the position has none until the person puts one, unless another one still rests on it.
+fn protect_not_put(plans: &[PlanState], plan: &PlanState) -> Option<&'static str> {
     if !plan.plan["auto"].is_null() {
         return None;
     }
@@ -1729,13 +1746,74 @@ fn protect_not_put(plan: &PlanState) -> Option<&'static str> {
     if waits("AFTER_FILL") {
         return Some("損切り・利確は置いていません。建玉ができていれば、損切りのない状態です。");
     }
-    let took_off = plan
+    // Something was taken off, and the close that was to follow it is not done (refused, not known, expired, not sent),
+    // or a stop to put on what is left is still unput: the position has none, unless another one still rests on it.
+    let position = plan
         .steps
         .iter()
-        .any(|s| s["kind"] == "CANCEL" && s["state"] == "CANCELLED");
-    (waits("AFTER") && took_off).then_some(
-        "外した損切り・利確は付け直していません。建玉が残っていれば、損切りのない状態です。",
-    )
+        .filter(|s| s["kind"] == "CANCEL" && s["state"] == "CANCELLED")
+        .find_map(|s| s["position"].as_str())?;
+    let close_done = plan.steps.iter().any(|s| {
+        s["kind"] == "MARKET" && s["position_effect"] == "CLOSE" && s["state"] == "FILLED"
+    });
+    if close_done && !waits("AFTER") {
+        return None;
+    }
+    // What is cancelled by any plan of the ledger (and by this one, as it stands) is not resting any more.
+    let gone: Vec<&Value> = plans
+        .iter()
+        .chain(std::iter::once(plan))
+        .flat_map(|p| &p.steps)
+        .filter(|s| s["kind"] == "CANCEL" && s["state"] == "CANCELLED")
+        .map(|s| &s["cancel"])
+        .collect();
+    let others = guards(plans, position)
+        .iter()
+        .any(|g| !gone.contains(&&g["client_id"]));
+    if others || closed_since(plans, plan, position) {
+        return None;
+    }
+    Some("外した損切り・利確は付け直していません。建玉が残っていれば、損切りのない状態です。")
+}
+
+/// Whether a plan made after this one closed the position this one was to close, as the ledger shows: the closes
+/// (a market close, or a stop or limit that was reached) of the same position that are filled add up to at least
+/// what this plan's close was for. Only for a close of the whole position (no stop for the rest is planned after it):
+/// a part of it cannot tell what is left. A close that was refused, cancelled, is not known, or is only a part of
+/// the size does not count, so the words stay while a position may still be left without a stop. A position closed
+/// at the broker's own screen is not in the ledger, and the words stay.
+fn closed_since(plans: &[PlanState], plan: &PlanState, position: &str) -> bool {
+    if plan.steps.iter().any(|s| s["when"] == "AFTER") {
+        return false;
+    }
+    let Some(wanted) = plan
+        .steps
+        .iter()
+        .find(|s| s["kind"] == "MARKET" && s["position_effect"] == "CLOSE")
+        .and_then(|s| dec(&s["size"]))
+        .filter(|n| *n > Decimal::ZERO)
+    else {
+        return false;
+    };
+    let Some(at) = plans.iter().position(|p| p.id() == plan.id()) else {
+        return false;
+    };
+    let closed: Decimal = plans[at + 1..]
+        .iter()
+        .flat_map(|p| &p.steps)
+        .filter(|s| {
+            s["position"] == position
+                && s["position_effect"] == "CLOSE"
+                && s["state"] == "FILLED"
+                && s["kind"] != "CANCEL"
+        })
+        .filter_map(|s| {
+            dec(&s["filled"])
+                .filter(|n| *n > Decimal::ZERO)
+                .or_else(|| dec(&s["size"]))
+        })
+        .sum();
+    closed >= wanted
 }
 
 fn stop(
@@ -1746,7 +1824,12 @@ fn stop(
     message: &str,
 ) -> Result<(), Response> {
     let mut message = message.to_owned();
-    if let Some(more) = protect_not_put(plan) {
+    let (plans, _) = fold(&ledger.lines());
+    if let Some(more) = protect_not_put(&plans, plan) {
+        // Some words end without a full stop: the sentence added is not run on to them.
+        if !message.ends_with(['。', '！', '？']) {
+            message.push('。');
+        }
         message.push_str(more);
     }
     let stopped = json!({"code": code, "message": message});
@@ -1836,6 +1919,38 @@ fn of_record(record: &Value) -> Value {
         changed["reason"] = json!("FILLED_QUANTITY_UNREADABLE");
     }
     changed
+}
+
+/// Whether the cancelled order had been partly filled before it was cancelled (a number above zero is filled).
+fn part_filled(record: &Value) -> bool {
+    filled_quantity(record)
+        .and_then(|n| dec(&json!(n)))
+        .is_some_and(|n| n > Decimal::ZERO)
+}
+
+/// Whether a step after `index` is still to be taken.
+fn something_follows(plan: &PlanState, index: usize) -> bool {
+    plan.steps[index + 1..]
+        .iter()
+        .any(|s| s["state"] == "PLANNED")
+}
+
+/// An order cancelled for a close had been partly filled: the position is not the one the plan was made for, and the
+/// close is not sent at the size it was pressed for (the size is not cut down for the person). The person's plan asks
+/// them to look and press again; an automatic one reads what is left and decides again (the next look).
+fn stop_for_part_filled(ledger: &Ledger, plan: &mut PlanState, now: i64) -> Result<(), Response> {
+    let again = if plan.plan["auto"].is_null() {
+        "建玉の数量を確かめて、もう一度押してください。"
+    } else {
+        "建玉の数量を読み直して、あとで出し直します。"
+    };
+    stop(
+        ledger,
+        plan,
+        now,
+        "CANCEL_PART_FILLED",
+        &format!("取り消した注文が一部約定していたので、決済は送っていません。{again}"),
+    )
 }
 
 /// What to tell when an order was cancelled and the number of what was filled of it is not known.
@@ -2141,7 +2256,11 @@ pub(crate) fn advance(
                     .or(legs_gone.then_some("CANCELLED"))
                 {
                     Some("CANCELLED" | "EXPIRED") => {
+                        let part = !legs_gone && raw.as_ref().is_some_and(part_filled);
                         set(ledger, plan, n, now, json!({"state": "CANCELLED"}))?;
+                        if part && something_follows(plan, index) {
+                            return stop_for_part_filled(ledger, plan, now);
+                        }
                         continue;
                     }
                     Some("PENDING") | None if now - since <= UNKNOWN_FOR_MS && !late => {
@@ -2324,6 +2443,9 @@ pub(crate) fn advance(
                             now,
                             json!({"state": "CANCELLED", "sent_at": now}),
                         )?;
+                        if part_filled(&answer) && something_follows(plan, index) {
+                            return stop_for_part_filled(ledger, plan, now);
+                        }
                         continue;
                     }
                     // Cancelled, and no number of what was filled: not guessed at.
@@ -2778,7 +2900,8 @@ pub(crate) fn post(
     let lines = ledger.lines();
     // Pressed before: what became of it, and nothing is sent again.
     if let Some(known) = fold(&lines).0.into_iter().find(|p| p.id() == id) {
-        return Ok(Response::json(200, &known.json()));
+        let (plans, _) = fold(&lines);
+        return Ok(Response::json(200, &known.json_in(&plans)));
     }
     let Some(held) = lock(&DRAFTS)
         .get(id)
@@ -2857,7 +2980,8 @@ pub(crate) fn post(
     };
     wake();
     advance(account, &ledger, venue, &mut plan, now, log)?;
-    Ok(Response::json(200, &plan.json()))
+    let (plans, _) = fold(&ledger.lines());
+    Ok(Response::json(200, &plan.json_in(&plans)))
 }
 
 /// Writes a plan's line before its steps are taken. A plan whose first step is an order is
@@ -3050,7 +3174,7 @@ pub(crate) fn orders(
     Ok(Response::json(
         200,
         &json!({
-            "plans": plans.iter().filter(|p| on_day(&p.plan)).map(PlanState::json).collect::<Vec<_>>(),
+            "plans": plans.iter().filter(|p| on_day(&p.plan)).map(|p| p.json_in(&plans)).collect::<Vec<_>>(),
             "outside": outside,
             "fills": fills
                 .into_iter()
