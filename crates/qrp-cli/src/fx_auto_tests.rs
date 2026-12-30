@@ -2491,3 +2491,270 @@ fn a_close_the_broker_refused_is_sent_again_at_once() {
         "the stop put again was taken off for the next close"
     );
 }
+
+// ---------------------------------------------------------------------------------------
+// A part closed: what is sent is what the rules asked for, never "up to what is held"; and a part whose result is
+// not known does not leave the lot without its stop.
+
+fn part_orders(m: &Marked) -> Vec<Value> {
+    m.desk
+        .fake
+        .placed()
+        .into_iter()
+        .filter(|o| o["position_effect"] == "CLOSE" && o["order_type"]["kind"] == "MARKET")
+        .collect()
+}
+
+/// A trade held with its stop and take-profit, one lot of 100.
+fn one_lot() -> Marked {
+    let m = Marked::new();
+    m.call(&mark(), &signal(true, T0));
+    assert_eq!(m.desk.fake.positions.borrow().len(), 1);
+    m.desk.later(BAR);
+    m
+}
+
+#[test]
+fn a_part_of_more_than_the_lots_hold_sends_nothing_and_leaves_the_stop_where_it_is() {
+    let _one = super::super::auto::one_worker();
+    let m = one_lot();
+    let cancels = m.methods("orders.cancel");
+    let sent = m.desk.fake.placed().len();
+    // 150 asked, 100 held.
+    m.lot(&mark(), &parted(T0 + BAR, 1.5, "SCALE_OUT"));
+    assert_eq!(m.desk.fake.placed().len(), sent, "nothing is sent");
+    assert_eq!(
+        m.methods("orders.cancel"),
+        cancels,
+        "the stop is not taken off"
+    );
+    assert_eq!(m.lines("skip").last().unwrap()["reason"], "OVER_SIZE");
+    assert_eq!(m.events("fx_auto_part_over"), 1, "said at once");
+    let (subject, text) = told_of(&json!({"event": "fx_auto_part_over"})).unwrap();
+    assert!(subject.contains("一部決済") && !text.chars().any(|c| c.is_ascii_digit()));
+    assert_eq!(m.desk.fake.positions.borrow()[0]["quantity"], "100");
+    // The screen: what was asked, what the ledger says is held; and it is the same after a start again.
+    let row = standing(&m)[0]["exit_unsettled"].clone();
+    assert_eq!(row["kind"], "OVER_SIZE", "{row}");
+    assert_eq!(row["wanted"], "150");
+    assert_eq!(row["held"], "100");
+    assert_eq!(row["since"], T0 + BAR);
+    assert!(row["stop"].is_null());
+    super::super::auto::restarted();
+    assert_eq!(standing(&m)[0]["exit_unsettled"]["kind"], "OVER_SIZE");
+    // A part that is not more than held is sent after it, and the field is gone.
+    m.desk.later(BAR);
+    m.lot(&mark(), &parted(T0 + 2 * BAR, 0.5, "SCALE_OUT"));
+    assert_eq!(part_orders(&m).len(), 1);
+    assert_eq!(part_orders(&m)[0]["quantity"], "50");
+    assert!(standing(&m)[0]["exit_unsettled"].is_null());
+}
+
+#[test]
+fn the_over_size_stays_until_the_trade_is_over() {
+    let _one = super::super::auto::one_worker();
+    let m = one_lot();
+    m.lot(&mark(), &parted(T0 + BAR, 2.0, "SCALE_OUT"));
+    for _ in 0..5 {
+        m.desk.later(31_000);
+        m.look();
+    }
+    assert_eq!(standing(&m)[0]["exit_unsettled"]["kind"], "OVER_SIZE");
+    // The exit that ends the trade decided after it closes the position: no entry stands, so nothing is shown.
+    m.desk.later(BAR);
+    m.record.set(Some((false, T0 + 3 * BAR)));
+    m.call(&mark(), &signal(false, T0 + 3 * BAR));
+    assert!(m.desk.fake.positions.borrow().is_empty());
+    assert!(standing(&m).is_empty());
+}
+
+#[test]
+fn a_part_asked_for_is_sent_for_exactly_that_size_and_another_position_is_left_alone() {
+    let _one = super::super::auto::one_worker();
+    let big = Auto {
+        size: "200".to_owned(),
+        ..mark()
+    };
+    let m = Marked::new();
+    m.call(&big, &signal(true, T0));
+    // A position of the same pair that the signals did not make.
+    m.desk
+        .fake
+        .holds("other", "USD_JPY", "BUY", "500", "150.000");
+    m.desk.later(BAR);
+    m.lot(&big, &parted(T0 + BAR, 0.5, "SCALE_OUT"));
+    let closes = part_orders(&m);
+    assert_eq!(closes.len(), 1);
+    assert_eq!(closes[0]["quantity"], "100", "200 held, 0.5 of 200");
+    assert_eq!(closes[0]["close"]["positions"][0]["id"], "p0");
+    let quantities: Vec<String> = m
+        .desk
+        .fake
+        .positions
+        .borrow()
+        .iter()
+        .map(|p| format!("{}:{}", p["position_id"], p["quantity"]))
+        .collect();
+    assert!(
+        quantities.contains(&"\"other\":\"500\"".to_owned()),
+        "{quantities:?}"
+    );
+    // More than the rules' lot holds is refused though the other position could cover it.
+    m.desk.later(BAR);
+    m.lot(&big, &parted(T0 + 2 * BAR, 1.0, "SCALE_OUT"));
+    assert_eq!(part_orders(&m).len(), 1, "nothing more");
+    assert_eq!(m.lines("skip").last().unwrap()["reason"], "OVER_SIZE");
+}
+
+#[test]
+fn a_part_is_not_sent_while_a_close_or_an_entry_of_the_binding_has_no_known_result() {
+    let _one = super::super::auto::one_worker();
+    // A part whose result is not known.
+    let m = one_lot();
+    m.desk.fake.drop_order.set(true);
+    m.lot(&mark(), &parted(T0 + BAR, 0.5, "SCALE_OUT"));
+    assert_eq!(part_orders(&m).len(), 1);
+    m.desk.later(BAR);
+    m.lot(&mark(), &parted(T0 + 2 * BAR, 0.25, "SCALE_OUT"));
+    assert_eq!(
+        part_orders(&m).len(),
+        1,
+        "no second part while the first is not known"
+    );
+    assert_eq!(m.lines("skip").last().unwrap()["reason"], "CLOSE_UNSETTLED");
+    // An exit whose result is not known.
+    let m = exit_with_no_answer(false);
+    let sent = m.desk.fake.placed().len();
+    m.lot(&mark(), &parted(m.desk.fake.now.get(), 0.5, "SCALE_OUT"));
+    assert_eq!(m.desk.fake.placed().len(), sent);
+    // An entry whose result is not known.
+    let m = Marked::new();
+    m.desk.fake.drop_order.set(true);
+    m.call(&mark(), &signal(true, T0));
+    m.desk.later(16_000);
+    m.look();
+    m.desk.later(BAR);
+    m.lot(&mark(), &parted(T0 + BAR, 0.5, "SCALE_OUT"));
+    assert_eq!(m.lines("skip").last().unwrap()["reason"], "ORDER_UNSETTLED");
+    assert!(part_orders(&m).is_empty());
+}
+
+/// The part's answer is lost: the stop and take-profit that were taken off for it are put again for what the plan
+/// meant to leave, once, and the part is never sent again.
+#[test]
+fn a_part_with_no_answer_has_the_stop_put_again_for_what_would_be_left_once() {
+    let _one = super::super::auto::one_worker();
+    let m = one_lot();
+    m.desk.fake.drop_order.set(true);
+    m.lot(&mark(), &parted(T0 + BAR, 0.5, "SCALE_OUT"));
+    assert_eq!(part_orders(&m).len(), 1);
+    assert_eq!(
+        m.desk.fake.positions.borrow()[0]["quantity"],
+        "100",
+        "the part did not reach the broker"
+    );
+    let before = m.desk.fake.placed().len();
+    m.desk.later(16_000);
+    m.look();
+    for _ in 0..10 {
+        m.desk.later(31_000);
+        m.look();
+    }
+    let placed = m.desk.fake.placed();
+    let after = &placed[before..];
+    assert_eq!(after.len(), 1, "{after:#?}");
+    assert_eq!(after[0]["position_effect"], "CLOSE");
+    assert_eq!(
+        after[0]["order_type"]["kind"], "OCO",
+        "stop and take are both put"
+    );
+    assert_eq!(
+        after[0]["quantity"], "50",
+        "what the plan meant to leave, not the whole lot"
+    );
+    assert_eq!(after[0]["order_type"]["stop_price"], "149.707");
+    assert_eq!(after[0]["close"]["positions"][0]["id"], "p0");
+    assert_eq!(part_orders(&m).len(), 1, "the part is not sent again");
+    assert_eq!(m.events("fx_auto_exit_unsettled"), 1, "told at once");
+    let row = standing(&m)[0]["exit_unsettled"].clone();
+    assert_eq!(row["kind"], "PART_UNKNOWN", "{row}");
+    assert_eq!(row["stop"], "RESTING");
+}
+
+/// The part was taken after all (found filled): the position is what is left, and it is the stop for that.
+#[test]
+fn a_part_found_filled_has_the_stop_put_for_what_is_left() {
+    let _one = super::super::auto::one_worker();
+    let m = one_lot();
+    m.desk.fake.lose_answer.set(true);
+    m.lot(&mark(), &parted(T0 + BAR, 0.5, "SCALE_OUT"));
+    m.desk.fake.list_fails.set(true);
+    assert_eq!(
+        m.desk.fake.positions.borrow()[0]["quantity"],
+        "50",
+        "the part was taken"
+    );
+    let before = m.desk.fake.placed().len();
+    m.desk.later(16_000);
+    m.look();
+    // The record cannot be read: the stop is put for what the plan meant to leave (50), the part's own size.
+    for _ in 0..10 {
+        m.desk.later(31_000);
+        m.look();
+    }
+    let stops = |m: &Marked| -> Vec<Value> {
+        m.desk.fake.placed()[before..]
+            .iter()
+            .filter(|o| o["position_effect"] == "CLOSE" && o["order_type"]["kind"] != "MARKET")
+            .cloned()
+            .collect()
+    };
+    assert_eq!(stops(&m).len(), 1, "{:#?}", stops(&m));
+    assert_eq!(
+        stops(&m)[0]["quantity"],
+        "50",
+        "never more than the position holds"
+    );
+    // The record can be read, and shows the part filled: nothing more is put.
+    m.desk.fake.list_fails.set(false);
+    for _ in 0..3 {
+        m.desk.later(31_000);
+        m.look();
+    }
+    assert_eq!(stops(&m).len(), 1);
+    assert!(standing(&m)[0]["exit_unsettled"].is_null(), "known now");
+    assert_eq!(part_orders(&m).len(), 1);
+}
+
+#[test]
+fn a_stop_not_verified_is_one_put_for_this_close_not_an_older_plans() {
+    let _one = super::super::auto::one_worker();
+    let m = exit_with_no_answer(false);
+    // An older protect plan of the entry whose answer was never known must not colour this close's field.
+    let row = standing(&m)[0]["exit_unsettled"].clone();
+    assert_ne!(row["stop"], "UNVERIFIED", "{row}");
+}
+
+/// The stop put again for a part not known is refused by the broker: it is tried once for that part, not at every look.
+#[test]
+fn a_stop_put_again_for_a_part_that_the_broker_refuses_is_not_put_again_at_every_look() {
+    let _one = super::super::auto::one_worker();
+    let m = one_lot();
+    m.desk.fake.drop_order.set(true);
+    m.lot(&mark(), &parted(T0 + BAR, 0.5, "SCALE_OUT"));
+    let before = m.desk.fake.placed().len();
+    m.desk.fake.refuse_guards.set(50);
+    *m.desk.fake.refuse_class.borrow_mut() = Some("VALUE".to_owned());
+    m.desk.later(16_000);
+    m.look();
+    for _ in 0..20 {
+        m.desk.later(31_000);
+        m.look();
+    }
+    let tried = m.desk.fake.placed()[before..]
+        .iter()
+        .filter(|o| o["position_effect"] == "CLOSE" && o["order_type"]["kind"] != "MARKET")
+        .count();
+    assert_eq!(tried, 1, "one try for the part not known");
+    assert_eq!(part_orders(&m).len(), 1);
+}
