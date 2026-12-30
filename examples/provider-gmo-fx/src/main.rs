@@ -145,7 +145,7 @@ impl Fail {
             self.code,
             "CONNECT" | "TIMEOUT" | "RATE_LIMITED" | "NOT_READY"
         );
-        let needs_human = self.code == "AUTH_REQUIRED";
+        let needs_human = matches!(self.code, "AUTH_REQUIRED" | "TRADE_LOCK" | "TERMS_ACCEPT_REQUIRED");
         json!({"code": self.code, "message": self.message, "retryable": retryable, "needs_human": needs_human})
     }
 }
