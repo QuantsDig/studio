@@ -2675,7 +2675,7 @@ fn a_part_with_no_answer_has_the_stop_put_again_for_what_would_be_left_once() {
     assert_eq!(after[0]["order_type"]["stop_price"], "149.707");
     assert_eq!(after[0]["close"]["positions"][0]["id"], "p0");
     assert_eq!(part_orders(&m).len(), 1, "the part is not sent again");
-    assert_eq!(m.events("fx_auto_exit_unsettled"), 1, "told at once");
+    assert_eq!(m.events("fx_auto_part_unsettled"), 1, "told at once");
     let row = standing(&m)[0]["exit_unsettled"].clone();
     assert_eq!(row["kind"], "PART_UNKNOWN", "{row}");
     assert_eq!(row["stop"], "RESTING");
@@ -2869,4 +2869,107 @@ fn a_cancelled_entry_with_no_filled_quantity_is_not_read_as_nothing_filled() {
         m.look();
     }
     assert_eq!(entries_sent(&m), 2, "the call that waited goes now");
+}
+
+// ---------------------------------------------------------------------------------------
+// What the screen shows beside the stop that was put again, and what is told of a part not known.
+
+#[test]
+fn the_field_of_a_close_not_known_says_the_size_of_the_stop_and_of_the_position_last_read() {
+    let _one = super::super::auto::one_worker();
+    let m = exit_with_no_answer(false);
+    for _ in 0..3 {
+        m.desk.later(31_000);
+        m.look();
+    }
+    let row = standing(&m)[0]["exit_unsettled"].clone();
+    assert_eq!(row["kind"], "CLOSE_UNKNOWN", "{row}");
+    assert_eq!(row["stop"], "RESTING", "{row}");
+    assert_eq!(row["stop_size"], "100", "{row}");
+    assert_eq!(row["position_size"], "100", "{row}");
+    assert_eq!(
+        row["position_checked_at"],
+        json!(m.desk.fake.now.get()),
+        "the time of the last look"
+    );
+    // A start again forgets what was read (memory only); the next look reads it again.
+    super::super::auto::restarted();
+    let row = standing(&m)[0]["exit_unsettled"].clone();
+    assert!(
+        row["position_size"].is_null() && row["position_checked_at"].is_null(),
+        "{row}"
+    );
+    assert_eq!(row["stop_size"], "100", "the stop's size is in the ledger");
+    m.desk.later(31_000);
+    m.look();
+    let row = standing(&m)[0]["exit_unsettled"].clone();
+    assert_eq!(row["position_size"], "100", "{row}");
+}
+
+#[test]
+fn the_field_of_a_part_not_known_says_the_size_of_the_stop_and_the_person_is_told_of_the_part() {
+    let _one = super::super::auto::one_worker();
+    let m = one_lot();
+    m.desk.fake.drop_order.set(true);
+    m.lot(&mark(), &parted(T0 + BAR, 0.5, "SCALE_OUT"));
+    m.desk.later(16_000);
+    m.look();
+    for _ in 0..3 {
+        m.desk.later(31_000);
+        m.look();
+    }
+    let row = standing(&m)[0]["exit_unsettled"].clone();
+    assert_eq!(row["kind"], "PART_UNKNOWN", "{row}");
+    assert_eq!(row["stop_size"], "50", "what the plan meant to leave");
+    assert_eq!(
+        row["position_size"], "100",
+        "the part did not reach the broker"
+    );
+    assert!(row["position_checked_at"].is_i64(), "{row}");
+    // Told as a part (not as a close), once.
+    assert_eq!(m.events("fx_auto_part_unsettled"), 1);
+    assert_eq!(m.events("fx_auto_exit_unsettled"), 0);
+    let (subject, text) = told_of(&json!({"event": "fx_auto_part_unsettled"})).unwrap();
+    assert!(subject.contains("一部決済"), "{subject}");
+    assert!(text.contains("残るはずの数量だけ付け直します"), "{text}");
+    assert!(
+        !text.chars().any(|c| c.is_ascii_digit()),
+        "no number goes out"
+    );
+}
+
+/// A row written when a missing number was written as 0: the entry is partly filled and no number above zero says
+/// how much. The size held is not made up from the size ordered: the binding waits, and nothing new is sent.
+#[test]
+fn a_partly_filled_entry_with_no_number_above_zero_is_not_read_as_the_size_ordered() {
+    let _one = super::super::auto::one_worker();
+    let m = Marked::new();
+    m.desk.fake.rest_entries.set(1);
+    m.desk.fake.lose_answer.set(true);
+    m.call(&mark(), &signal(true, T0));
+    assert_eq!(entries_sent(&m), 1);
+    {
+        let mut orders = m.desk.fake.orders.borrow_mut();
+        orders[0]["state"] = json!("PARTIALLY_FILLED");
+        orders[0]["filled_quantity"] = json!("0");
+    }
+    for _ in 0..4 {
+        m.desk.later(31_000);
+        m.look();
+        m.call(&mark(), &signal(true, m.desk.fake.now.get()));
+        assert_eq!(entries_sent(&m), 1, "the size held is not known");
+    }
+    assert!(
+        m.lines("skip").iter().all(|s| s["reason"] != "HELD"),
+        "not read as held"
+    );
+    // The number comes: what it says is what is held.
+    m.desk.fake.orders.borrow_mut()[0]["filled_quantity"] = json!("40");
+    for _ in 0..3 {
+        m.desk.later(31_000);
+        m.look();
+    }
+    m.call(&mark(), &signal(true, m.desk.fake.now.get()));
+    assert_eq!(entries_sent(&m), 1);
+    assert!(m.lines("skip").iter().any(|s| s["reason"] == "HELD"));
 }

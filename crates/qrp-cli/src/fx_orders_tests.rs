@@ -34,6 +34,10 @@ struct Fake {
     /// The next `orders.place` is answered as the provider would have it said on the wire (read as the Service
     /// reads it: [`read_call`]); the flag is whether the broker took the order all the same.
     answer_as: RefCell<Option<(bool, Result<Value, qrp_provider::session::CallError>)>>,
+    /// The same for the next `orders.cancel`; the flag is whether the broker cancelled the order all the same.
+    cancel_as: RefCell<Option<(bool, Result<Value, qrp_provider::session::CallError>)>>,
+    /// The records of the orders placed come with no `filled_quantity`.
+    strip_filled: Cell<bool>,
     /// The next order is taken, with a record that only shows later.
     hide_record: Cell<bool>,
     /// The next order never reaches the broker (its answer is lost, and nothing is kept).
@@ -81,6 +85,8 @@ impl Fake {
             rate_limit_guards: Cell::new(0),
             lose_answer: Cell::new(false),
             answer_as: RefCell::new(None),
+            cancel_as: RefCell::new(None),
+            strip_filled: Cell::new(false),
             hide_record: Cell::new(false),
             drop_order: Cell::new(false),
             drop_place_number: Cell::new(0),
@@ -267,6 +273,9 @@ impl Fake {
             }
             record["state"] = json!("PENDING");
         }
+        if self.strip_filled.get() {
+            record.as_object_mut().unwrap().remove("filled_quantity");
+        }
         if self.hide_record.replace(false) {
             record["x-hidden"] = json!(true);
             self.orders.borrow_mut().push(record);
@@ -339,6 +348,14 @@ impl Venue for Fake {
                 .filter(|o| params["client_id"].is_null() || o["client_id"] == params["client_id"])
                 .cloned()
                 .collect::<Vec<_>>()})),
+            "orders.cancel" if self.cancel_as.borrow().is_some() => {
+                let (taken, wire) = self.cancel_as.borrow_mut().take().unwrap();
+                if taken {
+                    let _ = self.call("orders.cancel", params);
+                    self.calls.borrow_mut().pop();
+                }
+                read_call(method, params, wire)
+            }
             "orders.cancel" => {
                 let mut orders = self.orders.borrow_mut();
                 let legs_rest = |o: &Value| {
@@ -2745,4 +2762,279 @@ fn a_filled_quantity_that_is_missing_or_not_a_number_is_not_read_as_nothing_fill
     let mut flagged = record("CANCELLED", json!("0"));
     flagged["x-filled_quantity_unknown"] = json!(true);
     assert_eq!(of_record(&flagged)["state"], "UNKNOWN");
+}
+
+// ---------------------------------------------------------------------------------------
+// The cancel of a resting order before a close: what its answer says is what it is, and what it does not say is
+// not read as "not cancelled".
+
+/// A position with its stop resting, and the plan that closes all of it (a cancel, then the market order).
+fn closing_all(desk: &Desk) -> Value {
+    let (_, plan) = desk.arm(buy(Some("20")));
+    desk.press(&plan);
+    desk.later(1_000);
+    let (status, plan) =
+        desk.arm(json!({"pair": "USD_JPY", "action": "close", "position": "p0", "size": "100"}));
+    assert_eq!(status, 200, "{plan}");
+    plan
+}
+
+fn calls_of(desk: &Desk, method: &str) -> usize {
+    desk.fake
+        .calls
+        .borrow()
+        .iter()
+        .filter(|(m, _)| m == method)
+        .count()
+}
+
+fn closes_placed(desk: &Desk) -> usize {
+    desk.fake
+        .placed()
+        .iter()
+        .filter(|o| o["position_effect"] == "CLOSE" && o["order_type"]["kind"] == "MARKET")
+        .count()
+}
+
+/// The answer is the record of the stop, cancelled: the close goes at once, whether the list can be read or not and
+/// whatever it shows (a cancelled order may be gone from it), with one cancel and no look-up.
+#[test]
+fn a_cancel_answered_as_cancelled_is_not_waited_on_the_list() {
+    for list_fails in [false, true] {
+        let desk = Desk::new();
+        let plan = closing_all(&desk);
+        for order in desk.fake.orders.borrow_mut().iter_mut() {
+            order["x-hidden"] = json!(true);
+        }
+        desk.fake.list_fails.set(list_fails);
+        let lists = calls_of(&desk, "orders.list");
+        let (_, pressed) = desk.press(&plan);
+        assert_eq!(
+            pressed["state"], "DONE",
+            "list_fails={list_fails}: {pressed}"
+        );
+        assert_eq!(calls_of(&desk, "orders.cancel"), 1);
+        assert_eq!(
+            calls_of(&desk, "orders.list"),
+            lists,
+            "the list is not asked"
+        );
+        assert_eq!(closes_placed(&desk), 1);
+    }
+}
+
+/// An order of legs (IFD・IFDOCO) is not read as gone from the answer alone: the list is read.
+#[test]
+fn a_cancel_answer_of_an_order_with_legs_is_checked_on_the_list() {
+    let desk = Desk::new();
+    let plan = closing_all(&desk);
+    let id = plan["steps"][0]["cancel"].clone();
+    let answer = json!({"client_id": id, "state": "CANCELLED", "filled_quantity": "100",
+        "x-legs": [{"role": "entry", "status": "EXECUTED"}, {"role": "stop_loss", "status": "CANCELED"}]});
+    *desk.fake.cancel_as.borrow_mut() = Some((false, Ok(answer)));
+    // The list still shows the stop resting (the answer was wrong, or early): the close does not go.
+    let (_, pressed) = desk.press(&plan);
+    assert_ne!(pressed["state"], "DONE", "{pressed}");
+    assert_eq!(closes_placed(&desk), 0);
+    assert!(calls_of(&desk, "orders.list") >= 1);
+}
+
+/// A clear refusal (nothing to cancel there): the list is read at once, and the stop that is found gone is not an
+/// error; one that still rests stops the close.
+#[test]
+fn a_refused_cancel_reads_the_list_once_and_never_cancels_twice() {
+    let desk = Desk::new();
+    let plan = closing_all(&desk);
+    for order in desk.fake.orders.borrow_mut().iter_mut() {
+        order["state"] = json!("EXPIRED");
+    }
+    let (_, pressed) = desk.press(&plan);
+    assert_eq!(pressed["state"], "DONE", "{pressed}");
+    assert_eq!(calls_of(&desk, "orders.cancel"), 1);
+    assert_eq!(closes_placed(&desk), 1);
+}
+
+/// The answer is lost and the list cannot be read: it is not known whether the stop was cancelled. That is said as
+/// such (not as "not cancelled"), the close is not sent, and the cancel is not asked again.
+#[test]
+fn a_cancel_whose_result_cannot_be_read_is_said_to_be_unconfirmed_not_as_not_done() {
+    for answer in [
+        Err(qrp_provider::session::CallError::Timeout),
+        wire_error("INTERNAL", false),
+        Ok(json!({"unexpected": true})),
+    ] {
+        let desk = Desk::new();
+        let plan = closing_all(&desk);
+        *desk.fake.cancel_as.borrow_mut() = Some((true, answer));
+        desk.fake.list_fails.set(true);
+        let (_, pressed) = desk.press(&plan);
+        for _ in 0..4 {
+            desk.later(5_000);
+            desk.tick();
+        }
+        let seen = desk.orders();
+        let ours = seen["plans"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["plan_id"] == pressed["plan_id"])
+            .unwrap();
+        let stopped = &ours["stopped"];
+        assert_eq!(stopped["code"], "CANCEL_UNCONFIRMED", "{pressed} {seen}");
+        let message = stopped["message"].as_str().unwrap();
+        assert!(message.contains("確かめられません"), "{message}");
+        assert!(!message.contains("取り消せませんでした"), "{message}");
+        assert_eq!(closes_placed(&desk), 0);
+        assert_eq!(calls_of(&desk, "orders.cancel"), 1, "never asked again");
+    }
+}
+
+/// The cancel went through at the broker, its answer was lost, and the list can be read: the stop is found gone and
+/// the close goes.
+#[test]
+fn a_cancel_whose_answer_was_lost_is_found_cancelled_on_the_list() {
+    let desk = Desk::new();
+    let plan = closing_all(&desk);
+    *desk.fake.cancel_as.borrow_mut() =
+        Some((true, Err(qrp_provider::session::CallError::Timeout)));
+    let (_, pressed) = desk.press(&plan);
+    assert_eq!(pressed["state"], "DONE", "{pressed}");
+    assert_eq!(calls_of(&desk, "orders.cancel"), 1);
+    assert_eq!(closes_placed(&desk), 1);
+}
+
+/// The stop was cancelled and nothing says how much of it was filled (IBKR's record of a row it could not find): not
+/// "nothing filled". The close is not sent, and the person is told.
+#[test]
+fn a_cancelled_stop_with_no_filled_quantity_stops_what_follows() {
+    for flagged in [false, true] {
+        let desk = Desk::new();
+        let plan = closing_all(&desk);
+        let id = plan["steps"][0]["cancel"].clone();
+        let mut answer = json!({"client_id": id, "state": "CANCELLED"});
+        if flagged {
+            answer["x-filled_quantity_unknown"] = json!(true);
+            answer["filled_quantity"] = json!("0");
+        }
+        *desk.fake.cancel_as.borrow_mut() = Some((true, Ok(answer)));
+        let (_, pressed) = desk.press(&plan);
+        assert_eq!(pressed["state"], "STOPPED", "{pressed}");
+        assert_eq!(
+            pressed["stopped"]["code"], "CANCEL_FILLED_UNKNOWN",
+            "{pressed}"
+        );
+        assert_eq!(closes_placed(&desk), 0);
+        assert_eq!(calls_of(&desk, "orders.cancel"), 1);
+    }
+}
+
+/// The same, found on the list (the cancel's answer was lost).
+#[test]
+fn a_cancelled_stop_found_on_the_list_with_no_filled_quantity_stops_what_follows() {
+    let desk = Desk::new();
+    let plan = closing_all(&desk);
+    *desk.fake.cancel_as.borrow_mut() =
+        Some((true, Err(qrp_provider::session::CallError::Timeout)));
+    for order in desk.fake.orders.borrow_mut().iter_mut() {
+        order.as_object_mut().unwrap().remove("filled_quantity");
+    }
+    let (_, pressed) = desk.press(&plan);
+    assert_eq!(pressed["state"], "STOPPED", "{pressed}");
+    assert_eq!(
+        pressed["stopped"]["code"], "CANCEL_FILLED_UNKNOWN",
+        "{pressed}"
+    );
+    assert_eq!(closes_placed(&desk), 0);
+}
+
+// ---------------------------------------------------------------------------------------
+// What a stop of a plan says of the stop and the take-profit it did not put.
+
+/// A new market order whose fill quantity is not read: the plan waits, and is stopped when it has waited as long as it
+/// may. It says that no stop was put (it was to be put on the fill).
+#[test]
+fn a_new_order_whose_filled_quantity_is_not_read_says_that_no_stop_was_put() {
+    let desk = Desk::new();
+    desk.fake.strip_filled.set(true);
+    let (_, plan) = desk.arm(buy(Some("20")));
+    let (_, pressed) = desk.press(&plan);
+    assert_eq!(pressed["state"], "RUNNING", "{pressed}");
+    for _ in 0..6 {
+        desk.later(30_000);
+        desk.tick();
+    }
+    let seen = desk.orders();
+    let ours = seen["plans"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["plan_id"] == pressed["plan_id"])
+        .unwrap();
+    assert_eq!(ours["state"], "STOPPED", "{ours}");
+    let message = ours["stopped"]["message"].as_str().unwrap();
+    assert!(
+        message
+            .contains("損切り・利確は置いていません。建玉ができていれば、損切りのない状態です。"),
+        "{message}"
+    );
+    assert!(
+        desk.fake
+            .placed()
+            .iter()
+            .all(|o| o["order_type"]["kind"] != "STOP"),
+        "no stop was put"
+    );
+}
+
+/// A close that took the stop off and then has no known result: the person is told that what was taken off was not
+/// put again. A stop that was not taken off (the cancel was not done) is not said to have been.
+#[test]
+fn a_close_with_no_known_result_says_that_the_stop_taken_off_was_not_put_again() {
+    let desk = Desk::new();
+    let (_, plan) = desk.arm(buy(Some("20")));
+    desk.press(&plan);
+    desk.later(1_000);
+    let (_, plan) =
+        desk.arm(json!({"pair": "USD_JPY", "action": "close", "position": "p0", "size": "50"}));
+    desk.fake.hide_record.set(true);
+    let (_, pressed) = desk.press(&plan);
+    for _ in 0..4 {
+        desk.later(30_000);
+        desk.tick();
+    }
+    let seen = desk.orders();
+    let ours = seen["plans"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["plan_id"] == pressed["plan_id"])
+        .unwrap();
+    assert_eq!(ours["stopped"]["code"], "ORDER_UNKNOWN", "{ours}");
+    let message = ours["stopped"]["message"].as_str().unwrap();
+    assert!(
+        message.contains(
+            "外した損切り・利確は付け直していません。建玉が残っていれば、損切りのない状態です。"
+        ),
+        "{message}"
+    );
+    // Nothing taken off, nothing to say: the cancel was not done (the stop was filled meanwhile).
+    let desk = Desk::new();
+    let (_, plan) = desk.arm(buy(Some("20")));
+    desk.press(&plan);
+    desk.later(1_000);
+    let (_, plan) =
+        desk.arm(json!({"pair": "USD_JPY", "action": "close", "position": "p0", "size": "50"}));
+    for order in desk.fake.orders.borrow_mut().iter_mut() {
+        if order["state"] == "PENDING" {
+            order["state"] = json!("FILLED");
+        }
+    }
+    let (_, pressed) = desk.press(&plan);
+    assert_eq!(pressed["stopped"]["code"], "CANCEL_NOT_DONE", "{pressed}");
+    assert!(
+        !pressed["stopped"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("付け直していません")
+    );
 }

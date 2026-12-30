@@ -1710,6 +1710,34 @@ fn set(
     Ok(())
 }
 
+/// What is added to the words of a stop of a plan of the person's own when it stopped with a stop or a take-profit it
+/// was to put still unput: said only then. After a new order that was to have its stop put on the fill, the position
+/// (if the order opened one) has none; after a close that took the stop off first, what is left of the position has
+/// none until the person puts one.
+fn protect_not_put(plan: &PlanState) -> Option<&'static str> {
+    if !plan.plan["auto"].is_null() {
+        return None;
+    }
+    let waits = |when: &str| {
+        plan.steps.iter().any(|s| {
+            matches!(s["kind"].as_str(), Some("STOP" | "LIMIT" | "OCO"))
+                && s["position_effect"] == "CLOSE"
+                && s["when"] == when
+                && s["state"] == "PLANNED"
+        })
+    };
+    if waits("AFTER_FILL") {
+        return Some("損切り・利確は置いていません。建玉ができていれば、損切りのない状態です。");
+    }
+    let took_off = plan
+        .steps
+        .iter()
+        .any(|s| s["kind"] == "CANCEL" && s["state"] == "CANCELLED");
+    (waits("AFTER") && took_off).then_some(
+        "外した損切り・利確は付け直していません。建玉が残っていれば、損切りのない状態です。",
+    )
+}
+
 fn stop(
     ledger: &Ledger,
     plan: &mut PlanState,
@@ -1717,6 +1745,10 @@ fn stop(
     code: &str,
     message: &str,
 ) -> Result<(), Response> {
+    let mut message = message.to_owned();
+    if let Some(more) = protect_not_put(plan) {
+        message.push_str(more);
+    }
     let stopped = json!({"code": code, "message": message});
     ledger.append(
         now,
@@ -1804,6 +1836,32 @@ fn of_record(record: &Value) -> Value {
         changed["reason"] = json!("FILLED_QUANTITY_UNREADABLE");
     }
     changed
+}
+
+/// What to tell when an order was cancelled and the number of what was filled of it is not known.
+const FILLED_UNKNOWN_AFTER_CANCEL: &str = "かかっていた注文は取り消されましたが、約定した数量が分からないので、続きは送りません。建玉の数量を証券会社の画面で確かめてください";
+
+/// Whether the record is of an order cancelled (or expired) outright (not an IFD・IFDOCO, whose legs are read from the
+/// list) that has no readable number of what was filled.
+fn cancelled_without_a_number(record: &Value) -> bool {
+    matches!(record["state"].as_str(), Some("CANCELLED" | "EXPIRED"))
+        && !has_legs(record)
+        && filled_quantity(record).is_none()
+}
+
+fn has_legs(record: &Value) -> bool {
+    record["x-legs"].as_array().is_some_and(|l| !l.is_empty())
+}
+
+/// What the answer of `orders.cancel` says of the order `target`: `Some(true)` when it is the record of that order,
+/// cancelled, with a number of what was filled; `Some(false)` when cancelled with no number; `None` when it does not
+/// say so (still resting, on its way, its legs of an IFD・IFDOCO, which only the list is read for, or no record).
+fn cancelled_by(answer: &Value, target: &Value) -> Option<bool> {
+    if answer["client_id"] != *target || has_legs(answer) {
+        return None;
+    }
+    matches!(answer["state"].as_str(), Some("CANCELLED" | "EXPIRED"))
+        .then(|| filled_quantity(answer).is_some())
 }
 
 /// The quantity a record says is filled, as the number's text: a decimal string (or a JSON number) that is not
@@ -1912,7 +1970,7 @@ pub(crate) fn read_call(
     match result {
         Ok(answer) => {
             // The record of the order that was sent: its own name and a state. Another shape is not an answer.
-            let shapeless = method == "orders.place"
+            let shapeless = matches!(method, "orders.place" | "orders.cancel" | "orders.amend")
                 && !(answer["client_id"].is_string()
                     && answer["client_id"] == params["client_id"]
                     && answer["state"].is_string());
@@ -2029,7 +2087,26 @@ pub(crate) fn advance(
             // Sent before: only its record is read.
             let since = step["sent_at"].as_i64().unwrap_or(pressed);
             if step["kind"] == "CANCEL" {
-                let seen = looked_up(venue, account, &step["cancel"]).map(|r| of_record(&r));
+                let raw = looked_up(venue, account, &step["cancel"]);
+                // Cancelled (or expired) with no number of what was filled: the order is gone, and how much of it
+                // was taken is not known, so no size is guessed for what follows (a position it may have changed).
+                if raw.as_ref().is_some_and(cancelled_without_a_number) {
+                    set(
+                        ledger,
+                        plan,
+                        n,
+                        now,
+                        json!({"state": "CANCELLED", "reason": "FILLED_QUANTITY_UNREADABLE"}),
+                    )?;
+                    return stop(
+                        ledger,
+                        plan,
+                        now,
+                        "CANCEL_FILLED_UNKNOWN",
+                        FILLED_UNKNOWN_AFTER_CANCEL,
+                    );
+                }
+                let seen = raw.as_ref().map(of_record);
                 // An IFD・IFDOCO whose new limit was filled: what is cancelled is its legs.
                 let legs_gone = seen.as_ref().is_some_and(|r| {
                     r["state"] == "FILLED"
@@ -2072,6 +2149,18 @@ pub(crate) fn advance(
                     }
                     Some(_) if on_its_way && now - since <= UNKNOWN_FOR_MS && !late => {
                         return Ok(());
+                    }
+                    // The record cannot be read (or reads as no word for the state): whether the order was
+                    // cancelled is not known, which is not the same as "it was not cancelled".
+                    None | Some("UNKNOWN") => {
+                        set(ledger, plan, n, now, json!({"state": "REJECTED"}))?;
+                        return stop(
+                            ledger,
+                            plan,
+                            now,
+                            "CANCEL_UNCONFIRMED",
+                            "かかっていた注文を取り消せたか確かめられません（取り消せているかもしれません。もう約定したかもしれません）。続きは送りません。証券会社の画面で注文と建玉を確かめてください",
+                        );
                     }
                     _ => {
                         set(ledger, plan, n, now, json!({"state": "REJECTED"}))?;
@@ -2224,9 +2313,44 @@ pub(crate) fn advance(
             // Asking twice to cancel does no harm, so a call that was not handed over is made
             // again; what became of the order is read from its record on the next look.
             let reason = match venue.call("orders.cancel", &params) {
-                Called::Ok(_) => Value::Null,
+                Called::Ok(answer) => match cancelled_by(&answer, &step["cancel"]) {
+                    // The answer is the record of the order, cancelled: it is gone, without waiting for the list
+                    // to show it (the list may not be readable, or may not hold a cancelled order).
+                    Some(true) => {
+                        set(
+                            ledger,
+                            plan,
+                            n,
+                            now,
+                            json!({"state": "CANCELLED", "sent_at": now}),
+                        )?;
+                        continue;
+                    }
+                    // Cancelled, and no number of what was filled: not guessed at.
+                    Some(false) => {
+                        set(
+                            ledger,
+                            plan,
+                            n,
+                            now,
+                            json!({"state": "CANCELLED", "sent_at": now,
+                                "reason": "FILLED_QUANTITY_UNREADABLE"}),
+                        )?;
+                        return stop(
+                            ledger,
+                            plan,
+                            now,
+                            "CANCEL_FILLED_UNKNOWN",
+                            FILLED_UNKNOWN_AFTER_CANCEL,
+                        );
+                    }
+                    None => Value::Null,
+                },
                 Called::Refused(code) | Called::RefusedAs(code, _) => json!(code),
-                Called::Later(_) | Called::Unknown(_) => return Ok(()),
+                Called::Later(_) => return Ok(()),
+                // Asked, and no answer: whether it was cancelled is read from the order's record, as for a
+                // cancel the broker took and has not finished (it is not asked again).
+                Called::Unknown(code) => json!(code),
             };
             // Read at once whether it is gone (a refusal says it was no longer there to cancel).
             let since = if reason.is_null() {
