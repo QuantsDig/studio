@@ -56,18 +56,44 @@ it("says why the trial cannot run in English too (the line beside the button, th
   const guides: Array<string | undefined> = [];
   try {
     const { container } = render(<FxTrialRunner strategy={{ id: "s1", version: 1 }} runAsk={0} onGuide={g => guides.push(g)} />);
-    fireEvent.change(screen.getByLabelText("slippage（bps）"), { target: { value: "" } });
+    const slippage = screen.getByLabelText("slippage（bps）"), end = screen.getByLabelText("期間の終わり");
+    fireEvent.change(slippage, { target: { value: "" } });
     expect(container.querySelector(".strategy-blocked")!.textContent).toBe("slippage は0以上1000以下の数で入れます");
     await act(async () => { setLang("en"); });
     expect(container.querySelector(".strategy-blocked")!.textContent).toBe("Enter slippage as a number from 0 to 1000");
-    fireEvent.change(screen.getByLabelText("slippage（bps）"), { target: { value: "0" } });
-    fireEvent.change(screen.getByLabelText("期間の終わり"), { target: { value: "2000-01-01" } });
+    fireEvent.change(slippage, { target: { value: "0" } });
+    fireEvent.change(end, { target: { value: "2000-01-01" } });
     expect(container.querySelector(".strategy-blocked")!.textContent).toBe("The end of the period must be after its start");
     expect(cryptoCostsWhy("", "4")).toBe("For crypto, enter the spread (bps) as a number from 0 up to, but not including, 10000 (an assumed BID/ASK gap)");
     expect(cryptoCostsWhy("10", "")).toBe("For crypto, enter the carry cost (bps/day) as a number from 0 to 100 (4 for 0.04% a day, 0 for none)");
     expect(readHours("x", "9:00", "")).toBe("Enter the entry hours as hour:minute, such as 9:00");
     expect(readHours("9:00", "9:00", "")).toBe("The start and the end of the entry hours are the same");
     expect(readHours("9:00", "5:30", "x")).toBe("Enter the time to close as hour:minute, such as 5:30");
+  } finally { await setLang2(); }
+});
+
+it("writes the words of the trial section in English: the fields, the hours, the notes and the button", async () => {
+  const { setLang } = await import("./i18n");
+  vi.stubGlobal("fetch", vi.fn(async () => new Response("{}", { status: 400, headers: { "content-type": "application/json" } })));
+  try {
+    const { container } = render(<FxTrialRunner strategy={{ id: "s1", version: 1 }} />);
+    const before = container.textContent!;
+    expect(before).toContain("期間の終わり（含まない）");
+    expect(before).toContain("日本時間で数えます。BIDとASK");
+    await act(async () => { setLang("en"); });
+    const text = container.textContent!;
+    expect(text).toContain("End of the period (not included)");
+    expect(text).toContain("Slippage");
+    expect(text).toContain("Hours to run");
+    expect(text).toContain("Days are counted in Japan time. The gap between BID and ASK");
+    expect(screen.getByRole("button", { name: "Run backtest" })).toBeInTheDocument();
+    expect(screen.getByRole("region", { name: "FX backtest" })).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("Hours to run"), { target: { value: "own" } });
+    expect(container.textContent).toContain("Enter ");
+    expect(screen.getByLabelText("Time to close (Japan time)")).toBeInTheDocument();
+    expect(screen.getByRole("option", { name: "9:00 to 5:30 the next day (close at 5:30)" })).toBeInTheDocument();
+    // No Japanese is left in the section's own words (the glossary's term, in its own place, is not counted here).
+    expect(container.textContent!.replace(/スリッページ|BID・ASK/g, "")).not.toMatch(/[\u3040-\u30ff\u4e00-\u9fff]/);
   } finally { await setLang2(); }
 });
 
