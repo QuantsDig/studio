@@ -6,10 +6,17 @@ import type { FxOrderSettings } from "./FxOrderTicket";
  * 100, a pips value to 0.1): it stays as typed, with the reason and the step that is accepted beside it, and nothing is sent or saved
  * while it stands (2026-12-30: the user's line: no correcting of values the user typed, where money is involved).
  */
-/** The smallest order the API takes (100 units), and the step the size moves in. */
-export const MIN_SIZE = 100;
-/** The most a manual order takes for now (the user's line, 11-27). */
-export const MAX_SIZE = 100;
+/**
+ * What the connection says about a size (GET /api/fx/positions `limits`): the unit it moves in. The name of its field is read here and nowhere else. The screen has no limit of its own; what it does not know it does not check (the connection
+ * decides, and a refusal is said as it comes, never retried with a changed value).
+ */
+export type SizeRule = { unit?: number };
+/** The size the settings start with before anything is chosen (a start, not a limit). */
+export const DEFAULT_SIZE = 100;
+export function sizeRuleOf(limits?: { size_unit?: string | number | null }): SizeRule {
+  const pos = (x: unknown) => { const n = typeof x === "string" && x.trim() !== "" ? Number(x) : typeof x === "number" ? x : NaN; return Number.isFinite(n) && n > 0 ? n : undefined; };
+  return { unit: pos(limits?.size_unit) };
+}
 export const PIPS_STEP = 0.1;
 
 export type NumKey = "size" | "boundPips" | "limitPips" | "stopPips" | "stopBars" | "stopBuffer" | "swingK" | "atrBars" | "atrMult" | "takePips" | "takeR" | "trailPips" | "trailAtrMult";
@@ -37,16 +44,22 @@ const onStep = (n: number, step: number) => Math.abs(n / step - Math.round(n / s
 const NUMBER = /^[+-]?(\d+\.?\d*|\.\d+)$/;
 
 /** Why `text` is not accepted for a field of this kind, in words (undefined: accepted). `held` is the position's size for a close. */
-export function problemOf(kind: Kind, text: string, o: { min?: number; max?: number; held?: number } = {}): string | undefined {
+export function problemOf(kind: Kind, text: string, o: { min?: number; max?: number; held?: number; rule?: SizeRule; needUnit?: boolean } = {}): string | undefined {
   const raw = text.trim();
   if (raw === "") return t("fxo.in.empty");
   if (!NUMBER.test(raw)) return t("fxo.in.nan", { value: text });
   const n = Number(raw);
   switch (kind) {
-    case "size":
-      if (o.held !== undefined) return onStep(n, MIN_SIZE) && n >= MIN_SIZE && n <= o.held ? undefined : t("fxo.in.sizeHeld", { value: text, held: o.held, step: MIN_SIZE });
-      if (onStep(n, MIN_SIZE) && n >= MIN_SIZE && n <= MAX_SIZE) return undefined;
-      return MIN_SIZE === MAX_SIZE ? t("fxo.in.sizeOne", { value: text, size: MAX_SIZE }) : t("fxo.in.size", { value: text, min: MIN_SIZE, max: MAX_SIZE, step: MIN_SIZE });
+    case "size": {
+      const unit = o.rule?.unit;
+      if (!Number.isInteger(n) || n < 1) return t("fxo.in.sizeWhole", { value: text });
+      // A size is sent only in a unit the connection has said: with none read, no guess is made (1 would let 150 through to be refused),
+      // and only the whole position (the size of the close is the position's own) goes.
+      if (unit === undefined && o.needUnit && n !== o.held) return t("fxo.in.sizeNoUnit");
+      if (unit !== undefined && !onStep(n, unit) && n !== o.held) return t("fxo.in.sizeUnit", { value: text, unit });
+      if (o.held !== undefined) return n <= o.held ? undefined : t("fxo.in.sizeHeld", { value: text, held: o.held });
+      return undefined;
+    }
     case "pips": return n > 0 && onStep(n, PIPS_STEP) ? undefined : t("fxo.in.pips", { value: text, step: PIPS_STEP });
     case "pips0": return n >= 0 && onStep(n, PIPS_STEP) ? undefined : t("fxo.in.pips0", { value: text, step: PIPS_STEP });
     case "whole": return Number.isInteger(n) && n >= (o.min ?? 1) && n <= (o.max ?? Infinity) ? undefined : t("fxo.in.whole", { value: text, min: o.min ?? 1, max: o.max ?? "" });
@@ -64,15 +77,15 @@ const LABELS: Record<NumKey, MessageKey> = {
 export const textOf = (s: FxOrderSettings, key: NumKey): string => { const v = s[key]; return v === undefined ? "" : String(v); };
 
 /** Why a field of the settings is not accepted, as the text stands (`text`, else what the settings hold); undefined for a field not in use. */
-export function fieldProblem(s: FxOrderSettings, key: NumKey, text = textOf(s, key)): string | undefined {
+export function fieldProblem(s: FxOrderSettings, key: NumKey, text = textOf(s, key), rule?: SizeRule): string | undefined {
   const spec = SPECS[key];
-  return spec.active(s) ? problemOf(spec.kind, text, spec) : undefined;
+  return spec.active(s) ? problemOf(spec.kind, text, { ...spec, rule }) : undefined;
 }
 
 /** The fields in use whose values the settings hold but the order does not accept (a saved value is shown as it is, never replaced). */
-export function settingsProblems(s: FxOrderSettings): { key: NumKey; label: string; text: string }[] {
+export function settingsProblems(s: FxOrderSettings, rule?: SizeRule): { key: NumKey; label: string; text: string }[] {
   return (Object.keys(SPECS) as NumKey[]).flatMap(key => {
-    const text = fieldProblem(s, key);
+    const text = fieldProblem(s, key, textOf(s, key), rule);
     return text ? [{ key, label: t(LABELS[key]), text }] : [];
   });
 }

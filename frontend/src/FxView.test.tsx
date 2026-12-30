@@ -1158,7 +1158,7 @@ it("says where the candles drawn between two x are, wicks included, and nothing 
 /** ユーザー 2026-12-08: the positions held on the chart (a dot, a line and a badge), and why their price sits off the bars of the side drawn. */
 it("tells the positions held on the chart in the key, with the side they were filled at and the side the bars are of", async () => {
   positionsAnswer = { positions: [{ position: "p1", pair: pairs[0].pair, side: "BUY", size: "1000", avg_price: "150.123", opened_at: end - DAY, unrealized_pnl: "120", unrealized_pips: "1.2", protect: null, origin: "qrp" }],
-    balance: { cash: "0", available: "0", margin: null, margin_ratio: null }, limits: { size_max: "0" }, as_of: end };
+    balance: { cash: "0", available: "0", margin: null, margin_ratio: null }, limits: { size_unit: "1" }, as_of: end };
   try {
     serve();
     render(<FxView />);

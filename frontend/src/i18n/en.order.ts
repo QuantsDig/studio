@@ -1,12 +1,12 @@
 import type { MessageKey } from "./index";
-
 /** The English of ja.order.ts. Partial, as en.ts is. */
 export const enOrder: Partial<Record<MessageKey, string>> = {
   "fxo.in.empty": "Enter a value.",
   "fxo.in.nan": "\"{value}\" cannot be read as a number.",
-  "fxo.in.size": "{value} is not accepted. The size is {min} to {max} units, in steps of {step}.",
-  "fxo.in.sizeOne": "{value} is not accepted. For now the size is {size} units only.",
-  "fxo.in.sizeHeld": "{value} is not accepted. A close is up to the position's {held} units, in steps of {step}.",
+  "fxo.in.sizeWhole": "{value} is not accepted. The size is a whole number of 1 or more (units).",
+  "fxo.in.sizeNoUnit": "The trading unit could not be read, so this cannot be sent.",
+  "fxo.in.sizeUnit": "{value} is not accepted. The size is a multiple of {unit} units (the connection's unit).",
+  "fxo.in.sizeHeld": "{value} is not accepted. A close is up to the position's {held} units.",
   "fxo.in.pips": "{value} is not accepted. Pips go in steps of {step}, and must be above 0.",
   "fxo.in.pips0": "{value} is not accepted. Pips go in steps of {step}, and must be 0 or more.",
   "fxo.in.whole": "{value} is not accepted. A whole number from {min} to {max}.",

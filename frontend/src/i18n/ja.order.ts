@@ -2,9 +2,10 @@
 export const jaOrder = {
   "fxo.in.empty": "値を入れてください。",
   "fxo.in.nan": "「{value}」は数として読めません。",
-  "fxo.in.size": "{value} は受け付けられません。数量は{min}〜{max}通貨で、{step}通貨ごとの数です。",
-  "fxo.in.sizeOne": "{value} は受け付けられません。数量は今は{size}通貨だけです。",
-  "fxo.in.sizeHeld": "{value} は受け付けられません。決済できる数量は、建玉の{held}通貨までで、{step}通貨ごとの数です。",
+  "fxo.in.sizeWhole": "{value} は受け付けられません。数量は1以上の整数（通貨）です。",
+  "fxo.in.sizeNoUnit": "取引単位を読めないので、送れません。",
+  "fxo.in.sizeUnit": "{value} は受け付けられません。数量は{unit}通貨の倍数です（接続先の単位）。",
+  "fxo.in.sizeHeld": "{value} は受け付けられません。決済できる数量は、建玉の{held}通貨までです。",
   "fxo.in.pips": "{value} は受け付けられません。pips は{step}ごとの数で、0より大きい値です。",
   "fxo.in.pips0": "{value} は受け付けられません。pips は{step}ごとの数で、0以上の値です。",
   "fxo.in.whole": "{value} は受け付けられません。{min}〜{max}の整数です。",
