@@ -1166,19 +1166,44 @@ struct OrderRow {
     value: Map<String, Value>,
 }
 
+/// 約定数量を、読めた時だけ返す。
+/// - 注文の状態の知らせ(`OrderStatus`)がある時は、その `filled`。
+/// - 無い時は、注文の欄 `filled_quantity`。ただし、この欄は TWS が送らないと 0 になる(送られない=0 と区別
+///   できない)ので、完了した注文の一覧(TWS が数量を送る)か、0 より大きい時だけ信じる。有効な注文の一覧で
+///   知らせが無く 0 の時は、約定していないのか読めていないのか分からない(None)。
+fn filled_of(status_filled: Option<f64>, field: f64, done: bool) -> Option<f64> {
+    let value = match status_filled {
+        Some(f) => f,
+        None if done || field > 0.0 => field,
+        None => return None,
+    };
+    value.is_finite().then_some(value)
+}
+
+/// 出した数量。完了した注文の一覧(知らせが無い)で、約定数量が読めた時だけ、残り+約定にする。
+fn ordered_of(total_quantity: f64, filled_read: Option<f64>, left_unfilled_reported: bool) -> f64 {
+    match filled_read {
+        Some(filled) if left_unfilled_reported => total_quantity + filled,
+        _ => total_quantity,
+    }
+}
+
 fn order_record(
     data: &ibapi::orders::OrderData,
     status: Option<&ibapi::orders::OrderStatus>,
     done: bool,
 ) -> OrderRow {
     let order = &data.order;
-    let (filled, remaining) = match status {
-        Some(s) => (s.filled, s.remaining),
-        None => (
-            order.filled_quantity,
-            (order.total_quantity - order.filled_quantity).max(0.0),
-        ),
+    let filled_read = filled_of(status.map(|s| s.filled), order.filled_quantity, done);
+    // 状態の判定には、読めなかった時も 0 を使う(書く値ではない)。
+    let filled = filled_read.unwrap_or(0.0);
+    let remaining = match status {
+        Some(s) => s.remaining,
+        None => (order.total_quantity - filled).max(0.0),
     };
+    // 完了した注文の一覧では、TWS は「出した数量」でなく「まだ約定していない数量」を total_quantity に入れる
+    // (ibapi 5.7.0 の文書: 出した数量 = total_quantity + filled_quantity)。
+    let ordered = ordered_of(order.total_quantity, filled_read, done && status.is_none());
     let kind = match order.order_type.as_str() {
         "MKT" => "MARKET".to_string(),
         "LMT" => "LIMIT".to_string(),
@@ -1202,10 +1227,7 @@ fn order_record(
     v.insert("broker_order_id".into(), json!(broker_id));
     v.insert("instrument".into(), instrument(&data.contract));
     v.insert("side".into(), json!(side_of(&order.action)));
-    v.insert(
-        "quantity".into(),
-        json!(dec(order.total_quantity).unwrap_or_default()),
-    );
+    v.insert("quantity".into(), json!(dec(ordered).unwrap_or_default()));
     let session = if order.tif.as_str() == "OPG" {
         "OPEN"
     } else {
@@ -1216,10 +1238,15 @@ fn order_record(
         json!({"kind": kind, "session": session, "valid": order.tif.as_str(), "x-limit_price": order.limit_price.and_then(dec)}),
     );
     v.insert("state".into(), json!(state));
-    v.insert(
-        "filled_quantity".into(),
-        json!(dec(filled).unwrap_or_else(|| "0".into())),
-    );
+    // 約定数量が読めない時は 0 と書かない(0 は「約定していない」と読まれる)。欄なし+印にする。
+    match filled_read.and_then(dec) {
+        Some(f) => {
+            v.insert("filled_quantity".into(), json!(f));
+        }
+        None => {
+            v.insert("x-filled_quantity_unknown".into(), json!(true));
+        }
+    }
     if let Some(avg) = status
         .and_then(|s| s.average_fill_price)
         .filter(|p| *p > 0.0)
@@ -1801,6 +1828,33 @@ mod tests {
         assert!(parse_args(&args(&["--port", "7496"])).is_err());
         assert!(parse_args(&args(&["--port", "4001", "--allow-live"])).is_ok());
         assert!(parse_args(&args(&["--bogus"])).is_err());
+    }
+
+    #[test]
+    fn a_filled_quantity_that_cannot_be_read_is_never_written_as_zero() {
+        // 知らせがあれば、それ(0 も本当の 0)。
+        assert_eq!(filled_of(Some(0.0), 0.0, false), Some(0.0));
+        assert_eq!(filled_of(Some(40.0), 0.0, false), Some(40.0));
+        // 知らせが無い: 有効な注文の一覧で欄が 0 なら、読めていない。0 より大きければ信じる。
+        assert_eq!(filled_of(None, 0.0, false), None);
+        assert_eq!(filled_of(None, 25.0, false), Some(25.0));
+        // 完了した注文の一覧は、欄を信じる(0 も本当の 0)。
+        assert_eq!(filled_of(None, 0.0, true), Some(0.0));
+        assert_eq!(filled_of(None, 100.0, true), Some(100.0));
+        // 数でない値は、どの場合も読めていない。
+        assert_eq!(filled_of(Some(f64::NAN), 0.0, false), None);
+        assert_eq!(filled_of(None, f64::INFINITY, true), None);
+    }
+
+    #[test]
+    fn a_completed_order_is_counted_as_what_was_left_plus_what_was_filled() {
+        // 完了した注文の一覧: total_quantity は「まだ約定していない数量」。出した数量は、約定と足す。
+        assert_eq!(ordered_of(0.0, Some(100.0), true), 100.0);
+        assert_eq!(ordered_of(60.0, Some(40.0), true), 100.0);
+        assert_eq!(ordered_of(100.0, Some(0.0), true), 100.0);
+        // 約定数量が読めない時、有効な注文の一覧(総数が出した数量)は、そのまま。
+        assert_eq!(ordered_of(100.0, None, true), 100.0);
+        assert_eq!(ordered_of(100.0, Some(30.0), false), 100.0);
     }
 
     #[test]

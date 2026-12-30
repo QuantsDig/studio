@@ -397,6 +397,46 @@ fn is_connectivity(code: i32) -> bool {
     matches!(code, 1100 | 1300 | 2110)
 }
 
+/// 321 で、文面に「Read-Only」とある物: Gateway 自身が「読み取り専用APIなので受けない」と答えている。
+/// 注文は受け付けられておらず、人が Gateway の設定を直せば済むので、断り(`READ_ONLY_GATEWAY`)として返す。
+/// 文面のない 321 は、番号表に説明がなく、断りと言い切れないので含めない。
+fn gateway_read_only(n: &ibapi::Notice) -> bool {
+    n.code == 321 && n.message.contains("Read-Only")
+}
+
+/// 渡した操作の種類。同じ番号でも、流れで意味が変わるものがある(202)。
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Flow {
+    Place,
+    Cancel,
+}
+
+/// 注文・取消を Gateway へ渡した**後**に届いた誤りが、「会社が断った」と言い切れる物か。
+///
+/// 言い切るのは、IB の公式の番号表(<https://interactivebrokers.github.io/tws-api/message_codes.html>)で、
+/// その操作が断られた・通らなかったとはっきり書いてある番号だけ:
+/// - 発注: 201「Order rejected - Reason:」(IB のサーバーが注文を断った)。
+/// - 取消: 135「Can't find order with ID =」(今ない注文の取消)、161「Cancel attempted when order is not
+///   in a cancellable state」(取り消せない状態)。
+/// - 発注・取消とも: 321 で文面に「Read-Only」とある物(`gateway_read_only`。Gateway 自身の答え)。
+///
+/// それ以外は、番号が表にあっても、知らなくても、断りにしない。399(注文の通知。警告のこともある)、
+/// 21xx(警告)、文面のない 321、接続の知らせ(1100・1300・2110)、読めない・切れた誤りは、渡した注文が
+/// 受け付けられたかもしれないので、一覧で確かめる(結果不明)。
+///
+/// 202「Order cancelled - Reason:」は、取消の流れでは取消の確認(成功。`cancel` が先に拾う)、
+/// 発注の流れでは「出した注文が IB のサーバーで取り消された」知らせで、断りではない
+/// (注文は一度受け付けられたかもしれない)ので、どちらでもここでは断りにしない。
+fn refused_by_broker(error: &ibapi::Error, flow: Flow) -> bool {
+    match (error, flow) {
+        (ibapi::Error::Notice(n), Flow::Place) => n.code == 201 || gateway_read_only(n),
+        (ibapi::Error::Notice(n), Flow::Cancel) => {
+            matches!(n.code, 135 | 161) || gateway_read_only(n)
+        }
+        _ => false,
+    }
+}
+
 /// 注文に結びついたエラー。Gateway が読み取り専用API(321)なら、人の操作を求める。
 fn order_err(error: ibapi::Error) -> Fail {
     match &error {
@@ -502,11 +542,13 @@ pub fn place(
             Some(Err(ibapi::Error::Notice(n))) if is_soft(n.code) => {
                 notices.push(format!("IB {}: {}", n.code, n.message))
             }
-            Some(Err(ibapi::Error::Notice(n))) if is_connectivity(n.code) => {
-                lost = true;
+            Some(Err(e)) if refused_by_broker(&e, Flow::Place) => return Err(order_err(e)),
+            // 断りと言い切れない通知(知らない番号・321 など): 断りにせず、通知を記録に残して一覧で確かめる。
+            Some(Err(ibapi::Error::Notice(n))) if !is_connectivity(n.code) => {
+                notices.push(format!("IB {}: {}", n.code, n.message));
                 break;
             }
-            Some(Err(e @ ibapi::Error::Notice(_))) => return Err(order_err(e)),
+            // 接続が切れた・読めない誤り・接続の知らせ。
             Some(Err(_)) => {
                 lost = true;
                 break;
@@ -519,6 +561,7 @@ pub fn place(
         Ok(Some(r)) => r,
         _ => json!({
             "client_id": req.client_id, "state": "UNKNOWN", "updated_at": now_utc(),
+            "x-filled_quantity_unknown": true,
             "reason": "発注の結果が分かりません。orders.list で確かめてください(再送しない)",
         }),
     };
@@ -585,11 +628,13 @@ pub fn cancel(client: &Client, client_id: &str) -> Result<Value, Fail> {
             Some(Err(ibapi::Error::Notice(n))) if n.code == ibapi::ORDER_CANCELLED_CODE => break,
             Some(Ok(_)) => {}
             Some(Err(ibapi::Error::Notice(n))) if is_soft(n.code) => {}
-            Some(Err(e)) => return Err(order_err(e)),
-            // 応答が来ない: 正は問い合わせ。一覧で取消済みなら成功、そうでなければ時間切れ。
-            None => {
-                return match find_by_client_id(client, client_id)? {
-                    Some(r) if r["state"] == "CANCELLED" => Ok(r),
+            // 取消が通らなかったと、番号表にはっきり書いてある通知(135・161)だけを断りにする。
+            Some(Err(e)) if refused_by_broker(&e, Flow::Cancel) => return Err(order_err(e)),
+            // 応答が来ない、または渡した後のそのほかの誤り(接続切れ・読めない・知らない番号): 正は問い合わせ。
+            // 一覧で取消済みなら成功、そうでなければ時間切れ。
+            Some(Err(_)) | None => {
+                return match find_by_client_id(client, client_id) {
+                    Ok(Some(r)) if r["state"] == "CANCELLED" => Ok(r),
                     _ => Err(Fail::new(
                         "TIMEOUT",
                         "取消の確認がありません。orders.list で確かめてください",
@@ -598,9 +643,29 @@ pub fn cancel(client: &Client, client_id: &str) -> Result<Value, Fail> {
             }
         }
     }
-    match find_by_client_id(client, client_id)? {
-        Some(r) => Ok(r),
-        None => Ok(json!({"client_id": client_id, "state": "CANCELLED", "updated_at": now_utc()})),
+    Ok(cancelled_record(
+        client_id,
+        find_by_client_id(client, client_id),
+        &now_utc(),
+    ))
+}
+
+/// 取消の確認(状態 Cancelled か通知 202)が届いた**後**の、記録。確認は届いているので、読み直しの失敗や
+/// 一覧に無いことを、エラー(「取り消していない」と読まれる)にしない。読み直せなかった時は、取消済みの
+/// 最小の記録に、読めなかった理由の印(`x-read_failed`)を付けて返す。
+fn cancelled_record(client_id: &str, found: Result<Option<Value>, Fail>, at: &str) -> Value {
+    match found {
+        Ok(Some(r)) => r,
+        // 確認だけの最小の記録: 約定の数量は読んでいないので、0 と書かず、欄なし+印にする。
+        Ok(None) => json!({
+            "client_id": client_id, "state": "CANCELLED", "updated_at": at,
+            "x-filled_quantity_unknown": true,
+        }),
+        Err(e) => json!({
+            "client_id": client_id, "state": "CANCELLED", "updated_at": at,
+            "x-filled_quantity_unknown": true,
+            "x-read_failed": {"code": e.code, "message": e.message},
+        }),
     }
 }
 
@@ -625,6 +690,94 @@ mod tests {
         assert_eq!(round_to_tick(&[], 10.0, Side::Buy), None);
     }
 
+    #[test]
+    fn a_confirmed_cancel_is_never_turned_into_an_error_by_a_failed_reread() {
+        let at = "2026-12-30T00:00:00Z";
+        let r = cancelled_record("c1", Err(Fail::new("CONNECT", "切れた")), at);
+        assert_eq!(r["state"], "CANCELLED");
+        assert_eq!(r["x-read_failed"]["code"], "CONNECT");
+        let r = cancelled_record("c1", Ok(None), at);
+        assert_eq!(r["state"], "CANCELLED");
+        assert!(r["x-read_failed"].is_null());
+        // 最小の記録に約定の数量の欄は無い(0 と書かない)。
+        assert!(r.get("filled_quantity").is_none());
+        assert_eq!(r["x-filled_quantity_unknown"], true);
+        let listed = json!({"client_id": "c1", "state": "CANCELLED", "broker_order_id": "7"});
+        assert_eq!(cancelled_record("c1", Ok(Some(listed.clone())), at), listed);
+    }
+
+    #[test]
+    fn after_handing_over_only_what_the_code_table_calls_a_refusal_is_a_refusal() {
+        fn notice_with(code: i32, message: &str) -> ibapi::Error {
+            ibapi::Error::Notice(ibapi::Notice {
+                request_id: None,
+                code,
+                message: message.into(),
+                error_time: None,
+                advanced_order_reject_json: String::new(),
+            })
+        }
+        fn notice(code: i32) -> ibapi::Error {
+            notice_with(code, "x")
+        }
+        // 321 は、文面に Read-Only がある時だけ断り(READ_ONLY_GATEWAY)。文面のない 321 は結果不明。
+        let ro = notice_with(
+            321,
+            "Error validating request:-'bP' : cause - Read-Only API is enabled",
+        );
+        for flow in [Flow::Place, Flow::Cancel] {
+            assert!(refused_by_broker(&ro, flow), "read-only {flow:?}");
+            assert!(
+                !refused_by_broker(&notice(321), flow),
+                "321 without text {flow:?}"
+            );
+            // Read-Only の文面でも、321 以外の番号は断りにしない。
+            assert!(!refused_by_broker(&notice_with(399, "Read-Only"), flow));
+        }
+        assert_eq!(order_err(ro).code, "READ_ONLY_GATEWAY");
+        // 発注: 201「Order rejected」だけが断り。
+        assert!(refused_by_broker(&notice(201), Flow::Place));
+        // 399(注文の通知。警告のこともある)・202(出した注文が取り消された知らせ)・知らない番号・
+        // 21xx の警告・接続の知らせは、断りにしない。
+        for code in [
+            399, 202, 2100, 2102, 2109, 2137, 1100, 1300, 2110, 9999, 0, 103, 110, 160,
+        ] {
+            assert!(
+                !refused_by_broker(&notice(code), Flow::Place),
+                "place {code}"
+            );
+        }
+        // 取消: 135・161(取消が通らなかった)だけが断り。202 は取消の確認で、断りではない。
+        for code in [135, 161] {
+            assert!(
+                refused_by_broker(&notice(code), Flow::Cancel),
+                "cancel {code}"
+            );
+        }
+        for code in [201, 202, 399, 2100, 1100, 9999] {
+            assert!(
+                !refused_by_broker(&notice(code), Flow::Cancel),
+                "cancel {code}"
+            );
+        }
+        // 発注で 135・161 は断りにしない(取消の番号)。
+        for code in [135, 161] {
+            assert!(
+                !refused_by_broker(&notice(code), Flow::Place),
+                "place {code}"
+            );
+        }
+        // 接続が切れた・読めない・そのほかの誤りは、どちらの流れでも断りにしない。
+        for flow in [Flow::Place, Flow::Cancel] {
+            assert!(!refused_by_broker(&ibapi::Error::ConnectionReset, flow));
+            assert!(!refused_by_broker(
+                &ibapi::Error::Io(std::io::Error::from(std::io::ErrorKind::BrokenPipe)),
+                flow
+            ));
+            assert!(!refused_by_broker(&ibapi::Error::Simple("x".into()), flow));
+            assert!(!refused_by_broker(&ibapi::Error::ConnectionFailed, flow));
+        }
+    }
     #[test]
     fn the_same_client_id_with_other_content_is_refused_and_the_same_content_is_not() {
         let req = Request {
