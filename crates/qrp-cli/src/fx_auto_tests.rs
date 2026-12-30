@@ -143,6 +143,84 @@ impl Marked {
     }
 }
 
+/// What is made from the rules is fitted to the grid of a tenth of a pip toward the entry price, never to the
+/// nearer, and every number of it is in the ledger: the rules' (the signal's line) and the one sent (the plan's step).
+#[test]
+fn the_levels_of_the_rules_are_fitted_toward_the_entry_price_and_traced_from_the_signal() {
+    let _one = super::super::auto::one_worker();
+    // A sell: the limit 0.3 pips under the bid (149.9996, finer than the grid), the stop above and the take below.
+    let m = Marked::new();
+    let now = m.desk.fake.now.get();
+    m.desk.fake.rate("USD_JPY", "149.9996", "150.0016", now);
+    let short = Signal {
+        side: "short".to_owned(),
+        ..signal(true, T0)
+    };
+    m.call(&mark(), &short);
+    let placed = m.desk.fake.placed();
+    assert_eq!(placed.len(), 1, "{placed:?}");
+    assert_eq!(
+        placed[0]["order_type"],
+        json!({"kind": "LIMIT", "price": "149.997"})
+    );
+    // 150.296994 and 149.397012 would be 150.297 and 149.397 by the nearer; both are fitted toward 149.997.
+    assert_eq!(placed[0]["protect"]["stop_price"], "150.296");
+    assert_eq!(placed[0]["protect"]["limit_price"], "149.398");
+    // The ledger: the plan's auto names the signal, whose line has the rules' own numbers; the plan's step the
+    // numbers sent.
+    let plan = m.lines("plan")[0].clone();
+    let signal_line = m
+        .lines("signal")
+        .into_iter()
+        .find(|l| l["id"] == plan["auto"]["signal"])
+        .expect("the signal of the plan");
+    assert_eq!(
+        (
+            &signal_line["stop"],
+            &signal_line["take"],
+            &signal_line["cross_pips"]
+        ),
+        (&json!(0.002), &json!(0.004), &json!("0.3"))
+    );
+    assert!(signal_line["guard_stop_pips"].is_null());
+    assert_eq!(plan["steps"][0]["price"], "149.997");
+    assert_eq!(plan["steps"][0]["stop_price"], "150.296");
+    assert_eq!(plan["steps"][0]["take_price"], "149.398");
+    // A buy: the limit is fitted down (the most it pays), the levels toward it.
+    let m = Marked::new();
+    let now = m.desk.fake.now.get();
+    m.desk.fake.rate("USD_JPY", "149.9996", "150.0046", now);
+    m.call(&mark(), &signal(true, T0));
+    let placed = m.desk.fake.placed();
+    // 150.0046 + 0.003 = 150.0076: not 150.008 (the nearer), the limit never pays more than the distance asked.
+    assert_eq!(
+        placed[0]["order_type"],
+        json!({"kind": "LIMIT", "price": "150.007"})
+    );
+    assert_eq!(placed[0]["protect"]["stop_price"], "149.707");
+}
+
+#[test]
+fn a_mark_kept_with_a_distance_off_the_grid_sends_nothing() {
+    let _one = super::super::auto::one_worker();
+    let m = Marked::new();
+    let off = Auto {
+        cross_pips: "0.25".to_owned(),
+        ..mark()
+    };
+    m.call(&off, &signal(true, T0));
+    assert!(m.desk.fake.placed().is_empty());
+    assert_eq!(m.lines("skip")[0]["reason"], "PRICE_STEP");
+    let m = Marked::new();
+    let off = Auto {
+        guard_stop_pips: Some("12.25".to_owned()),
+        ..mark()
+    };
+    m.call(&off, &signal(true, T0));
+    assert!(m.desk.fake.placed().is_empty());
+    assert_eq!(m.lines("skip")[0]["reason"], "PRICE_STEP");
+}
+
 #[test]
 fn an_entry_is_one_limit_across_the_rate_with_the_stop_and_the_take_of_its_rules() {
     let _one = super::super::auto::one_worker();

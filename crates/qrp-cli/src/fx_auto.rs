@@ -101,6 +101,12 @@ impl Auto {
             value => dec(value).filter(|v| *v >= Decimal::ZERO),
         }
         .ok_or_else(|| bad("cross_pips は 0 以上の数です"))?;
+        // The prices are made on a grid of a tenth of a pip: what is off it is refused, not rounded.
+        if cross.round_dp(1) != cross {
+            return Err(bad(
+                "cross_pips は 0.1 pip の刻みです（丸めずにお断りします）",
+            ));
+        }
         let spread = match &body["spread_pips_most"] {
             Value::Null => None,
             value => Some(
@@ -117,6 +123,11 @@ impl Auto {
                     .ok_or_else(|| bad("guard_stop_pips は 0 より大きい数か null です"))?,
             ),
         };
+        if guard.is_some_and(|g| g.round_dp(1) != g) {
+            return Err(bad(
+                "guard_stop_pips は 0.1 pip の刻みです（丸めずにお断りします）",
+            ));
+        }
         let whole = |key: &str| match &body[key] {
             Value::Null => Ok(None),
             value => value
@@ -646,38 +657,48 @@ fn attempt(
             }
         }
     };
+    // A mark kept from before the grid was asked for: its distances are not rounded to make a price, the entry is not sent.
+    let guard_pips = dec(&signal["guard_stop_pips"]);
+    if cross.round_dp(1) != cross || guard_pips.is_some_and(|g| g.round_dp(1) != g) {
+        return skip("PRICE_STEP");
+    }
     let buy = signal["side"] == "BUY";
     let one = Decimal::from(1);
     // Across the rate, toward the side that is worse for the one who orders: the limit is
     // the most the order pays. The stop and the take-profit by the rules' distances from it.
-    let limit = price_of(
+    let limit = price_toward(
         pair,
         if buy {
             q.ask + cross * pip
         } else {
             q.bid - cross * pip
         },
+        !buy,
     );
+    // Fitted to the grid toward the entry price: a stop no further than the rule's (the loss is no larger), a
+    // take-profit no further than the rule's (it is reached no later). The trial of the rules does not fit them.
     let level = |distance: Decimal, below: bool| {
-        price_of(
+        price_toward(
             pair,
             if below {
                 limit * (one - distance)
             } else {
                 limit * (one + distance)
             },
+            below,
         )
     };
     // The rules' own stop; with none, the one the person's mark leaves (pips from the limit).
     let guard = dec(&signal["guard_stop_pips"]).filter(|_| signal["stop"].is_null());
     let stop = ratio("stop").map(|d| level(d, buy)).or(guard.map(|pips| {
-        price_of(
+        price_toward(
             pair,
             if buy {
                 limit - pips * pip
             } else {
                 limit + pips * pip
             },
+            buy,
         )
     }));
     let take = ratio("take").map(|d| level(d, !buy));

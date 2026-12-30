@@ -232,6 +232,51 @@ fn price_of(pair: &str, value: Decimal) -> Decimal {
     value.round_dp(if pair.ends_with("_JPY") { 3 } else { 5 })
 }
 
+/// A price the rules or the person's distances make (not one the person put in: that is refused when it is off the
+/// grid), fitted to the grid of a tenth of a pip toward `up` or down, never to the nearer. The direction is always the
+/// one that is not worse for the one who orders: a limit and a bound toward the rate, a stop toward the entry price
+/// (the loss is no larger than asked), a take-profit toward the entry price (it is reached no later than asked).
+/// Off the grid only when the rate or the fill itself is.
+fn price_toward(pair: &str, value: Decimal, up: bool) -> Decimal {
+    let places = if pair.ends_with("_JPY") { 3 } else { 5 };
+    let scale = Decimal::new(10_i64.pow(places), 0);
+    let scaled = value * scale;
+    (if up { scaled.ceil() } else { scaled.floor() }) / scale
+}
+
+/// The step of the prices of the pair as a number (a tenth of a pip).
+fn price_step(pair: &str) -> Decimal {
+    Decimal::new(1, if pair.ends_with("_JPY") { 3 } else { 5 })
+}
+
+/// A value the person put in, in pips, that is not whole tenths of a pip is refused, never rounded: it would be
+/// sent as another price than the one asked for.
+fn pip_step_check(name: &'static str, key: &str, pips: Option<Decimal>) -> Option<Check> {
+    let pips = pips?;
+    Some(
+        Check::of(
+            name,
+            pips.round_dp(1) == pips,
+            &format!("{key} は 0.1 pip の刻みです（丸めずにお断りします）"),
+        )
+        .with("step", json!("0.1")),
+    )
+}
+
+/// A price the person put in that is not on the grid of the pair is refused, never rounded.
+fn price_step_check(pair: &str, key: &str, price: Option<Decimal>) -> Option<Check> {
+    let price = price?;
+    let step = price_step(pair);
+    Some(
+        Check::of(
+            "price_step",
+            price_of(pair, price) == price,
+            &format!("{key} は {} の刻みです（丸めずにお断りします）", text(step)),
+        )
+        .with("step", json!(text(step))),
+    )
+}
+
 /// UTC ms of a provider's time (`YYYY-MM-DDTHH:MM:SS[.fff]Z`); the value as it is when it is
 /// not such a text.
 fn ms_of(at: &Value) -> Value {
@@ -1183,6 +1228,15 @@ fn draft(
                     .filter(|v| *v >= Decimal::ZERO)
                     .ok_or_else(|| invalid("limit_pips は 0 以上の数です"))?,
             };
+            // What the person put in is on the grid of a tenth of a pip, or the order is refused (not rounded).
+            for (key, pips) in [
+                ("bound_pips", Some(bound_pips)),
+                ("limit_pips", Some(limit_pips)),
+                ("stop_pips", stop),
+                ("take_pips", take),
+            ] {
+                checks.extend(pip_step_check("pip_step", key, pips));
+            }
             let guard_kind = match (stop, take) {
                 (Some(_), Some(_)) => "OCO",
                 (Some(_), None) => "STOP",
@@ -1319,18 +1373,19 @@ fn draft(
                 // The limit from the rate shown, toward the side that is better for the one who
                 // orders; the stop and the take from that limit, so their distances are as set.
                 let limit = match side {
-                    "BUY" => price_of(pair, q.ask - limit_pips * pip),
-                    _ => price_of(pair, q.bid + limit_pips * pip),
+                    "BUY" => price_toward(pair, q.ask - limit_pips * pip, false),
+                    _ => price_toward(pair, q.bid + limit_pips * pip, true),
                 };
                 let long = side == "BUY";
                 let away = |pips: Decimal, below: bool| {
-                    text(price_of(
+                    text(price_toward(
                         pair,
                         if below {
                             limit - pips * pip
                         } else {
                             limit + pips * pip
                         },
+                        below,
                     ))
                 };
                 let stop_price = stop.map(|p| away(p, long));
@@ -1360,8 +1415,8 @@ fn draft(
                 steps.push(step);
             } else if let Some(q) = fresh {
                 let bound = match side {
-                    "BUY" => price_of(pair, q.ask + bound_pips * pip),
-                    _ => price_of(pair, q.bid - bound_pips * pip),
+                    "BUY" => price_toward(pair, q.ask + bound_pips * pip, false),
+                    _ => price_toward(pair, q.bid - bound_pips * pip, true),
                 };
                 steps.push(json!({
                     "n": 1, "kind": "MARKET", "position_effect": "OPEN", "side": side,
@@ -1485,7 +1540,8 @@ fn draft(
                 let level =
                     |pips: &str, price: &str, below: bool| -> Result<Option<Value>, Response> {
                         if let Some(price) = positive(price)? {
-                            return Ok(Some(json!({"price": text(price_of(pair, price))})));
+                            // On the grid (checked above): as it was put in.
+                            return Ok(Some(json!({"price": text(price)})));
                         }
                         let Some(pips) = positive(pips)? else {
                             return Ok(None);
@@ -1498,8 +1554,16 @@ fn draft(
                         } else {
                             from + pips * pip
                         };
-                        Ok(Some(json!({"price": text(price_of(pair, moved))})))
+                        Ok(Some(
+                            json!({"price": text(price_toward(pair, moved, below))}),
+                        ))
                     };
+                for key in ["stop_pips", "take_pips"] {
+                    checks.extend(pip_step_check("pip_step", key, positive(key)?));
+                }
+                for key in ["stop_price", "take_price"] {
+                    checks.extend(price_step_check(pair, key, positive(key)?));
+                }
                 let long = position.side == "BUY";
                 let stop = level("stop_pips", "stop_price", long)?;
                 let take = level("take_pips", "take_price", !long)?;
@@ -1947,7 +2011,8 @@ pub(crate) fn advance(
                         } else {
                             price + pips * pip
                         };
-                        changed[format!("{key}_price")] = json!(text(price_of(&pair, moved)));
+                        changed[format!("{key}_price")] =
+                            json!(text(price_toward(&pair, moved, below)));
                     }
                 }
             } else {
