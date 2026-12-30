@@ -96,7 +96,7 @@
 
 - 中身: タグを打つ予定のコミットで作った、配布と同じもの（Windows は workflow `desktop` が作るインストーラ、Mac は `scripts/make-dist.sh --with-demo` の dist。合成データを同梱するので、通しの②〔合成データで試算〕がそのまま流せる）。本番の Service ではなく、試すための data root で操作します。
 - 担当: Mac はレビュー担当、Windows は Windows 機の担当。画面の見た目や分かりやすさを見る行は、画面を見る担当が、利用者像（ペルソナ）で操作します。
-- Windows の上書き（通しの⑥のうち、インストーラの所）: Actions → `installer-check` → Run workflow で、`previous` に前のリリースのタグ、`run_id` に確かめるインストーラを作った `desktop` の実行の番号（配る版の `quantsdig-desktop-windows`）を入れて流します。約4分で、前の版の上（アプリが動いている・閉じている）と同じ版の上に入れ、結果と画面の画像が artifact `installer-check` に残ります。「動作中です」の確認は OK を押して先へ進めます。見た目や文言の良し悪しは見ないので、画面を見る行の代わりにはしません。
+- Windows の上書き（通しの⑥のうち、インストーラの所。インストーラは、新しい名前 `QuantsDig-Setup-<版>.exe` でも前の名前 `…_x64-setup.exe` でも探します。各フォルダに1つだけで、0個・2個は止まります。`scripts/installer-name.ps1`）: Actions → `installer-check` → Run workflow で、`previous` に前のリリースのタグ、`run_id` に確かめるインストーラを作った `desktop` の実行の番号（配る版の `quantsdig-desktop-windows`）を入れて流します。約4分で、前の版の上（アプリが動いている・閉じている）と同じ版の上に入れ、結果と画面の画像が artifact `installer-check` に残ります。「動作中です」の確認は OK を押して先へ進めます。見た目や文言の良し悪しは見ないので、画面を見る行の代わりにはしません。
 - 記録: 行ごとに、操作した日時・機械・版（`BUILD_ID`）・結果・気づいたこと（違和感も1行で残す）を書きます。画面の画像は、実データの数字が写らない合成データのときだけ添えます。
 
 ### 2b. 検査の行（配布物・Web・SDK。第三者表記・同梱物・権限・データ分離）
@@ -153,9 +153,9 @@
 
 デスクトップ版（Windows）が画面のAIを持つかは、作る時の印 `QUANTSDIG_DESKTOP_AI` で決まります（`desktop/src-tauri` が `option_env!` で読む。利用者が動かす機械の環境変数では変わりません）。Actions → `desktop` → Run workflow の入力 `ai` で選びます。
 
-- `key`（既定。決定 2026-12-08: 配る版は1種類で、全員に画面AIの入口を出す）: 画面のAIを持つ版。v2026.12.13.2 まではこれを配りました（AI のキーを入れた時だけ動く）。**ベータ2(v2026.12.18.3)からは配りません**（下の `off` を配る）。launch の確認は「`GET /api/agent` が WITH_KEY・キーなし」。インストーラの名前は `…_x64-setup.exe`、artifact は `quantsdig-desktop-windows` のままです。
+- `key`（既定。決定 2026-12-08: 配る版は1種類で、全員に画面AIの入口を出す）: 画面のAIを持つ版。v2026.12.13.2 まではこれを配りました（AI のキーを入れた時だけ動く）。**ベータ2(v2026.12.18.3)からは配りません**（下の `off` を配る）。launch の確認は「`GET /api/agent` が WITH_KEY・キーなし」。インストーラの名前は `QuantsDig-Setup-<版>.exe`、artifact は `quantsdig-desktop-windows` のままです。
 - `key` の版でも、キーを入れるまでは AI の提供元へ何も送りません（その時の試験 `a_service_with_no_key_sends_nothing_to_the_ais_provider` は、2026-12-19 に画面の AI を外した時に一緒に外した。ファイルは今は無い）。キーは必要な人にだけ送ります。2026-12-13 から、キーそのものを貼っても通り、名前と最後の日は任意です（ユーザー: 二重管理になる。キーの終わりは Console で決める）。利用者が自分のキーを入れることも止めません（費用は本人のキーに付きます）。
-- `off`: 画面のAIを持たない版。**ベータ2(v2026.12.18.3)から配る版はこの1種類**です（決定 2026-12-18: 画面の中の AI を外す。AI は手元の AI アプリから MCP でつなぐ）。キーを読まず、AI の提供元へ何も送りません。前の版で保存した AI のキーのファイル（data root の `credentials/`）は読まず、消しもしません。launch の確認は「`GET /api/agent` が 404、画面に AI のメニューと「AIに聞く」の列が無い」。workflow の既定は `key` のままなので、Run workflow で `ai` を `off` にします。インストーラの名前は `…_x64-noai-setup.exe`、artifact は `quantsdig-desktop-windows-noai` のままで、置く時に `QuantsDig-Setup-<版>.exe` へ名前を変えます（利用者に見える名前は前と同じ）。workflow `installer-check` は、どちらの artifact も読みます。
+- `off`: 画面のAIを持たない版。**ベータ2(v2026.12.18.3)から配る版はこの1種類**です（決定 2026-12-18: 画面の中の AI を外す。AI は手元の AI アプリから MCP でつなぐ）。キーを読まず、AI の提供元へ何も送りません。前の版で保存した AI のキーのファイル（data root の `credentials/`）は読まず、消しもしません。launch の確認は「`GET /api/agent` が 404、画面に AI のメニューと「AIに聞く」の列が無い」。workflow の既定は `key` のままなので、Run workflow で `ai` を `off` にします。インストーラの名前は `QuantsDig-Setup-<版>-noai.exe`、artifact は `quantsdig-desktop-windows-noai` のままで、置く時に `QuantsDig-Setup-<版>.exe` へ名前を変えます（利用者に見える名前は前と同じ）。workflow `installer-check` は、どちらの artifact も読みます。
 - 手元で `tauri build` した版（印なし）は `off` です（安全な側）。配る版は workflow で作ります。どちらで作ったかは、その実行の Summary（`screen AI: …`）に残ります。
 
 ## 更新用の署名つきファイル（workflow `desktop` の `sign`、2026-12-05。自動更新の準備）
@@ -165,7 +165,8 @@ Windows の配布物を、アプリの更新の仕組み（Tauri の updater）�
 - 鍵: 更新用の署名鍵（`npx @tauri-apps/cli signer generate -w <リポジトリの外>/quantsdig-updater.key`。Windows のコード署名とは別）は、ユーザー本人が作ります。**秘密鍵を失うと、入れ済みの利用者へ更新を出せなくなります**。保管は秘密鍵とパスワードを分けて2か所（パスワード管理ソフトとオフラインの控え）。公開鍵（`.pub` の中身）は `desktop/src-tauri/tauri.conf.json` の `plugins.updater.pubkey` に書く（公開してよい。書くのは文書の担当）。
 - Secrets（ユーザーの操作。リポジトリの Settings → Secrets and variables → Actions）: `TAURI_SIGNING_PRIVATE_KEY`（秘密鍵ファイルの**中身**）と `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`（パスワード）。workflow は、この2つの名前を参照するだけで、値はファイル・ログ・資料のどこにも書きません。GitHub はログで伏せますが、**ビルドは Windows 機の runner（非管理者の `qrp-runner`）で動く**ので、鍵はその間 runner のプロセスの環境に入ります。最初の数回をユーザーが手元で署名したい場合は、`sign` を使わずに、できたインストーラを `npx @tauri-apps/cli signer sign` で署名します。
 - 作る: Actions → `desktop` → Run workflow で、`sign` を true、`url_base`（インストーラを置く場所の URL。末尾の `/` なし）、`notes`（`latest.json` に入る短いお知らせ。**公開される**ので、名前・数字・内部の話は書かない）を入れます。`sign` を付けない実行は、これまでどおり署名なしです（鍵は要らず、secrets も渡りません）。
-- できるもの（artifact `quantsdig-desktop-windows`、インストーラは名前に空白のない `QuantsDigStudio_…_x64-setup.exe`。`ai=off` の版は `quantsdig-desktop-windows-noai`・`…_x64-noai-setup.exe`。置く時に名前を変える）: インストーラ（`*-setup.exe`）と `SHA256SUMS.txt`（`sign` を付けなくても入る）。`sign` を付けると、その署名（`.exe.sig`）と `latest.json`（Tauri の静的 JSON: `version`・`notes`・`pub_date`・`platforms.windows-x86_64.signature`/`url`）も入る。
+- できるもの（artifact `quantsdig-desktop-windows`、インストーラは `QuantsDig-Setup-<YYYY.M.D.N>.exe`（版は、タグの `YYYY.M.D+N` の `+` を `.` にした形。タグでない作りは日付だけの `QuantsDig-Setup-<YYYY.M.D>.exe`）。`ai=off` の版は `quantsdig-desktop-windows-noai`・`QuantsDig-Setup-<版>-noai.exe`。**置く時に名前は変えません**。ファイル名・`SHA256SUMS.txt` の行・`latest.json` の url・台帳の行・ダウンロードのページの名前は、すべてこの名前です）: インストーラ（`*-setup.exe`）と `SHA256SUMS.txt`（`sign` を付けなくても入る）。`sign` を付けると、その署名（`.exe.sig`）と `latest.json`（Tauri の静的 JSON: `version`・`notes`・`pub_date`・`platforms.windows-x86_64.signature`/`url`）も入る。
+- 置く前の照合: インストーラの**名前・大きさ・SHA-256**が、`SHA256SUMS.txt` の行、ダウンロードのページ、`latest.json`（`sign` を付けた時の url の名前と署名）、台帳の行（`ledger-entry.json`）で同じであること。名前を置く時に変えると、`SHA256SUMS.txt` の行と `latest.json` の url が実物と合わなくなる（`sha256sum -c` が「ファイルが無い」で落ちる）ので、変えずに置きます。
 - 置く順番: インストーラと `SHA256SUMS.txt` → ダウンロードページ → **最後に** `latest.json`（先に置くと、まだ落とせない版を知らせてしまいます）。
 - 注意（【未決】は段Bの比べ方だけ）: アプリの版は `YYYY.M.D`（タグを打つと `YYYY.M.D+N`）。Tauri の更新機能の既定の比べ方は semver で、ビルドの付記（`+N`）は大きさに入らないため、**同じ日に2回出した版は、そのままでは更新として新しくなりません**。段A（Service が `latest.json` を読んでお知らせを出す側、旧番号 998）は `+N` を4つめの数として比べるので、`2026.12.10+1` は `2026.12.10` より新しいと判定します（試験あり）。段B（Tauri の更新機能で取得・入れ替え）は、同じ4つの数で比べる形に差し替える予定です（`plugins.updater` と `serde_json` の依存を足す段BのPRと一緒）。それまで `sign` は使えません。
 

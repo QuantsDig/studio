@@ -21,7 +21,7 @@
 # this script does not append it: a line goes in when the thing is handed out.
 #
 # -Version is the app's version (the tag's `YYYY.M.D+N`, or the day of the last commit, UTC, when it is not given: what the
-# workflow names a build that is not of a tag). -Ai off names the installer `-noai-` (a build for checks only). -Sign also makes
+# workflow names a build that is not of a tag). -Ai off puts `-noai` in the installer's name (a build for checks only). -Sign also makes
 # the signed update files; it needs TAURI_SIGNING_PRIVATE_KEY (and its password) in the environment.
 #
 # Output: desktop\src-tauri\target\release\bundle\nsis\ holds the installer, SHA256SUMS.txt and ledger-entry.json.
@@ -163,6 +163,8 @@ if (-not $Version) {
     $day = [DateTimeOffset]::FromUnixTimeSeconds([long](git -C $root show -s --format=%ct HEAD)).UtcDateTime
     $Version = '{0}.{1}.{2}' -f $day.Year, $day.Month, $day.Day
 }
+# The installer is named from it (below): stop before the installer is built, not after it, for a character a file name should not have.
+if ($Version -notmatch '^[0-9A-Za-z._+-]+$') { Stop-Run "-Version has a character a file name should not have: $Version" 2 }
 Write-Host "make-installer: app version $Version, screen AI: $Ai, signed update files: $([bool]$Sign), connectors: $(if ($ConnectorsDir) { 'handed over' } else { 'this tree' })"
 # With -Sign, the config also asks for the update files (the installer's .sig), which need the signing key.
 $config = @{ version = $Version }
@@ -178,16 +180,16 @@ try {
     Pop-Location
 }
 
-# No space in the name of a file that is downloaded and whose name is written in SHA256SUMS.txt and latest.json
-# (`QuantsDigStudio_..._x64-setup.exe`). A build without the screen's AI (off) is only for checks, and must not be taken for the
-# one that is handed out when they are put side by side: its installer is `..._x64-noai-setup.exe`. The signature is of the
-# file's bytes, so the .sig stays valid under the new name (renamed with it).
+# The installer is named once, here, as it is called where it is put and in every list that names it (SHA256SUMS.txt, the
+# download page, latest.json, the ledger's line): `QuantsDig-Setup-<version>.exe`, the version as the tag has it (`YYYY.M.D.N`:
+# the `+` of the app's version `YYYY.M.D+N` is written as a dot; a `+` and a space are what a file's address carries worst).
+# Nothing is renamed when it is put. A build without the screen's AI (-Ai off) is a build for checks, and must not be taken for
+# the one that is handed out when they are put side by side: its installer is `QuantsDig-Setup-<version>-noai.exe`. The
+# signature is of the file's bytes, so the .sig stays valid under the new name (renamed with it).
 $installers = @(Get-ChildItem -LiteralPath $bundle -Filter '*-setup.exe')
 if ($installers.Count -ne 1) { throw "expected one installer in $bundle, found $($installers.Count)" }
 $installer = $installers[0]
-$newName = $installer.Name -replace ' ', ''
-if ($Ai -ne 'key') { $newName = $newName -replace '-setup\.exe$', '-noai-setup.exe' }
-if ($newName -eq $installer.Name) { throw "the installer's name was not changed: $($installer.Name)" }
+$newName = 'QuantsDig-Setup-' + ($Version -replace '\+', '.') + $(if ($Ai -ne 'key') { '-noai' } else { '' }) + '.exe'
 $sig = "$($installer.FullName).sig"
 Rename-Item -LiteralPath $installer.FullName -NewName $newName
 if (Test-Path -LiteralPath $sig) { Rename-Item -LiteralPath $sig -NewName "$newName.sig" }
