@@ -1,6 +1,6 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeAll, expect, it, vi } from "vitest";
-import FxOrderButtons, { CLOSED_FOR, DEFAULT_SETTINGS, FxOrderDesk, askOf, closedLately, forLimit, pressText, pressOf, originText, halfOf, ticketOf, useFxTrading } from "./FxOrderTicket";
+import FxOrderButtons, { CLOSED_FOR, DEFAULT_SETTINGS, FxOrderDesk, askOf, closedLately, forLimit, pressText, pressOf, originText, halfOf, partLabel, ticketOf, useFxTrading } from "./FxOrderTicket";
 import type { FxOrderPlan, FxOrders, FxPositions, FxQuote } from "./api";
 import type { StopBars } from "./fxStopWays";
 import { setLang } from "./i18n";
@@ -67,7 +67,9 @@ it("prices a buy at the ASK and a sell at the BID, with the stop and take on the
   expect(sell.bound).toBeCloseTo(150.07, 6);
   expect(sell.stop).toBeCloseTo(150.3, 6);
   expect(ticketOf({ side: "BUY", size: 100, boundPips: 3 }, { ...q, pair: "EUR_USD" }, 0.0001).margin).toBeUndefined();
-  expect([halfOf(300), halfOf(100), halfOf(1000)]).toEqual([100, 0, 500]);
+  expect([50, 100, 200, 300, 1000].map(halfOf)).toEqual([0, 0, 100, 100, 500]);
+  // 半分決済 only when the part is exactly half; else the button says the size it closes (the size itself is not changed).
+  expect([200, 300, 1000, 400, 500].map(partLabel)).toEqual(["半分決済", "100通貨を決済", "半分決済", "半分決済", "200通貨を決済"]);
 });
 
 const ready = async () => { await screen.findAllByText(/建玉はありません/); };
@@ -263,7 +265,7 @@ it("lists the positions with add, half and all, marks one without a stop, and sh
   expect(rows[2].textContent).toContain("損切りが掛かっていません");
   expect(rows[1].textContent).toContain("損切りまで 3.0 pips");
   expect(rows[1].textContent).toContain("スプレッドが最大12pipsまで広がりました");
-  fireEvent.click(within(rows[1]).getByRole("button", { name: "半分決済" }));
+  fireEvent.click(within(rows[1]).getByRole("button", { name: "100通貨を決済" }));
   expect((await screen.findByLabelText("数量（通貨）") as HTMLInputElement).value).toBe("100");
   await waitFor(() => expect(calls.filter(c => c.body?.dry_run).at(-1)?.body).toMatchObject({ action: "close", position: "8812", size: "100", order_type: "MARKET" }));
 });
@@ -426,7 +428,7 @@ it("tells a position of a Strategy marked 自動 apart, offers closing it all on
   const row = within(table).getAllByRole("row")[1];
   expect(row.textContent).toContain("USD/JPY（自動 s47 版4）");
   expect(within(row).getByRole("button", { name: "全部決済" })).toBeInTheDocument();
-  expect(within(row).queryByRole("button", { name: "半分決済" })).toBeNull();
+  expect(within(row).queryByRole("button", { name: /半分決済|通貨を決済/ })).toBeNull();
   expect(within(row).queryByRole("button", { name: /増し/ })).toBeNull();
   expect(within(row).queryByRole("button", { name: /損切り/ })).toBeNull();
   expect(row.textContent).toContain("自動の建玉です。手で出せるのは全部決済だけです");
@@ -533,16 +535,26 @@ it("does not shorten a close to the position: a size set larger than the positio
   const calls = serve({ positions: positionsAnswer({ positions: [half] }) });
   render(<Desk />);
   fireEvent.click(await screen.findByRole("button", { name: "決済(売り)" }));
-  expect((await screen.findByRole("alert")).textContent).toBe("売買設定の数量（100通貨）が、決済する建玉（50通貨）より大きいので、送りません。建玉の行の「全部決済」か「半分決済」で決済してください。");
+  expect((await screen.findByRole("alert")).textContent).toBe("売買設定の数量（100通貨）が、決済する建玉（50通貨）より大きいので、送りません。建玉の行の「全部決済」で決済してください。");
   expect(calls.some(c => c.body?.dry_run)).toBe(false);
   expect(screen.getByRole("button", { name: "売りを実行" })).toBeDisabled();
+});
+
+it("names the part button by what it closes: 半分決済 only for an exact half, else the size (50, 100, 200, 300, 1000 units)", async () => {
+  const base = positionsAnswer().positions[1];
+  const rows = ["50", "100", "200", "300", "1000"].map((size, i) => ({ ...base, position: `95${i}`, size, protect: null }));
+  serve({ positions: positionsAnswer({ positions: rows }) });
+  render(<Desk />);
+  const table = await screen.findByRole("table", { name: "建玉" });
+  const named = within(table).getAllByRole("row").slice(1).map(r => within(r).queryAllByRole("button").map(b => b.textContent).filter(x => /決済/.test(x ?? "")));
+  expect(named).toEqual([["全部決済"], ["全部決済"], ["半分決済", "全部決済"], ["100通貨を決済", "全部決済"], ["半分決済", "全部決済"]]);
 });
 
 it("in the window of one order, keeps what was typed, says what is accepted and does not send while it stands", async () => {
   const calls = serve({});
   render(<Desk />);
   const table = await screen.findByRole("table", { name: "建玉" });
-  fireEvent.click(within(within(table).getAllByRole("row")[1]).getByRole("button", { name: "半分決済" }));
+  fireEvent.click(within(within(table).getAllByRole("row")[1]).getByRole("button", { name: "100通貨を決済" }));
   const size = await screen.findByLabelText(/^数量（通貨）/) as HTMLInputElement;
   await waitFor(() => expect(calls.some(c => c.body?.dry_run && c.body.action === "close")).toBe(true));
   const asked = calls.filter(c => c.body?.dry_run).length;

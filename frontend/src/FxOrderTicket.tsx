@@ -46,6 +46,11 @@ export function ticketOf(d: OrderDraft, q: FxQuote, pip: number) {
 
 /** Half of a position, cut down to the smallest unit (nothing when that leaves no order). */
 export const halfOf = (size: number) => Math.floor(size / 2 / MIN_SIZE) * MIN_SIZE;
+/** The name of the button for that part: 半分決済 only when the part is exactly half of the position, else the size it closes (the size is not changed here). */
+export const partLabel = (size: number) => {
+  const part = halfOf(size);
+  return part * 2 === size ? t("fxo.pos.half") : t("fxo.pos.part", { size: part.toLocaleString() });
+};
 
 const CHECKS: Record<string, string> = {
   stage: "口座の段階", busy: "途中の並び", hedge: "両建て", leverage: "実効レバレッジ", size_limit: "数量の上限", margin_limit: "証拠金の上限", daily_count: "1日の注文の回数",
@@ -317,7 +322,8 @@ export default function FxOrderButtons({ trade, quote, pair, pip, bars, settings
     const go = (from: StopBars | undefined) => {
       if (seq.current !== n) return;
       const held = pressOf(pair, side, trade.positions);
-      if (held.action === "close" && set.size > Number(held.other.size)) { setArmed({ side, at, problem: t("fxo.close.big", { size: set.size, held: Number(held.other.size) }) }); return; }
+      if (held.action === "close" && set.size > Number(held.other.size)) { const heldSize = Number(held.other.size);
+        setArmed({ side, at, problem: halfOf(heldSize) > 0 ? t("fxo.close.bigPart", { size: set.size, held: heldSize, button: partLabel(heldSize) }) : t("fxo.close.big", { size: set.size, held: heldSize }) }); return; }
       const got = forLimit(set, resolveStop(set, side, quote, from, pip, pip >= 0.01 ? 3 : 5));
       const plain = trade.account && !trade.unavailable ? askOf(trade.account, pair, side, set, trade.positions, got) : undefined;
       const ask = plain && (plain.action === "close" || !got.problem) ? plain : undefined;
@@ -540,8 +546,8 @@ export function FxOrderDesk({ trade, pair, pip, quote }: { trade: FxTrading; pai
             <td className="fx-order-row-actions">
               {/* A position of a Strategy marked 自動: closing it all only (the Service refuses a half and a new stop, 409 FX_AUTO_POSITION). */}
               {x.pair === pair && !auto && <button type="button" className="secondary" disabled={!quote || positions.limits.new_orders_open === false} onClick={() => trade.setIntent({ action: "add", side: x.side, position: x.position })}>{x.side === "BUY" ? "買い増し" : "売り増し"}</button>}
-              {x.pair === pair && !auto && half > 0 && <button type="button" className="secondary" disabled={!quote} onClick={() => trade.setIntent({ action: "close", position: x, size: half })}>半分決済</button>}
-              {x.pair === pair && <button type="button" className="secondary" disabled={!quote} onClick={() => trade.setIntent({ action: "close", position: x, size })}>全部決済</button>}
+              {x.pair === pair && !auto && half > 0 && <button type="button" className="secondary" disabled={!quote} onClick={() => trade.setIntent({ action: "close", position: x, size: half })}>{partLabel(size)}</button>}
+              {x.pair === pair && <button type="button" className="secondary" disabled={!quote} onClick={() => trade.setIntent({ action: "close", position: x, size })}>{t("fxo.pos.all")}</button>}
               {x.pair === pair && !auto && <button type="button" className="secondary" disabled={!quote} onClick={() => trade.setIntent({ action: "protect", position: x })}>{covered ? "損切り・利確を変える" : "損切りを付ける"}</button>}
             </td>
           </tr>;
