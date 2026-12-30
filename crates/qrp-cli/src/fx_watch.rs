@@ -522,7 +522,7 @@ pub fn put(
 }
 
 /// `PUT /api/fx/watch/<pair>/<Strategy id>/auto` `{human_confirmed: true, auto: {account,
-/// size, cross_pips?, spread_pips_most?, rate_age_ms_most?, enter_within_s?, origin?} | null}`:
+/// size, cross_pips, spread_pips_most?, rate_age_ms_most?, enter_within_s?, origin?} | null}`:
 /// marks the binding as one whose calls are ordered for, changes the mark, or takes it off.
 /// Taken at this machine's own screen only (api.rs). The calls decided from now on are
 /// ordered for; a position held by an earlier mark is still seen through by its record.
@@ -2779,8 +2779,7 @@ mod tests {
             (400, Some("STRATEGY_TRIAL_ONLY"))
         );
         // No mark for it yet (no order is sent for a decision inside a bar).
-        let asked =
-            json!({"human_confirmed": true, "auto": {"account": account(root), "size": "100"}});
+        let asked = json!({"human_confirmed": true, "auto": {"account": account(root), "size": "100", "cross_pips": "0.3"}});
         let Err(response) = mark(root, ("USD_JPY", &made), &asked, first + 1) else {
             panic!("a mark was taken for a rule judged in the bar being made");
         };
@@ -3074,7 +3073,7 @@ mod tests {
             let (status, answer) = body(response);
             (status, answer["error"]["code"].as_str().unwrap().to_owned())
         };
-        let asked = json!({"account": account, "size": "100"});
+        let asked = json!({"account": account, "size": "100", "cross_pips": "0.3"});
         assert_eq!(
             refused(&id, json!({"auto": asked})),
             (400, "HUMAN_CONFIRMATION_REQUIRED".into())
@@ -3109,8 +3108,20 @@ mod tests {
             404
         );
         assert!(auto_lines(root, &account).is_empty(), "nothing was written");
+        // A width left out (or null, or empty) is refused, and nothing is written: no 0.3 is put in for it.
+        for left_out in [
+            json!({"account": account, "size": "100"}),
+            json!({"account": account, "size": "100", "cross_pips": null}),
+            json!({"account": account, "size": "100", "cross_pips": ""}),
+        ] {
+            assert_eq!(
+                refused(&id, json!({"human_confirmed": true, "auto": left_out})),
+                (400, "INVALID_FX_AUTO".into())
+            );
+        }
+        assert!(auto_lines(root, &account).is_empty(), "nothing was written");
         let pressed = json!({"human_confirmed": true, "auto": {"account": account,
-            "size": "100", "spread_pips_most": "0.5", "origin": " 研究側 "}});
+            "size": "100", "cross_pips": "0.3", "spread_pips_most": "0.5", "origin": " 研究側 "}});
         let (_, answer) = body(ok(mark(root, ("USD_JPY", &id), &pressed, first + 1)));
         let auto = &answer["pairs"]["USD_JPY"]["bindings"][0]["auto"];
         assert_eq!(
@@ -3210,7 +3221,7 @@ mod tests {
         live_bar(root, &previews, &live_bars(195), "USD_JPY", None);
         assert!(crate::fx_orders::auto::taken().is_empty());
         let account = account(root);
-        let pressed = json!({"human_confirmed": true, "auto": {"account": account, "size": "100"}});
+        let pressed = json!({"human_confirmed": true, "auto": {"account": account, "size": "100", "cross_pips": "0.3"}});
         ok(mark(root, ("USD_JPY", &id), &pressed, first + 1));
         live_bar(root, &previews, &live_bars(210), "USD_JPY", None);
         let handed = crate::fx_orders::auto::taken();
@@ -3451,7 +3462,7 @@ mod tests {
         ok(put(root, &previews, ("USD_JPY", &id), &on, since));
         let before = calls_of(root);
         let account = account(root);
-        let pressed = json!({"human_confirmed": true, "auto": {"account": account, "size": "100"}});
+        let pressed = json!({"human_confirmed": true, "auto": {"account": account, "size": "100", "cross_pips": "0.3"}});
         ok(mark(root, ("USD_JPY", &id), &pressed, since + 1));
         let _ = crate::fx_orders::auto::taken();
         crate::fx_follow::following(root, &["USD_JPY"], 15);
@@ -3665,8 +3676,7 @@ mod tests {
         let on = json!({"human_confirmed": true, "version": 1, "signal": true});
         ok(put(root, previews, ("USD_JPY", id), &on, since));
         if mark {
-            let pressed =
-                json!({"human_confirmed": true, "auto": {"account": account(root), "size": "100"}});
+            let pressed = json!({"human_confirmed": true, "auto": {"account": account(root), "size": "100", "cross_pips": "0.3"}});
             ok(super::mark(root, ("USD_JPY", id), &pressed, since + 1));
         }
         let _ = crate::fx_orders::auto::taken();
@@ -4057,8 +4067,7 @@ mod tests {
         let id = unmoving_strategy(root, "m1");
         ok(put(root, &previews, ("USD_JPY", &id), &on, since));
         let before = calls_in(root);
-        let pressed =
-            json!({"human_confirmed": true, "auto": {"account": account(root), "size": "100"}});
+        let pressed = json!({"human_confirmed": true, "auto": {"account": account(root), "size": "100", "cross_pips": "0.3"}});
         ok(mark(root, ("USD_JPY", &id), &pressed, since + 1));
         let _ = crate::fx_orders::auto::taken();
         crate::fx_follow::following(root, &["USD_JPY"], 15);
@@ -4127,8 +4136,7 @@ mod tests {
             let root = dir.path();
             let account = account(root);
             ok(put(root, &previews, ("USD_JPY", &id), &on, first));
-            let pressed =
-                json!({"human_confirmed": true, "auto": {"account": account, "size": "100"}});
+            let pressed = json!({"human_confirmed": true, "auto": {"account": account, "size": "100", "cross_pips": "0.3"}});
             ok(mark(root, ("USD_JPY", &id), &pressed, first + 1));
             let _ = crate::fx_orders::auto::taken();
             let mut stored = stops[0];
@@ -4193,7 +4201,7 @@ mod tests {
         let clock = first + 210 * 60_000 + 500;
         let live = crate::fx_live::FxLive::with_clock(root, Box::new(move || clock));
         let account = account(root);
-        let pressed = json!({"human_confirmed": true, "auto": {"account": account, "size": "100"}});
+        let pressed = json!({"human_confirmed": true, "auto": {"account": account, "size": "100", "cross_pips": "0.3"}});
         ok(mark(root, ("USD_JPY", &id), &pressed, first + 1));
         // The binding as the look read it, with the mark; then the mark is taken off.
         let before = read_watch(root).ok().unwrap();
@@ -4564,7 +4572,7 @@ mod tests {
         let off = json!({"human_confirmed": true, "version": 1, "signal": false});
         let (status, _) = body(ok(put(root, &previews, ("USD_JPY", &lots), &off, first)));
         assert_eq!(status, 200, "bound");
-        let asked = json!({"human_confirmed": true, "auto": {"account": account, "size": "100"}});
+        let asked = json!({"human_confirmed": true, "auto": {"account": account, "size": "100", "cross_pips": "0.3"}});
         let Err(response) = mark(root, ("USD_JPY", &lots), &asked, first + 1) else {
             panic!("a mark was taken for lots");
         };

@@ -31,10 +31,6 @@ use serde::{Deserialize, Serialize};
 
 use super::*;
 
-/// How far across the rate an entry's limit is put when the mark does not say, in pips: at
-/// the rate itself one of two was not filled, 0.1 and 0.2 across both were (the manual
-/// ledger, 2026-12-04).
-const CROSS_PIPS: &str = "0.3";
 /// An exit (or the taking off of a limit) that did not go through is tried again after this
 /// long, twice as long after each one that did not, an hour at most.
 const AGAIN_MS: i64 = 10_000;
@@ -82,7 +78,7 @@ pub struct Auto {
 }
 
 impl Auto {
-    /// The mark a person's press asks for (`{account, size, cross_pips?, …}`).
+    /// The mark a person's press asks for (`{account, size, cross_pips, …}`; `cross_pips` is not put in when left out).
     pub fn of(data_root: &Path, body: &Value, now: i64) -> Result<Auto, Response> {
         let bad = |message: &str| refuse(400, "INVALID_FX_AUTO", message);
         let account = body["account"]
@@ -99,8 +95,14 @@ impl Auto {
         let size = dec(&body["size"])
             .filter(|v| *v > Decimal::ZERO)
             .ok_or_else(|| bad("size は 0 より大きい数です"))?;
+        // No value is put in for one that is left out: the width is the person's to say (the screen shows 0.3, which
+        // was the width that filled in the manual ledger of 2026-12-04, and sends what stands in its field).
         let cross = match &body["cross_pips"] {
-            Value::Null => dec(&json!(CROSS_PIPS)),
+            Value::Null => {
+                return Err(bad(
+                    "cross_pips（建てる指値を不利な向きへ越える幅、pips）を書いてください。省いた時の既定値はありません",
+                ));
+            }
             value => dec(value).filter(|v| *v >= Decimal::ZERO),
         }
         .ok_or_else(|| bad("cross_pips は 0 以上の数です"))?;
