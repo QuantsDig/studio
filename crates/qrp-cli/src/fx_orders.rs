@@ -74,6 +74,9 @@ pub(crate) enum Called {
     Ok(Value),
     /// The provider or the broker said no; nothing is open because of this call.
     Refused(String),
+    /// The same, with the provider's own class of the refusal (`error.detail["x-class"]`: `VALUE`, `POSITION`,
+    /// `TEMPORARY`, `CLOCK`, `OTHER`).
+    RefusedAs(String, String),
     /// Nothing was handed over (not connected, busy): the same call may be made again.
     Later(String),
     /// Handed over, and no answer: whether it took effect is not known.
@@ -749,7 +752,10 @@ fn params_of(account: &BoundAccount) -> Value {
 
 fn unavailable(what: &str, called: &Called) -> Response {
     let why = match called {
-        Called::Refused(code) | Called::Later(code) | Called::Unknown(code) => code.as_str(),
+        Called::Refused(code)
+        | Called::RefusedAs(code, _)
+        | Called::Later(code)
+        | Called::Unknown(code) => code.as_str(),
         Called::Ok(_) => "INVALID_ANSWER",
     };
     refuse(
@@ -1805,6 +1811,15 @@ fn order_of(account: &BoundAccount, pair: &str, step: &Value, now: i64) -> Value
     order
 }
 
+/// A refusal of the provider, with its own class of it when it gave one (`detail["x-class"]`, a string): no
+/// class is not guessed from the code.
+fn refusal(code: String, detail: Option<&Value>) -> Called {
+    match detail.and_then(|d| d["x-class"].as_str()) {
+        Some(class) => Called::RefusedAs(code, class.to_owned()),
+        None => Called::Refused(code),
+    }
+}
+
 /// What the provider says of the order `client_id` when asked for it.
 pub(crate) enum Lookup {
     /// Its record.
@@ -2079,7 +2094,7 @@ pub(crate) fn advance(
             // again; what became of the order is read from its record on the next look.
             let reason = match venue.call("orders.cancel", &params) {
                 Called::Ok(_) => Value::Null,
-                Called::Refused(code) => json!(code),
+                Called::Refused(code) | Called::RefusedAs(code, _) => json!(code),
                 Called::Later(_) | Called::Unknown(_) => return Ok(()),
             };
             // Read at once whether it is gone (a refusal says it was no longer there to cancel).
@@ -2110,8 +2125,10 @@ pub(crate) fn advance(
             Called::Ok(record) => {
                 let mut changed = of_record(&record);
                 if guard && changed["state"] == "REJECTED" {
-                    again(ledger, plan, n, now, &changed["reason"])?;
-                    continue;
+                    // A record of a refusal has no class of it: not sent again.
+                    set(ledger, plan, n, now, changed)?;
+                    let said = not_attached(venue, account, plan, n, &step);
+                    return stop(ledger, plan, now, "PROTECT_NOT_ATTACHED", said);
                 }
                 changed["ack_ms"] = json!(venue.now() - pressed);
                 seen(ledger, plan, n, now, changed)?;
@@ -2127,13 +2144,13 @@ pub(crate) fn advance(
             }
             // A protective order is sent again, with the same values and a name of its own, only when it is plain
             // that the broker did not take it (nothing is open because of the call) and that sending it later may be
-            // taken: the provider says the call may be made again (`retryable`), or the broker refused it
-            // (`BROKER_REJECTED`: the rate may have been in the way). A refusal that the same values cannot get
-            // past (the rules, the unit, a consent, a right, an account) is not sent again: the plan stops at once
-            // and the person is told. A call with no answer is looked up, never sent again.
+            // taken: the provider says the call may be made again (`retryable`), or the broker refused it and its
+            // own class of the refusal is `TEMPORARY` (maintenance, a crowd, out of hours). A refusal of any other
+            // class, or of none, is not sent again (the values, the position, a consent or a right is in the way):
+            // the plan stops at once and the person is told. A call with no answer is looked up, never sent again.
             Called::Later(code) => {
                 if guard {
-                    again(ledger, plan, n, now, &json!(code))?;
+                    again(venue, account, ledger, plan, n, now, &json!(code))?;
                     continue;
                 }
                 set(
@@ -2144,11 +2161,11 @@ pub(crate) fn advance(
                     json!({"state": "REJECTED", "reason": code}),
                 )?;
             }
-            Called::Refused(code) if guard && code == "BROKER_REJECTED" => {
-                again(ledger, plan, n, now, &json!(code))?;
+            Called::RefusedAs(code, class) if guard && class == "TEMPORARY" => {
+                again(venue, account, ledger, plan, n, now, &json!(code))?;
                 continue;
             }
-            Called::Refused(code) if guard => {
+            Called::Refused(code) | Called::RefusedAs(code, _) if guard => {
                 set(
                     ledger,
                     plan,
@@ -2156,15 +2173,10 @@ pub(crate) fn advance(
                     now,
                     json!({"state": "REJECTED", "reason": code}),
                 )?;
-                return stop(
-                    ledger,
-                    plan,
-                    now,
-                    "PROTECT_NOT_ATTACHED",
-                    "損切り・利確の注文を付けられませんでした。同じ値では通らない断りなので、送り直しません。建玉は守られていません。建玉の行から付け直すか、決済してください",
-                );
+                let said = not_attached(venue, account, plan, n, &step);
+                return stop(ledger, plan, now, "PROTECT_NOT_ATTACHED", said);
             }
-            Called::Refused(code) => {
+            Called::Refused(code) | Called::RefusedAs(code, _) => {
                 set(
                     ledger,
                     plan,
@@ -2225,9 +2237,35 @@ fn guarded(
     }));
 }
 
+/// What is said when a protective order could not be put on: whether the position is still there decides how it is
+/// put (a position that is gone needs no stop). The positions are read once; not read: the person is asked to look.
+fn not_attached(
+    venue: &dyn Venue,
+    account: &BoundAccount,
+    plan: &PlanState,
+    n: u64,
+    step: &Value,
+) -> &'static str {
+    // The step as the plan has it now (the position of a stop that follows an entry is put in when it is sent).
+    let step = plan.steps.iter().find(|s| s["n"] == n).unwrap_or(step);
+    match positions(venue, account) {
+        Ok(held) if held.iter().any(|p| step["position"] == p.id.as_str()) => {
+            "損切り・利確の注文を付けられませんでした。建玉は守られていません。建玉の行から付け直すか、決済してください"
+        }
+        Ok(_) => {
+            "損切り・利確の注文を付けられませんでした。その建玉はもう取引先にないようです。取引先の画面で確かめてください"
+        }
+        Err(_) => {
+            "損切り・利確の注文を付けられませんでした。建玉が残っているか、守られているかを読めませんでした。取引先の画面で確かめてください"
+        }
+    }
+}
+
 /// A protective order that was not taken: tried again after a while with a new `client_id`,
 /// and the plan stops after [`PROTECT_TRIES`].
 fn again(
+    venue: &dyn Venue,
+    account: &BoundAccount,
     ledger: &Ledger,
     plan: &mut PlanState,
     n: u64,
@@ -2249,13 +2287,8 @@ fn again(
             now,
             json!({"state": "REJECTED", "reason": reason, "attempts": attempts}),
         )?;
-        return stop(
-            ledger,
-            plan,
-            now,
-            "PROTECT_NOT_ATTACHED",
-            "損切り・利確の注文を付けられませんでした。建玉は守られていません。建玉の行から付け直すか、決済してください",
-        );
+        let said = not_attached(venue, account, plan, n, &step);
+        return stop(ledger, plan, now, "PROTECT_NOT_ATTACHED", said);
     }
     let id = client_id(ledger.head, plan.id(), n, attempts);
     let gap = if reason == "RATE_LIMITED" {
@@ -2956,7 +2989,7 @@ impl Venue for HubVenue<'_> {
             // The provider's own word for "sent, and no answer" (provider.md §5.3).
             Ok(Err(CallError::Provider(e))) if e.code == "TIMEOUT" => Called::Unknown(e.code),
             Ok(Err(CallError::Provider(e))) if e.retryable => Called::Later(e.code),
-            Ok(Err(CallError::Provider(e))) => Called::Refused(e.code),
+            Ok(Err(CallError::Provider(e))) => refusal(e.code, e.detail.as_ref()),
             Ok(Err(CallError::Timeout)) => Called::Unknown("TIMEOUT".to_owned()),
             Ok(Err(CallError::Closed(_))) => Called::Unknown("CONNECTION_CLOSED".to_owned()),
         }
