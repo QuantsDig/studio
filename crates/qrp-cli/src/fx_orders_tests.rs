@@ -23,6 +23,8 @@ struct Fake {
     refuse_guards: Cell<u32>,
     /// The code of the refusals of the protective orders (`BROKER_REJECTED` unless set).
     refuse_code: RefCell<Option<String>>,
+    /// The class the provider gives to those refusals (`x-class`; none unless set).
+    refuse_class: RefCell<Option<String>>,
     /// The next protective orders are refused for the company's rate (`RATE_LIMITED`).
     rate_limit_guards: Cell<u32>,
     /// The next order is taken and its answer is lost.
@@ -69,6 +71,7 @@ impl Fake {
             calls: RefCell::default(),
             refuse_guards: Cell::new(0),
             refuse_code: RefCell::new(None),
+            refuse_class: RefCell::new(None),
             rate_limit_guards: Cell::new(0),
             lose_answer: Cell::new(false),
             hide_record: Cell::new(false),
@@ -245,12 +248,15 @@ impl Fake {
             }
             if self.refuse_guards.get() > 0 {
                 self.refuse_guards.set(self.refuse_guards.get() - 1);
-                return Called::Refused(
-                    self.refuse_code
-                        .borrow()
-                        .clone()
-                        .unwrap_or_else(|| "BROKER_REJECTED".to_owned()),
-                );
+                let code = self
+                    .refuse_code
+                    .borrow()
+                    .clone()
+                    .unwrap_or_else(|| "BROKER_REJECTED".to_owned());
+                return match self.refuse_class.borrow().clone() {
+                    Some(class) => Called::RefusedAs(code, class),
+                    None => Called::Refused(code),
+                };
             }
             record["state"] = json!("PENDING");
         }
@@ -835,6 +841,7 @@ fn a_stop_refused_for_the_rate_is_sent_again_sooner() {
 fn a_stop_that_is_not_taken_is_tried_three_times_and_then_said() {
     let desk = Desk::new();
     desk.fake.refuse_guards.set(2);
+    *desk.fake.refuse_class.borrow_mut() = Some("TEMPORARY".to_owned());
     let (_, plan) = desk.arm(buy(Some("20")));
     let (_, pressed) = desk.press(&plan);
     assert_eq!(pressed["state"], "RUNNING");
@@ -859,6 +866,7 @@ fn a_stop_that_is_not_taken_is_tried_three_times_and_then_said() {
     // Refused every time: the plan stops, the position stays, and no market order closes it.
     let desk = Desk::new();
     desk.fake.refuse_guards.set(3);
+    *desk.fake.refuse_class.borrow_mut() = Some("TEMPORARY".to_owned());
     let (_, plan) = desk.arm(buy(Some("20")));
     desk.press(&plan);
     for _ in 0..3 {
@@ -899,10 +907,91 @@ fn a_stop_refused_by_the_rules_or_a_right_is_not_sent_again_and_is_said_at_once(
     }
 }
 
+/// A refusal that the provider did not class as temporary (a class of another kind, or none given) is not sent
+/// again with the same value, whatever its code: the broker said no to it, and the person is told at once.
+#[test]
+fn a_stop_refused_with_no_class_or_another_class_than_temporary_is_not_sent_again() {
+    for class in [
+        None,
+        Some("VALUE"),
+        Some("POSITION"),
+        Some("CLOCK"),
+        Some("OTHER"),
+    ] {
+        let desk = Desk::new();
+        desk.fake.refuse_guards.set(1);
+        *desk.fake.refuse_class.borrow_mut() = class.map(str::to_owned);
+        let (_, plan) = desk.arm(buy(Some("20")));
+        let (_, pressed) = desk.press(&plan);
+        assert_eq!(pressed["state"], "STOPPED", "{class:?}: {pressed}");
+        assert_eq!(
+            pressed["stopped"]["code"], "PROTECT_NOT_ATTACHED",
+            "{class:?}"
+        );
+        for _ in 0..4 {
+            desk.later(PROTECT_GAP_MS);
+            desk.tick();
+        }
+        assert_eq!(desk.fake.placed().len(), 2, "{class:?}: not sent again");
+        assert!(desk.held()["positions"][0]["protect"].is_null());
+    }
+}
+
+#[test]
+fn the_class_of_a_refusal_is_the_providers_and_is_not_guessed() {
+    let detail = json!({"x-class": "TEMPORARY", "x-broker_code": "ERR-5003"});
+    assert_eq!(
+        refusal("BROKER_REJECTED".to_owned(), Some(&detail)),
+        Called::RefusedAs("BROKER_REJECTED".to_owned(), "TEMPORARY".to_owned())
+    );
+    for detail in [
+        None,
+        Some(json!({})),
+        Some(json!({"x-class": null})),
+        Some(json!({"x-class": 5003})),
+        Some(json!({"x-broker_code": "ERR-5003"})),
+    ] {
+        assert_eq!(
+            refusal("BROKER_REJECTED".to_owned(), detail.as_ref()),
+            Called::Refused("BROKER_REJECTED".to_owned()),
+            "{detail:?}"
+        );
+    }
+}
+
+/// What the person is told when the stop is not attached depends on what the positions show then: the position
+/// stands (it is not guarded), it is gone, or they could not be read.
+#[test]
+fn what_is_said_of_a_stop_not_attached_follows_what_the_positions_show() {
+    let said = |setup: &dyn Fn(&Desk)| {
+        let desk = Desk::new();
+        desk.fake.refuse_guards.set(1);
+        let (_, plan) = desk.arm(buy(Some("20")));
+        setup(&desk);
+        let (_, pressed) = desk.press(&plan);
+        pressed["stopped"]["message"].as_str().unwrap().to_owned()
+    };
+    let stands = said(&|_| {});
+    assert!(stands.contains("守られていません"), "{stands}");
+    let gone = said(&|desk| {
+        desk.fake
+            .stale_positions
+            .replace(Some(Vec::new()))
+            .map(drop)
+            .unwrap_or(())
+    });
+    assert!(gone.contains("もう取引先にない"), "{gone}");
+    let unread = said(&|desk| desk.fake.positions_fail.set(true));
+    assert!(unread.contains("読めませんでした"), "{unread}");
+    assert_ne!(stands, gone);
+    assert_ne!(stands, unread);
+}
+
 #[test]
 fn a_stop_the_broker_refused_is_sent_again_with_the_same_price_only_three_times() {
     let desk = Desk::new();
     desk.fake.refuse_guards.set(3);
+    *desk.fake.refuse_class.borrow_mut() = Some("TEMPORARY".to_owned());
     let (_, plan) = desk.arm(buy(Some("20")));
     let (_, pressed) = desk.press(&plan);
     assert_eq!(pressed["state"], "RUNNING");
@@ -1107,6 +1196,7 @@ fn a_fill_made_elsewhere_is_noted_as_from_outside() {
 fn a_plan_that_does_not_end_is_stopped_after_two_minutes() {
     let desk = Desk::new();
     desk.fake.refuse_guards.set(1);
+    *desk.fake.refuse_class.borrow_mut() = Some("TEMPORARY".to_owned());
     let (_, plan) = desk.arm(buy(Some("20")));
     desk.press(&plan);
     desk.later(PLAN_MOST_MS + 1_000);
@@ -1192,6 +1282,7 @@ fn a_filled_entry_stays_filled_when_its_record_later_reads_as_waiting() {
 fn a_plan_stopped_by_the_look_is_said_once() {
     let desk = Desk::new();
     desk.fake.refuse_guards.set(1);
+    *desk.fake.refuse_class.borrow_mut() = Some("TEMPORARY".to_owned());
     let (_, plan) = desk.arm(buy(Some("20")));
     desk.press(&plan);
     desk.later(PLAN_MOST_MS + 1_000);

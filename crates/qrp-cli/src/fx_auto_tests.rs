@@ -1538,7 +1538,7 @@ fn an_exit_of_the_time_of_an_entry_that_follows_it_does_not_close_that_entrys_po
 // An entry sent whose result is not known: no new entry until it is (an order the broker took
 // may be filled; a second one for the next call would double the position).
 
-use super::super::auto::{CLOSE_TELLS_MS, NO_RECORD_FOR_MS};
+use super::super::auto::NO_RECORD_FOR_MS;
 
 fn entries_sent(m: &Marked) -> usize {
     m.desk
@@ -1804,13 +1804,13 @@ fn a_second_close_read_from_a_late_position_is_refused_and_opens_nothing() {
         1,
         "nothing is sent while the first is not known"
     );
-    // The broker has no record of it, and the position still reads as it did: after the wait for a record that may
-    // show late, a second close is sent.
-    m.desk.later(NO_RECORD_FOR_MS);
-    m.look();
-    // A second close is sent, for the one position by its number: the broker refuses it (a close
-    // of a position that is not there, provider.md §4.6), and nothing is opened by it.
-    assert_eq!(closes_sent(&m), 2);
+    // The broker has no record of it, and the position still reads as it did: however long that is, no second
+    // close is sent (a record may show late, or never: a list may leave out what is filled).
+    for _ in 0..5 {
+        m.desk.later(NO_RECORD_FOR_MS);
+        m.look();
+    }
+    assert_eq!(closes_sent(&m), 1, "no second close");
     assert!(
         m.desk.fake.positions.borrow().is_empty(),
         "no opposite position"
@@ -1822,7 +1822,7 @@ fn a_second_close_read_from_a_late_position_is_refused_and_opens_nothing() {
     *m.desk.fake.stale_positions.borrow_mut() = None;
     m.desk.later(3_600_000);
     m.look();
-    assert_eq!(closes_sent(&m), 2);
+    assert_eq!(closes_sent(&m), 1);
     assert_eq!(m.lines("gone").len(), 1);
 }
 
@@ -2253,73 +2253,191 @@ fn exit_with_no_answer(reaches: bool) -> Marked {
     m
 }
 
+/// The first look after the close is not known says so, and the stop that was taken off for it is put again.
 #[test]
-fn a_close_with_no_record_is_waited_for_and_the_person_is_told_once() {
+fn a_close_with_no_record_is_waited_for_however_long_and_the_person_is_told_at_the_first_look() {
     let _one = super::super::auto::one_worker();
     let m = exit_with_no_answer(false);
+    assert_eq!(
+        m.events("fx_auto_exit_unsettled"),
+        1,
+        "told at the first look"
+    );
+    // Days of looks: no second close, whatever the broker's list says (none, none that can be read), and said once.
+    for round in 0..200 {
+        if round == 100 {
+            m.desk.fake.list_fails.set(true);
+        }
+        m.desk.later(NO_RECORD_FOR_MS);
+        m.look();
+    }
+    assert_eq!(closes_sent(&m), 1, "no second close while it is not known");
+    assert_eq!(m.events("fx_auto_exit_unsettled"), 1, "said once");
+    assert!(
+        !m.lines("step")
+            .iter()
+            .any(|l| l["set"]["reason"] == "NO_RECORD"),
+        "never written off as not taken"
+    );
+    // Told, and the words carry no pair, account or number.
+    let (subject, text) = told_of(&json!({"event": "fx_auto_exit_unsettled"})).unwrap();
+    assert!(subject.contains("決済") && !text.chars().any(|c| c.is_ascii_digit()));
+    // A start again forgets that it told (nothing of it is written down): told again at the first look.
+    super::super::auto::restarted();
+    m.desk.later(31_000);
+    m.look();
+    assert_eq!(m.events("fx_auto_exit_unsettled"), 2);
+}
+
+fn stop_orders(m: &Marked) -> Vec<Value> {
+    m.desk
+        .fake
+        .placed()
+        .into_iter()
+        .filter(|o| o["position_effect"] == "CLOSE" && o["order_type"]["kind"] == "STOP")
+        .collect()
+}
+
+/// The stop that was taken off for the close is put again at the value it had, on the same position, for the size
+/// the position has: once for the close that is not known, however many looks there are.
+#[test]
+fn the_stop_taken_off_for_a_close_not_known_is_put_again_once_at_the_same_value() {
+    let _one = super::super::auto::one_worker();
+    let m = exit_with_no_answer(false);
+    let held = m.desk.fake.positions.borrow()[0].clone();
+    // The first look (the one of the helper) put it: the one position, the entry's own value, the size held.
+    let stops = stop_orders(&m);
+    assert_eq!(stops.len(), 1, "{stops:#?}");
+    assert_eq!(stops[0]["order_type"]["stop_price"], "149.707");
+    assert_eq!(stops[0]["close"]["positions"][0]["id"], held["position_id"]);
+    assert_eq!(stops[0]["quantity"], held["quantity"]);
+    assert_eq!(standing(&m)[0]["exit_unsettled"]["stop"], "RESTING");
+    assert_eq!(standing(&m)[0]["exit_unsettled"]["kind"], "CLOSE_UNKNOWN");
+    for _ in 0..20 {
+        m.desk.later(31_000);
+        m.look();
+    }
+    assert_eq!(
+        stop_orders(&m).len(),
+        1,
+        "once for the close, not at every look"
+    );
+    assert_eq!(closes_sent(&m), 1);
+}
+
+#[test]
+fn a_stop_put_again_whose_answer_is_lost_is_not_put_again_and_is_said_to_be_unverified() {
+    let _one = super::super::auto::one_worker();
+    let m = Marked::new();
+    m.call(&mark(), &signal(true, T0));
+    m.desk.later(BAR);
+    m.desk.fake.drop_order.set(true);
+    m.call(&mark(), &signal(false, T0 + BAR));
+    // The next order (the stop put again) is taken and its answer is lost.
+    m.desk.fake.lose_answer.set(true);
+    m.desk.later(16_000);
+    m.look();
+    for _ in 0..10 {
+        m.desk.later(31_000);
+        m.look();
+    }
+    assert_eq!(stop_orders(&m).len(), 1, "never sent a second time");
+    let row = standing(&m)[0].clone();
+    assert!(
+        ["RESTING", "UNVERIFIED"].contains(&row["exit_unsettled"]["stop"].as_str().unwrap()),
+        "{row}"
+    );
+}
+
+/// The broker refuses the stop put again (as it does while the close that is not known still rests, which holds the
+/// size): it is not put again at every look.
+#[test]
+fn a_stop_put_again_that_the_broker_refuses_is_not_put_again_at_every_look() {
+    let _one = super::super::auto::one_worker();
+    let m = Marked::new();
+    m.call(&mark(), &signal(true, T0));
+    m.desk.later(BAR);
+    m.desk.fake.drop_order.set(true);
+    m.desk.fake.refuse_guards.set(50);
+    *m.desk.fake.refuse_class.borrow_mut() = Some("VALUE".to_owned());
+    m.call(&mark(), &signal(false, T0 + BAR));
+    for _ in 0..20 {
+        m.desk.later(31_000);
+        m.look();
+    }
+    assert_eq!(stop_orders(&m).len(), 1, "one try for the close not known");
+    assert_eq!(closes_sent(&m), 1);
+    assert_eq!(standing(&m)[0]["exit_unsettled"]["stop"], "MISSING");
+}
+
+#[test]
+fn no_stop_is_put_where_the_rules_gave_none_or_the_rate_is_past_it() {
+    let _one = super::super::auto::one_worker();
+    // The rules gave no stop.
+    let m = Marked::new();
+    let mut no_stop = signal(true, T0);
+    no_stop.stop = None;
+    no_stop.take = None;
+    m.call(&mark(), &no_stop);
+    // The bare limit fills (the fake fills only the ones that go with a stop).
+    m.desk.fake.holds("p9", "USD_JPY", "BUY", "100", "150.007");
+    {
+        let mut orders = m.desk.fake.orders.borrow_mut();
+        orders[0]["state"] = json!("FILLED");
+        orders[0]["filled_quantity"] = json!("100");
+        orders[0]["avg_price"] = json!("150.007");
+    }
+    m.desk.fake.fills.borrow_mut().push(json!({
+        "fill_id": "f9", "client_id": m.desk.fake.orders.borrow()[0]["client_id"], "side": "BUY",
+        "instrument": {"market": "FX", "symbol": "USD_JPY"}, "quantity": "100", "price": "150.007",
+        "fee": "0", "at": "2026-11-27T00:00:01.25Z", "position_id": "p9",
+        "position_effect": "OPEN", "realized_pnl": null,
+    }));
+    m.desk.later(1_000);
+    m.look();
+    m.desk.later(BAR);
+    m.desk.fake.drop_order.set(true);
+    m.call(&mark(), &signal(false, T0 + BAR));
+    m.desk.later(16_000);
+    m.look();
+    assert!(stop_orders(&m).is_empty());
+    assert_eq!(standing(&m)[0]["exit_unsettled"]["stop"], "NONE");
+    // The rate is already below the stop's value (the long's stop is at 149.707): not put, and said.
+    let m = Marked::new();
+    m.call(&mark(), &signal(true, T0));
+    m.desk.later(BAR);
+    m.desk
+        .fake
+        .rate("USD_JPY", "149.600", "149.604", m.desk.fake.now.get());
+    m.desk.fake.drop_order.set(true);
+    m.call(&mark(), &signal(false, T0 + BAR));
+    m.desk.later(16_000);
+    m.look();
+    assert!(stop_orders(&m).is_empty(), "{:#?}", stop_orders(&m));
+    assert_eq!(standing(&m)[0]["exit_unsettled"]["stop"], "NOT_PLACEABLE");
+    assert_eq!(m.events("fx_auto_exit_unsettled"), 1, "still said");
+}
+
+/// While the close is not known the person may close the position by hand: nothing here stands in the way, and
+/// when the position is gone the entry is over (nothing more is put or sent).
+#[test]
+fn a_position_closed_by_hand_while_a_close_is_not_known_ends_the_wait() {
+    let _one = super::super::auto::one_worker();
+    let m = exit_with_no_answer(false);
+    m.desk.fake.positions.borrow_mut().clear();
     for _ in 0..3 {
         m.desk.later(31_000);
         m.look();
     }
-    assert_eq!(closes_sent(&m), 1, "no second close while it is not known");
-    assert_eq!(m.events("fx_auto_exit_unsettled"), 0, "not yet");
-    m.desk.later(CLOSE_TELLS_MS);
-    m.look();
-    m.desk.later(31_000);
-    m.look();
-    assert_eq!(m.events("fx_auto_exit_unsettled"), 1, "said once");
     assert_eq!(closes_sent(&m), 1);
-    // Told, and the words carry no pair, account or number.
-    let (subject, text) = told_of(&json!({"event": "fx_auto_exit_unsettled"})).unwrap();
-    assert!(subject.contains("決済") && !text.chars().any(|c| c.is_ascii_digit()));
-    // The broker has no record after the wait, and the position is as it was: not taken, and another close goes.
-    m.desk.later(NO_RECORD_FOR_MS);
-    m.look();
-    assert_eq!(closes_sent(&m), 2);
-    assert!(m.desk.fake.positions.borrow().is_empty(), "closed by it");
-    let first = m
-        .lines("step")
-        .iter()
-        .find(|l| l["set"]["reason"] == "NO_RECORD")
-        .cloned()
-        .expect("the first close is written as not taken");
-    assert_eq!(first["set"]["state"], "REJECTED");
-}
-
-#[test]
-fn a_close_whose_position_is_not_the_size_it_was_sent_for_is_not_sent_again_without_a_record() {
-    let _one = super::super::auto::one_worker();
-    let m = exit_with_no_answer(false);
-    // Part of the position went (the first close may have been filled in part).
-    m.desk.fake.positions.borrow_mut()[0]["quantity"] = json!("40");
-    m.desk.later(NO_RECORD_FOR_MS + 31_000);
-    m.look();
-    m.desk.later(NO_RECORD_FOR_MS);
-    m.look();
-    assert_eq!(
-        closes_sent(&m),
-        1,
-        "nothing is sent over what may be a part"
-    );
-    assert_eq!(m.events("fx_auto_exit_unsettled"), 1);
-}
-
-#[test]
-fn a_close_whose_record_cannot_be_read_is_never_sent_again_and_is_told() {
-    let _one = super::super::auto::one_worker();
-    let m = exit_with_no_answer(false);
-    m.desk.fake.list_fails.set(true);
-    for _ in 0..4 {
-        m.desk.later(NO_RECORD_FOR_MS);
+    assert!(standing(&m).is_empty(), "no entry stands any more");
+    assert_eq!(m.lines("gone").len(), 1);
+    let stops = stop_orders(&m).len();
+    for _ in 0..3 {
+        m.desk.later(31_000);
         m.look();
     }
-    assert_eq!(closes_sent(&m), 1);
-    assert_eq!(m.events("fx_auto_exit_unsettled"), 1);
-    // The list answers again, with no record (the wait is long past): another close goes.
-    m.desk.fake.list_fails.set(false);
-    m.desk.later(31_000);
-    m.look();
-    assert_eq!(closes_sent(&m), 2);
+    assert_eq!(stop_orders(&m).len(), stops, "nothing more is put");
 }
 
 #[test]
@@ -2347,7 +2465,14 @@ fn a_close_found_filled_is_not_sent_again_though_the_position_still_reads() {
 fn a_close_the_broker_refused_is_sent_again_at_once() {
     let _one = super::super::auto::one_worker();
     let m = exit_with_no_answer(false);
-    let id = m.desk.fake.placed().last().unwrap()["client_id"].clone();
+    let id = m
+        .desk
+        .fake
+        .placed()
+        .iter()
+        .rfind(|o| o["order_type"]["kind"] == "MARKET" && o["position_effect"] == "CLOSE")
+        .unwrap()["client_id"]
+        .clone();
     m.desk.fake.orders.borrow_mut().push(json!({
         "client_id": id, "state": "REJECTED", "filled_quantity": "0", "reason": "BROKER_REJECTED",
     }));
@@ -2355,4 +2480,14 @@ fn a_close_the_broker_refused_is_sent_again_at_once() {
     m.look();
     assert_eq!(closes_sent(&m), 2, "refused: it did not close");
     assert!(m.desk.fake.positions.borrow().is_empty());
+    // The stop that was put again is taken off before the close, as the first time.
+    let stop = stop_orders(&m);
+    assert_eq!(stop.len(), 1, "the stop put again");
+    let cancelled = m.desk.fake.calls.borrow().iter().any(|(method, params)| {
+        method == "orders.cancel" && params["client_id"] == stop[0]["client_id"]
+    });
+    assert!(
+        cancelled,
+        "the stop put again was taken off for the next close"
+    );
 }
