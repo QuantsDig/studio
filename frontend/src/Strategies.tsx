@@ -610,6 +610,8 @@ function StrategyEditor({ base, copyOf, sample }: { base?: { strategyId: string;
   const [trialShown, setTrialShown] = useState<ShownResult>();
   // Each press of 試算する (the bar at the bottom) asks the Preview to run once more.
   const [trialAsk, setTrialAsk] = useState(0);
+  // What is unset in the 試算 after 試算する at the bottom bar was pressed (said beside the button).
+  const [trialGuide, setTrialGuide] = useState<string>();
   const goTo = (id: SectionId) => {
     setFolded(id, false);
     // Below 1200px the 確認 and the 試算 are in the strip at the bottom: a jump to them opens it.
@@ -996,7 +998,7 @@ function StrategyEditor({ base, copyOf, sample }: { base?: { strategyId: string;
       context={context}
       settings={settings}
       onShown={setTrialShown}
-      onConditions={setJpConditions} onBlocked={setJpBlocked}
+      onConditions={setJpConditions} onBlocked={setJpBlocked} onGuide={setTrialGuide}
       onParameters={toldValues}
       runAsk={trialAsk}
       ask={aiAsk}
@@ -1009,7 +1011,7 @@ function StrategyEditor({ base, copyOf, sample }: { base?: { strategyId: string;
     </EditSection>
     </PreviewPane>
     </div>
-    <SaveBar noSave={publicDemo ? t("strat.demoNoSave") : undefined} onTrial={() => { goTo("trial"); setTrialAsk(n => n + 1); }} changed={changed || Boolean(copyOf)} detail={changedList.join(t("strat.changed.join"))} canSave={canSave} reason={!blocked && !naming.name.trim() ? t("strat.why.needName") : !blocked && nothingToSave ? t("strat.why.nothing") : blocked}
+    <SaveBar guide={fx ? undefined : trialGuide} noSave={publicDemo ? t("strat.demoNoSave") : undefined} onTrial={() => { goTo("trial"); setTrialAsk(n => n + 1); }} changed={changed || Boolean(copyOf)} detail={changedList.join(t("strat.changed.join"))} canSave={canSave} reason={!blocked && !naming.name.trim() ? t("strat.why.needName") : !blocked && nothingToSave ? t("strat.why.nothing") : blocked}
       onSave={el => { opener.current = el; setConfirmed(false); setSaveError(""); setConfirming(true); }} />
     {confirming && <Modal title={t("strat.confirm.title")} close={() => { if (!busy) setConfirming(false); }} opener={opener.current}>
       <dl className="feature-definition">

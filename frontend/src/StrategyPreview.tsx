@@ -579,7 +579,7 @@ function lastSessions(sessions: string[], first: string, last: string, n: number
   return day !== undefined && day > first ? day : first;
 }
 
-export function StrategyPreview({ source, label, definition, parameters, asking, blocked, context, settings, autoRun, runAsk, ask, onShown, onConditions, onBlocked, onParameters, demo, period: { period, setPeriod }, other, formerLimit, onApply }: {
+export function StrategyPreview({ source, label, definition, parameters, asking, blocked, context, settings, autoRun, runAsk, ask, onShown, onConditions, onBlocked, onGuide, onParameters, demo, period: { period, setPeriod }, other, formerLimit, onApply }: {
   source: StrategySource | undefined;
   /** Which definition this is, for the history (a saved version's name, or the editor). */
   label: string;
@@ -603,6 +603,8 @@ export function StrategyPreview({ source, label, definition, parameters, asking,
   onConditions?: (conditions: Record<string, unknown> | undefined) => void;
   /** Told why the trial cannot run now (the line beside its button), or undefined when it can: the AI's run_trial answers it at once. */
   onBlocked?: (why: string | undefined) => void;
+  /** Told, after 試算する at the bottom bar was pressed with fields unset, which ones ("未設定: 保有上限"); undefined once none is. The bar shows it beside the button. */
+  onGuide?: (unset: string | undefined) => void;
   /** Told the parameter values of these conditions whenever they change (`undefined`: one cannot be read): 銘柄別の確認 evaluates with the same values. */
   onParameters?: (values: Record<string, ParamValue> | undefined) => void;
   /** The data is the synthetic demo (runtime.md §1.6). */
@@ -863,9 +865,46 @@ export function StrategyPreview({ source, label, definition, parameters, asking,
     askedRun.current = false;
     if (shown?.key !== key) void runAll([conditions]);
   }, [pending, periodReady, running, source, key, blocked]);
+  // The fields that are unset, in the order the screen shows them: [their short name, the field's `data-trial-field`].
+  // The period counts only once the screen has filled it (until then a run that is waiting for it still waits).
+  const unsetFields: Array<[string, string]> = [
+    ...(periodReady && (!from || !to) ? [[t("trial.missing.period"), "period"] as [string, string]] : []),
+    ...(cash.trim() === "" ? [[t("trial.cond.cash"), "cash"] as [string, string]] : []),
+    ...(!parameterValues ? [[t("trial.missing.parameters"), "parameters"] as [string, string]] : []),
+    ...(basis.maxPositionsValue === undefined ? [[t("trial.short.max"), "max"] as [string, string]] : []),
+    ...(basis.positionBudgetValue === undefined ? [[t("trial.short.positionBudget"), "positionBudget"] as [string, string]] : []),
+    ...(provider === "RATE" && commission.trim() === "" ? [[t("trial.commissionRate"), "commission"] as [string, string]] : []),
+    ...(slippage.trim() === "" ? [[t("trial.short.slippage"), "slippage"] as [string, string]] : []),
+    ...(basis.lotsValue === undefined ? [[t("trial.short.lots"), "lots"] as [string, string]] : []),
+    ...(basis.budgetValue === undefined ? [[t("trial.short.budget"), "budget"] as [string, string]] : []),
+  ];
+  const unsetText = unsetFields.length > 0 ? t("trial.unset", { list: unsetFields.map(([name]) => name).join(t("trial.listSep")) }) : undefined;
+  // 試算する at the bottom bar, pressed while a field is unset: nothing runs (and nothing waits to run later by itself). The first
+  // unset field takes the focus (a folded part around it opens), and the bar says what is unset beside the button.
+  const [guided, setGuided] = useState(false);
+  useEffect(() => { if (!unsetText) setGuided(false); }, [unsetText]);
+  useEffect(() => { onGuide?.(guided ? unsetText : undefined); }, [guided, unsetText]);
   const asked = useRef(runAsk ?? 0);
   useEffect(() => {
-    if ((runAsk ?? 0) !== asked.current) { asked.current = runAsk ?? 0; setPending(true); }
+    if ((runAsk ?? 0) === asked.current) return;
+    asked.current = runAsk ?? 0;
+    if (!blocked && source && !running && unsetFields.length > 0) {
+      setPending(false);
+      setGuided(true);
+      const field = unsetFields[0][1];
+      // After the bar's own jump to this section (it scrolls the section to the top in the next frame).
+      requestAnimationFrame(() => {
+        const found = Array.from(document.querySelectorAll<HTMLElement>(`#strategy-preview [data-trial-field="${field}"]`));
+        const target = found.find(el => el instanceof HTMLInputElement && el.value.trim() === "") ?? found[0];
+        if (!target) return;
+        openFolds(target);
+        target.focus();
+        target.scrollIntoView({ block: "center" });
+      });
+      return;
+    }
+    setGuided(false);
+    setPending(true);
   }, [runAsk]);
   const lastAsk = useRef(ask?.n);
   useEffect(() => {
@@ -913,16 +952,16 @@ export function StrategyPreview({ source, label, definition, parameters, asking,
             disabled={!firstDay || (filling && preset === p.key)} onClick={() => void choosePeriod(p.key).then(latest => latest && setPending(true))}>{t(p.label)}</button>)}
           {from && to && <span className="muted">{t("trial.period.days", { n: num(periodDays), last: lastDay ?? "" })}</span>}
         </div>
-        <label>{t("trial.start")}<input type="date" aria-label={t("trial.startAria")} value={from} min={firstDay} max={lastDay} onChange={e => typePeriod({ from: e.target.value })} /></label>
-        <label>{t("trial.end")}<input type="date" aria-label={t("trial.endAria")} value={to} min={firstDay} max={lastDay} onChange={e => typePeriod({ to: e.target.value })} /></label>
-        <label>{t("trial.cashLabel")}<input inputMode="numeric" aria-label={t("trial.cond.cash")} value={cash} placeholder={t("trial.unsetShort")} onChange={e => setCash(e.target.value)} /></label>
+        <label>{t("trial.start")}<input type="date" data-trial-field="period" aria-label={t("trial.startAria")} value={from} min={firstDay} max={lastDay} onChange={e => typePeriod({ from: e.target.value })} /></label>
+        <label>{t("trial.end")}<input type="date" data-trial-field="period" aria-label={t("trial.endAria")} value={to} min={firstDay} max={lastDay} onChange={e => typePeriod({ to: e.target.value })} /></label>
+        <label>{t("trial.cashLabel")}<input inputMode="numeric" data-trial-field="cash" aria-label={t("trial.cond.cash")} value={cash} placeholder={t("trial.unsetShort")} onChange={e => setCash(e.target.value)} /></label>
         {parameters.map(p => <label key={p.name} className={asking ? "strategy-structure-asking" : undefined} aria-busy={asking || undefined}><ParameterName p={p} />
           {p.kind === "Bool"
             ? <select aria-label={`$${p.name}`} value={parameterText(p)} onChange={e => { const value = e.target.value; setValues(v => ({ ...v, [p.name]: value })); }}><option value="true">{t("trial.yes")}</option><option value="false">{t("trial.no")}</option></select>
-            : <input aria-label={`$${p.name}`} inputMode="decimal" value={parameterText(p)} onChange={e => { const value = e.target.value; setValues(v => ({ ...v, [p.name]: value })); }} />}
+            : <input aria-label={`$${p.name}`} data-trial-field="parameters" inputMode="decimal" value={parameterText(p)} onChange={e => { const value = e.target.value; setValues(v => ({ ...v, [p.name]: value })); }} />}
         </label>)}
         <MaxPositionsField basis={basis} />
-        <label>{t("trial.perInstrumentLabel")}<input aria-label={t("trial.cond.perInstrument")} inputMode="numeric" value={basis.positionBudget} placeholder={t("trial.perInstrumentHint")} onChange={e => basis.setPositionBudget(e.target.value)} /></label>
+        <label>{t("trial.perInstrumentLabel")}<input aria-label={t("trial.cond.perInstrument")} data-trial-field="positionBudget" inputMode="numeric" value={basis.positionBudget} placeholder={t("trial.perInstrumentHint")} onChange={e => basis.setPositionBudget(e.target.value)} /></label>
       </div>
       <MarginAccountFields fields={margin} set={setMargin} />
       <PositionBudgetNote basis={basis} />
@@ -932,10 +971,10 @@ export function StrategyPreview({ source, label, definition, parameters, asking,
           <label>{t("trial.cond.commission")}<Term name={TERM.fee} /><select aria-label={t("trial.feeAria")} value={provider} onChange={e => setProvider(e.target.value as Provider)}>
             {PROVIDERS.map(p => <option key={p.id} value={p.id}>{providerLabel(p.id)}</option>)}
           </select></label>
-          {provider === "RATE" && <label>{t("trial.commissionRate")}<input inputMode="decimal" aria-label={t("trial.commissionRate")} value={commission} placeholder={t("trial.commissionHint")} onChange={e => setCommission(e.target.value)} /></label>}
-          <label>{tn("trial.slippageLabel", { slip: <Term name={TERM.slippage} />, bps: <Term name={TERM.bps} /> })}<input inputMode="decimal" aria-label={t("trial.slippageAria")} value={slippage} placeholder={t("trial.slippageHint")} onChange={e => setSlippage(e.target.value)} /></label>
-          <label>{t("trial.lotsLabel")}<Term name={TERM.lot} /><input inputMode="numeric" aria-label={t("trial.lotsLabel")} value={basis.lots} placeholder={t("trial.lotsHint")} onChange={e => basis.setLots(e.target.value)} /></label>
-          <label>{t("trial.budgetLabel")}<input inputMode="numeric" aria-label={t("trial.budgetAria")} value={basis.budget} placeholder={t("trial.budgetHint")} onChange={e => basis.setBudget(e.target.value)} /></label>
+          {provider === "RATE" && <label>{t("trial.commissionRate")}<input inputMode="decimal" data-trial-field="commission" aria-label={t("trial.commissionRate")} value={commission} placeholder={t("trial.commissionHint")} onChange={e => setCommission(e.target.value)} /></label>}
+          <label>{tn("trial.slippageLabel", { slip: <Term name={TERM.slippage} />, bps: <Term name={TERM.bps} /> })}<input inputMode="decimal" data-trial-field="slippage" aria-label={t("trial.slippageAria")} value={slippage} placeholder={t("trial.slippageHint")} onChange={e => setSlippage(e.target.value)} /></label>
+          <label>{t("trial.lotsLabel")}<Term name={TERM.lot} /><input inputMode="numeric" data-trial-field="lots" aria-label={t("trial.lotsLabel")} value={basis.lots} placeholder={t("trial.lotsHint")} onChange={e => basis.setLots(e.target.value)} /></label>
+          <label>{t("trial.budgetLabel")}<input inputMode="numeric" data-trial-field="budget" aria-label={t("trial.budgetAria")} value={basis.budget} placeholder={t("trial.budgetHint")} onChange={e => basis.setBudget(e.target.value)} /></label>
           <label className="check"><input type="checkbox" checked={basis.follows} onChange={e => basis.setFollows(e.target.checked)} />{t("trial.follows")}</label>
         </div>
         <p className="muted">{t("trial.costsNote")}</p>
@@ -952,7 +991,7 @@ export function StrategyPreview({ source, label, definition, parameters, asking,
       {!running && blocked && <span role="status" className="muted">{blocked}</span>}
       {!running && !blocked && publicDemo && <span role="note" className="muted demo-notice">{t("trial.publicDemo")}</span>}
       {!running && !blocked && noData && <span role="status" className="muted">{tn("trial.noData", { link: <Link href="/setup">{t("setup.title")}</Link> })}</span>}
-      {!running && (!blocked || asking) && !noData && missing.length > 0 && <span role="status" className="muted">{t("trial.unset", { list: missing.join(t("trial.listSep")) })}</span>}
+      {!running && (!blocked || asking) && !noData && missing.length > 0 && <span role="status" className={guided ? "trial-unset-asked" : "muted"}>{t("trial.unset", { list: missing.join(t("trial.listSep")) })}</span>}
       {!running && (!blocked || asking) && !noData && missing.length === 0 && periodError && <span role="status" className="muted">{periodError}</span>}
       {settings === null && <span role="status" className="muted">{tn("trial.noSettings", { link: <Link href="/setup">{t("setup.title")}</Link> })}</span>}
     </div>

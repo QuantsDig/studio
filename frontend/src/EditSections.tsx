@@ -112,11 +112,12 @@ export function EditSection({ id, title, summary, folded, onFold, children }: {
 
 /** The bar fixed at the bottom: whether there is an unsaved edit, and the save (it asks how to keep it). */
 /** `noSave`: why nothing is saved here (the public demo): said in place of the state, and no save button. */
-export function SaveBar({ changed, canSave, reason, detail, onSave, onTrial, noSave }: { changed: boolean; canSave: boolean; reason?: string; detail?: string; onSave: (opener: HTMLElement) => void; /** Goes to the trial section and runs it (the edit screen's first view has no other button that tries the script). */ onTrial?: () => void; noSave?: string }) {
+export function SaveBar({ changed, canSave, reason, detail, guide, onSave, onTrial, noSave }: { changed: boolean; canSave: boolean; reason?: string; detail?: string; /** What the trial lacks, said beside its button after the button was pressed ("Not set: Holding limit", in the screen's language). */ guide?: string; onSave: (opener: HTMLElement) => void; /** Goes to the trial section and runs it (the edit screen's first view has no other button that tries the script). */ onTrial?: () => void; noSave?: string }) {
   useLang();
   return <div className="strategy-save-bar" role="region" aria-label={noSave ? t("strat.trial") : t("es.save")}>
     <span className="strategy-save-state" role="status">{noSave ? noSave : changed ? <><span className="strategy-save-dot" aria-hidden="true" />{detail ? t("es.unsavedDetail", { detail }) : t("es.unsaved")}</> : t("es.none")}</span>
     {!noSave && !canSave && reason && <span className="muted strategy-save-reason">{reason}</span>}
+    {onTrial && guide && <span className="strategy-save-guide" role="status">{guide}</span>}
     {onTrial && <button type="button" className={noSave ? undefined : "secondary"} aria-label={t("es.trialAria")} title={t("es.trialTitle")} onClick={onTrial}>{t("trial.run")}</button>}
     {!noSave && <button type="button" disabled={!canSave} onClick={e => onSave(e.currentTarget)}>{t("es.review")}</button>}
   </div>;

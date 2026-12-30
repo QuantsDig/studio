@@ -3,7 +3,7 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { SaveBar, SectionNav } from "./EditSections";
 import { ListDescription } from "./ListDescription";
-import { setLang } from "./i18n";
+import { setLang, t } from "./i18n";
 import { rawKeysIn } from "./i18n/rawKeys";
 
 afterEach(() => { cleanup(); setLang("ja"); });
@@ -30,6 +30,19 @@ it("reads the sections, the state and the buttons in English", () => {
   expect(container.textContent).toContain("No changes");
   expect(written.test(container.textContent ?? "")).toBe(false);
   expect(rawKeysIn(container.textContent ?? "")).toEqual([]);
+});
+
+it("says what the 試算 lacks beside 試算する, and the words of the unset fields, in both languages", () => {
+  const { container } = render(<SaveBar changed canSave guide="未設定: 保有上限" onSave={() => undefined} onTrial={() => undefined} />);
+  expect(container.querySelector(".strategy-save-guide")?.textContent).toBe("未設定: 保有上限");
+  expect(screen.getByRole("button", { name: /^試算する/ })).toHaveAttribute("title", expect.stringContaining("未設定の欄があるときは、実行せずにその欄へ移動します"));
+  cleanup(); setLang("en");
+  const en = render(<SaveBar changed canSave guide="Not set: Holding limit" onSave={() => undefined} onTrial={() => undefined} />);
+  expect(en.container.querySelector(".strategy-save-guide")?.textContent).toBe("Not set: Holding limit");
+  expect(screen.getByRole("button", { name: /^Run backtest/ })).toHaveAttribute("title", expect.stringContaining("if a field is not set, it does not run"));
+  expect([t("trial.short.max"), t("trial.short.positionBudget"), t("trial.short.lots"), t("trial.short.budget"), t("trial.short.slippage")]).toEqual(["Holding limit", "Budget per instrument", "Minimum lots", "Budget for buy targets", "slippage"]);
+  expect(t("trial.unset", { list: t("trial.short.max") })).toBe("Not set: Holding limit");
+  expect(written.test(en.container.textContent ?? "")).toBe(false);
 });
 
 it("counts the folded lines of a description in both languages", () => {

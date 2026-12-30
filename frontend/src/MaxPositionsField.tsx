@@ -16,7 +16,7 @@ export function MaxPositionsField({ basis, hint = false }: { basis: ReturnType<t
   const t = useT();
   return <div className="max-positions-field">
     <label>{t("maxpos.label")}<Term name={TERM.maxPositions} />
-      <input aria-label={t("maxpos.label")} inputMode="numeric" placeholder={basis.maxAnswered ? t("maxpos.hintAnswered") : t("maxpos.hintRequired")}
+      <input aria-label={t("maxpos.label")} data-trial-field="max" inputMode="numeric" placeholder={basis.maxAnswered ? t("maxpos.hintAnswered") : t("maxpos.hintRequired")}
         value={basis.maxPositions} onChange={e => basis.setMaxPositions(e.target.value)} />
       {hint && <FieldHint>{t("maxpos.example")}</FieldHint>}
     </label>
