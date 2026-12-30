@@ -2112,10 +2112,12 @@ export type FxAuto = {
  * not known (UNSETTLED). `held_unlisted` and `checked_at` are given for UNSETTLED rows by a Service that has them (absent from an older one):
  * true = the broker holds a position of the same pair and side that may be this entry's fill and is in no line of the ledger; false = none was found;
  * null = not read yet, or the positions could not be read. `checked_at` is the last check (UTC ms; null while `held_unlisted` is null).
+ * `positions_unread` (a Service that has the field) is true when the last look could not read the positions (then `held_unlisted` and `checked_at` are null),
+ * and `unread_since` is the time of the first look that could not (UTC ms; null while they are read). Absent: an older Service, which cannot tell "not read yet" from "cannot read".
  */
 export type FxStanding = {
   plan_id: string; pair: string; strategy: { id: string; version: number }; decided?: number;
-  stands: "ENTERING" | "HELD" | "UNSETTLED"; held_unlisted?: boolean | null; checked_at?: number | null;
+  stands: "ENTERING" | "HELD" | "UNSETTLED"; held_unlisted?: boolean | null; checked_at?: number | null; positions_unread?: boolean; unread_since?: number | null;
   step?: { state?: string; sent_at?: number; side?: string } | null;
 };
 /** `GET /api/fx/auto?account=`: what the signals' orders of the account stand at (the day's signals, plans and reasons are not used by the screen). */

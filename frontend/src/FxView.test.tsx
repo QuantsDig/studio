@@ -1588,6 +1588,20 @@ it("says an entry with no known result in the row only, for 'none found' and 'no
   expect(screen.queryByRole("alert")).toBeNull();
 });
 
+it("says the positions cannot be read in the row at once, and over the screen after 10 minutes", async () => {
+  autoStanding = [unsettledRow({ held_unlisted: null, checked_at: null, positions_unread: true, unread_since: Date.now() - 3 * 60_000 })];
+  serve({ USD_JPY: markedS50 });
+  const first = render(<FxView />);
+  await waitFor(() => expect(document.querySelector("tr.fx-unsettled-row")?.textContent).toContain("建玉を読めないので、この注文は結果が分からないまま残し、新しい新規を送らずに待っています（3分前から）"));
+  expect(document.querySelector("tr.fx-unsettled-row")?.textContent).not.toContain("確認中です");
+  expect(screen.queryByRole("alert")).toBeNull();
+  first.unmount();
+  autoStanding = [unsettledRow({ held_unlisted: null, checked_at: null, positions_unread: true, unread_since: Date.now() - 12 * 60_000 })];
+  serve({ USD_JPY: markedS50 });
+  render(<FxView />);
+  expect((await screen.findByRole("alert")).textContent).toContain("建玉を10分以上読めていません");
+});
+
 it("writes the note and the line in English, and reads no account while no binding is marked", async () => {
   setLang("en");
   autoStanding = [unsettledRow({ held_unlisted: true, checked_at: Date.now() })];
@@ -1601,5 +1615,6 @@ it("writes the note and the line in English, and reads no account while no bindi
   render(<FxView />);
   expect((await screen.findByRole("alert")).textContent).toContain("Check the position on the broker's own screen.");
   expect(asked2).toContain("auto a1");
-  expect(screen.getByRole("alert").textContent).not.toMatch(/[\u3040-\u30fa\u30fc-\u30ff\u3400-\u9fff]/);
+  // The Strategy's own name (written by the person, Japanese here) is not the screen's words; it may or may not have been read yet.
+  expect(screen.getByRole("alert").textContent!.replace("EMAの交差", "")).not.toMatch(/[\u3040-\u30fa\u30fc-\u30ff\u3400-\u9fff]/);
 });

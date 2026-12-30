@@ -55,3 +55,47 @@ it("says nothing over the screen without a position unlisted", () => {
   render(<UnsettledContext.Provider value={unsettledOf("a1", [stand("EUR_JPY", { held_unlisted: false }), stand("GBP_JPY", { held_unlisted: null })])}><UnsettledBand pairText={p => p} /></UnsettledContext.Provider>);
   expect(screen.queryByRole("alert")).toBeNull();
 });
+
+// The Service says "the positions cannot be read" in a field of its own (positions_unread / unread_since), apart from "not read yet" (design 2026-12-30-unsettled-screen, 22本目).
+const unreadOf = (minutes: number, extra: Partial<FxStanding> = {}) => stand("USD_JPY", { held_unlisted: null, checked_at: null, positions_unread: true, unread_since: SENT + 60_000 - minutes * 60_000, ...extra });
+
+it("says 'the positions cannot be read' instead of 'being checked' when the Service says so, with how long, in both languages", () => {
+  const now = SENT + 60_000;
+  const unread = unsettledOf("a1", [unreadOf(4)])[0];
+  expect(unread).toMatchObject({ heldUnlisted: null, unread: true, unreadSince: now - 4 * 60_000 });
+  expect(unsettledText(unread, now)).toBe("結果が分からない新規の注文があります。建玉を読めないので、この注文は結果が分からないまま残し、新しい新規を送らずに待っています（4分前から）。取引先の画面で建玉を確かめてください。送ってから1分。");
+  expect(unsettledText(unsettledOf("a1", [unreadOf(4, { unread_since: null })])[0], now)).toContain("建玉を読めないので、この注文は結果が分からないまま残し、新しい新規を送らずに待っています。取引先の画面で");
+  setLang("en");
+  expect(unsettledText(unread, now)).toBe("There is an entry order whose result is not known. Positions cannot be read, so this order stays unresolved and no new entry is sent (since 4min ago). Check your positions on the broker's screen. Sent 1min ago.");
+  expect(unsettledText(unread, now)).not.toMatch(JAPANESE);
+  // Not read yet (the field says false, or an older Service has none): still 'being checked'.
+  setLang("ja");
+  expect(unsettledText(one({ held_unlisted: null, positions_unread: false, unread_since: null }), now)).toContain("確認中です");
+  expect(unsettledText(one({ held_unlisted: null }), now)).toContain("確認中です");
+});
+
+it("puts the unreadable positions over the screen from 10 minutes on, and before that in the row only", () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  try {
+    vi.setSystemTime(SENT + 60_000);
+    const young = unsettledOf("a1", [unreadOf(9)]);
+    const view = render(<UnsettledContext.Provider value={young}><UnsettledBand pairText={p => p.replace("_", "/")} /></UnsettledContext.Provider>);
+    expect(screen.queryByRole("alert")).toBeNull();
+    view.unmount();
+    render(<UnsettledContext.Provider value={unsettledOf("a1", [unreadOf(10), stand("EUR_JPY", { held_unlisted: true, checked_at: SENT })])}><UnsettledBand pairText={p => p.replace("_", "/")} /></UnsettledContext.Provider>);
+    const bands = screen.getAllByRole("alert");
+    expect(bands).toHaveLength(2);
+    expect(bands[0].textContent).toContain("EUR/JPY・s47 版4");
+    expect(bands[1].textContent).toBe("結果が分からない新規の注文があり、建玉を10分以上読めていません: USD/JPY・s47 版4。この注文は結果が分からないまま残し、新しい新規を送らずに待っています。取引先の画面で建玉を確かめてください。");
+    expect(within(bands[1]).queryByRole("button")).toBeNull();
+  } finally { vi.useRealTimers(); }
+});
+
+it("says the unreadable positions before 'none found' for a binding, and marks the note", () => {
+  const list = unsettledOf("a1", [stand("USD_JPY", { held_unlisted: false, checked_at: SENT }), unreadOf(2)]);
+  expect(unsettledFor(list, "USD_JPY", "s47")?.unread).toBe(true);
+  const { container } = render(<table><tbody><UnsettledRow unsettled={list[1]} columns={3} /></tbody></table>);
+  const note = container.querySelector("p.fx-unsettled-note");
+  expect(note?.getAttribute("data-positions-unread")).toBe("true");
+  expect(note?.className).toContain("fx-unsettled-note-held");
+});
