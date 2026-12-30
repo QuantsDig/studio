@@ -485,7 +485,7 @@ export function fxTradingTools(): Tool[] {
     },
     {
       name: `${PREFIX}fx_close`,
-      description: "為替の建玉を成行で閉じる注文を本物の口座へ送る(人が画面で決済を押すのと同じ)。position は fx_positions の positions[].position。size を省くと全部。",
+      description: "為替の建玉を成行で閉じる注文を本物の口座へ送る(人が画面で決済を押すのと同じ)。position は fx_positions の positions[].position。size を省くと全部。建玉より大きい数量は縮めず、送らずに断る。",
       inputSchema: { type: "object", additionalProperties: false, required: ["position", "agent"], properties: {
         account: accountArg, agent: agentArg,
         position: { type: "string", maxLength: 100 }, size: { type: "integer", minimum: 1, description: "閉じる数量(省くと全部)" },
@@ -498,7 +498,9 @@ export function fxTradingTools(): Tool[] {
         const p = positions.positions.find(x => x.position === input.position);
         if (!p) return refuse(`送っていません: 建玉 ${String(input.position)} がありません(閉じ済みか、別の口座)`);
         if (p.origin === "auto") return refuse("送っていません: 自動の印の Strategy が建てた建玉は閉じません(人の画面と同じ)");
-        const size = typeof input.size === "number" ? Math.min(input.size, Number(p.size)) : Number(p.size);
+        // A size larger than the position is not shortened to it: nothing is sent, and the position's own size is said.
+        if (typeof input.size === "number" && input.size > Number(p.size)) return refuse(`送っていません: 渡された数量 ${input.size} が、建玉 ${p.position} の数量 ${p.size} より大きいです。数量を ${p.size} 以下にするか、size を省いて全部を閉じてください`);
+        const size = typeof input.size === "number" ? input.size : Number(p.size);
         return planAndSend({ account: acc.id, pair: p.pair, action: "close", position: p.position, size: String(size), order_type: "MARKET", price: null }, input.agent, `${p.pair} の建玉 ${size} の決済`);
       },
     },

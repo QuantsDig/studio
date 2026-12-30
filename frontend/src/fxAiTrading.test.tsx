@@ -117,8 +117,16 @@ it("closes a position at the market and cancels a resting order, each through th
   act(() => offerFxTrading({ accounts: [{ id: "a1", name: "GMO" }], refresh: () => {} }));
   const calls = service((method, _path, body) => method === "GET" ? json(positions([{ position: "x1", pair: "EUR_JPY", side: "BUY", size: "3", origin: "qrp" }, { position: "x2", pair: "EUR_JPY", side: "BUY", size: "1", origin: "auto" }], true))
     : body?.dry_run ? json(plan()) : json({ plan_id: "p1", at: 1, pair: "EUR_JPY", action: "close", state: "DONE", stopped: null, steps: [] }));
-  expect((await ctx.tools.get("quantsdig_fx_close")!.execute({ position: "x1", size: 9, agent: "gemini" })).isError).toBeFalsy();
-  expect(calls.find(c => c.body?.dry_run)!.body).toMatchObject({ account: "a1", pair: "EUR_JPY", action: "close", position: "x1", size: "3", order_type: "MARKET" });
+  // A size larger than the position is not shortened to it: nothing is sent, and the answer holds the position's size.
+  const big = await ctx.tools.get("quantsdig_fx_close")!.execute({ position: "x1", size: 9, agent: "gemini" });
+  expect(big.isError).toBe(true);
+  expect(big.content[0].text).toContain("送っていません: 渡された数量 9 が、建玉 x1 の数量 3 より大きいです");
+  expect(calls.some(c => c.method === "POST")).toBe(false);
+  expect((await ctx.tools.get("quantsdig_fx_close")!.execute({ position: "x1", size: 2, agent: "gemini" })).isError).toBeFalsy();
+  expect(calls.find(c => c.body?.dry_run)!.body).toMatchObject({ account: "a1", pair: "EUR_JPY", action: "close", position: "x1", size: "2", order_type: "MARKET" });
+  calls.length = 0;
+  expect((await ctx.tools.get("quantsdig_fx_close")!.execute({ position: "x1", agent: "gemini" })).isError).toBeFalsy();
+  expect(calls.find(c => c.body?.dry_run)!.body).toMatchObject({ position: "x1", size: "3" });
   // A position a Strategy marked 自動 entered is its own, as on the person's screen.
   expect((await ctx.tools.get("quantsdig_fx_close")!.execute({ position: "x2", agent: "gemini" })).isError).toBe(true);
   calls.length = 0;

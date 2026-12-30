@@ -1,4 +1,5 @@
 import { enFx } from "./en.fx";
+import { enOrder } from "./en.order";
 import type { MessageKey } from "./index";
 
 /**
@@ -3187,6 +3188,7 @@ export const en: Partial<Record<MessageKey, string>> = {
   "curve.won": "win",
   "curve.lost": "loss",
   ...enFx,
+  ...enOrder,
   "ind.sma.help": "Simple moving average of the close.",
   "ind.sma2.name": "SMA (2nd)",
   "ind.sma2.help": "A second simple moving average (for watching a cross of a long and a short one).",
@@ -3330,6 +3332,7 @@ export const en: Partial<Record<MessageKey, string>> = {
   "fxam.size": "Size per entry (units of currency)",
   "fxam.sizeExample": "e.g. 1000",
   "fxam.cross": "How far beyond the current price to place the limit order (pips)",
+  "fxam.crossEmpty": "This field is empty. Enter a value (such as 0.3). The mark is not made while it is empty.",
   "fxam.guard": "Safety stop-loss (pips, optional)",
   "fxam.guardUnused": "Not used, because the rule has a stop-loss",
   "fxam.guardEmpty": "Left empty, none is attached",

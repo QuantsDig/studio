@@ -1,14 +1,16 @@
 import { SHORT_NAME } from "./brand";
+import { t } from "./i18n";
+import { MAX_SIZE, MIN_SIZE, SPECS, fieldProblem, problemOf, settingsProblems, textOf, type NumKey } from "./fxOrderInput";
 import { Term } from "./Term";
 import { Link } from "./nav";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import Modal from "./Modal";
 import {
   ApiError, accountApi, fxOrdersApi, fxViewApi, isBound, madeUpAccount,
   type FxOrderAsk, type FxOrderCheck, type FxOrderPlan, type FxOrders, type FxPosition, type FxPositions, type FxQuote,
 } from "./api";
 import { FRAMES, FX_FRAMES, MADE_UP_PAIR, frameOf, jstText, type FrameId } from "./fxViewLogic";
-import { STOP_DEFAULTS, STOP_WAYS, TAKE_WAYS, TRAIL_WAYS, resolveStop, type Resolved, type StopBars, type StopTerms, type StopWay, type TakeWay, type Trail, type TrailWay } from "./fxStopWays";
+import { STOP_DEFAULTS, STOP_WAYS, TAKE_WAYS, TRAIL_WAYS, resolveStop, floor1, type Resolved, type StopBars, type StopTerms, type StopWay, type TakeWay, type Trail, type TrailWay } from "./fxStopWays";
 
 /**
  * 為替の手動の注文（core-design.md §9）: 「買い」「売り」と建玉の行のボタンから確認の窓を開き、
@@ -19,8 +21,7 @@ import { STOP_DEFAULTS, STOP_WAYS, TAKE_WAYS, TRAIL_WAYS, resolveStop, type Reso
 export type OrderSide = "BUY" | "SELL";
 export type OrderDraft = { side: OrderSide; size: number; boundPips: number; stopPips?: number; takePips?: number };
 
-/** The smallest order the API takes (100 units), and the step the size moves in. */
-export const MIN_SIZE = 100;
+export { MIN_SIZE, MAX_SIZE };
 /** GMO's margin for a retail FX position in Japan: 4% of the notional (leverage 25). */
 const MARGIN_RATE = 0.04;
 /** The provider whose accounts take these orders (the only one there is now). */
@@ -149,28 +150,28 @@ export type FxTrading = ReturnType<typeof useFxTrading>;
 /** How a press of 「買い」「売り」 enters: at the market (within the bound), or IFD・IFDOCO (a limit with its stop, and take, in one order). */
 export type EntryWay = "MARKET" | "IFDOCO";
 export type FxOrderSettings = { size: number; boundPips: number; entry: EntryWay; limitPips: number } & StopTerms;
-/** The most a manual order takes for now (the user's line, 11-27). */
-export const MAX_SIZE = 100;
 const SETTINGS_KEY = "qrp.fx-order.settings";
 export const DEFAULT_SETTINGS: FxOrderSettings = { size: MIN_SIZE, boundPips: 3, entry: "MARKET", limitPips: 0, stopWay: "none", takeWay: "none", ...STOP_DEFAULTS };
 export function readSettings(): FxOrderSettings {
   try {
     const v = JSON.parse(localStorage.getItem(SETTINGS_KEY) ?? "null") as Partial<FxOrderSettings> | null;
     if (!v) return DEFAULT_SETTINGS;
-    const pips = (x: unknown) => typeof x === "number" && x > 0 ? x : undefined;
-    const whole = (x: unknown, d: number, max: number) => typeof x === "number" && x >= 1 && x <= max ? Math.round(x) : d;
-    const stopPips = pips(v.stopPips), takePips = pips(v.takePips);
+    // A number kept is read as it was kept: out of its range or off its step, it is not moved to fit (the order settings say it is not accepted,
+    // and nothing is sent until it is corrected). Only what is not a number at all (or is missing) is the default.
+    const num = (x: unknown, d: number) => typeof x === "number" && Number.isFinite(x) ? x : d;
+    const opt = (x: unknown) => typeof x === "number" && Number.isFinite(x) ? x : undefined;
+    const stopPips = opt(v.stopPips), takePips = opt(v.takePips);
     // Settings kept before the ways (2026-11-28): a stop or take in pips is the fixed way.
-    const stopWay: StopWay = STOP_WAYS.some(w => w.id === v.stopWay) ? v.stopWay! : stopPips ? "pips" : "none";
-    const takeWay: TakeWay = TAKE_WAYS.some(w => w.id === v.takeWay) ? v.takeWay! : takePips ? "pips" : "none";
+    const stopWay: StopWay = STOP_WAYS.some(w => w.id === v.stopWay) ? v.stopWay! : stopPips !== undefined ? "pips" : "none";
+    const takeWay: TakeWay = TAKE_WAYS.some(w => w.id === v.takeWay) ? v.takeWay! : takePips !== undefined ? "pips" : "none";
     return {
-      size: Math.min(MAX_SIZE, Math.max(MIN_SIZE, Number(v.size) || MIN_SIZE)), boundPips: pips(v.boundPips) ?? DEFAULT_SETTINGS.boundPips,
-      entry: v.entry === "IFDOCO" ? "IFDOCO" : "MARKET", limitPips: typeof v.limitPips === "number" && v.limitPips >= 0 ? Math.round(v.limitPips * 10) / 10 : 0,
+      size: num(v.size, MIN_SIZE), boundPips: num(v.boundPips, DEFAULT_SETTINGS.boundPips),
+      entry: v.entry === "IFDOCO" ? "IFDOCO" : "MARKET", limitPips: num(v.limitPips, 0),
       stopWay, stopPips, takeWay, takePips,
-      stopBars: whole(v.stopBars, STOP_DEFAULTS.stopBars, 500), stopBuffer: typeof v.stopBuffer === "number" && v.stopBuffer >= 0 ? v.stopBuffer : STOP_DEFAULTS.stopBuffer,
-      swingK: whole(v.swingK, STOP_DEFAULTS.swingK, 50), atrBars: whole(v.atrBars, STOP_DEFAULTS.atrBars, 200),
-      atrMult: pips(v.atrMult) ?? STOP_DEFAULTS.atrMult, takeR: pips(v.takeR) ?? STOP_DEFAULTS.takeR,
-      trailWay: TRAIL_WAYS.some(w => w.id === v.trailWay) ? v.trailWay! : "none", trailPips: pips(v.trailPips), trailAtrMult: pips(v.trailAtrMult) ?? STOP_DEFAULTS.trailAtrMult,
+      stopBars: num(v.stopBars, STOP_DEFAULTS.stopBars), stopBuffer: num(v.stopBuffer, STOP_DEFAULTS.stopBuffer),
+      swingK: num(v.swingK, STOP_DEFAULTS.swingK), atrBars: num(v.atrBars, STOP_DEFAULTS.atrBars),
+      atrMult: num(v.atrMult, STOP_DEFAULTS.atrMult), takeR: num(v.takeR, STOP_DEFAULTS.takeR),
+      trailWay: TRAIL_WAYS.some(w => w.id === v.trailWay) ? v.trailWay! : "none", trailPips: opt(v.trailPips), trailAtrMult: num(v.trailAtrMult, STOP_DEFAULTS.trailAtrMult),
       barsFrame: FRAMES.some(f => f.id === v.barsFrame) ? v.barsFrame as FrameId : "chart",
     };
   } catch { return DEFAULT_SETTINGS; }
@@ -235,9 +236,10 @@ export function closedLately(orders: FxOrders | undefined, pair: string, now: nu
  * What a press of a side asks for, from the terms set beforehand: on an account that does not hedge, a side with a position of the
  * other side open on the pair closes it (the oldest, up to the set size); a side with one of its own adds; otherwise it opens.
  */
-export function askOf(account: string, pair: string, side: OrderSide, set: FxOrderSettings, positions?: FxPositions, got: Resolved = { stopPips: set.stopWay === "pips" ? set.stopPips : undefined, takePips: set.takeWay === "pips" ? set.takePips : undefined }): FxOrderAsk {
+export function askOf(account: string, pair: string, side: OrderSide, set: FxOrderSettings, positions?: FxPositions, got: Resolved = { stopPips: set.stopWay === "pips" ? set.stopPips : undefined, takePips: set.takeWay === "pips" ? set.takePips : undefined }): FxOrderAsk | undefined {
   const does = pressOf(pair, side, positions);
-  if (does.action === "close") return { account, pair, action: "close", position: does.other.position, size: String(Math.min(set.size, Number(does.other.size))), order_type: "MARKET", price: null };
+  // The size set is sent as it is: a close larger than the position is not shortened to it (nothing is asked; the press says why).
+  if (does.action === "close") return set.size > Number(does.other.size) ? undefined : { account, pair, action: "close", position: does.other.position, size: String(set.size), order_type: "MARKET", price: null };
   return {
     account, pair, action: does.action, side, size: String(set.size),
     ...(set.entry === "IFDOCO" ? { entry: "IFDOCO" as const, limit_pips: String(set.limitPips) } : { bound_pips: String(set.boundPips) }),
@@ -254,9 +256,10 @@ export function forLimit(set: FxOrderSettings, got: Resolved): Resolved {
   if (set.entry !== "IFDOCO" || got.problem) return got;
   if (got.stopPips === undefined) return { ...got, problem: "IFD・IFDOCO は損切りが要ります。売買設定で損切りの決め方を選んでください。" };
   if (set.stopWay !== "low" && set.stopWay !== "swing") return got;
-  const stopPips = Math.round((got.stopPips - set.limitPips) * 10) / 10;
+  const stopPips = floor1(got.stopPips - set.limitPips);
   if (!(stopPips > 0)) return { ...got, problem: `指値（今の値から${set.limitPips}pips）が、もう損切りの値を越えています。指値の幅を小さくしてください。` };
-  const take = set.takeWay === "r" ? Math.round(stopPips * set.takeR * 10) / 10 : got.takePips;
+  const take = set.takeWay === "r" ? floor1(stopPips * set.takeR) : got.takePips;
+  if (set.takeWay === "r" && !(take! > 0)) return { ...got, problem: `損切りの幅 ${stopPips}pips の${set.takeR}倍が 0.1pips に満たないので、利確を決められません（利確の幅は0.1pipsごとに切り下げます）。送れません。` };
   return { ...got, stopPips, stopText: `${got.stopText}、指値から ${stopPips}pips`, takePips: take, takeText: set.takeWay === "r" ? `損切りの幅の${set.takeR}倍 = ${take}pips` : got.takeText };
 }
 /** The way a stop (take) is set, in a few words. */
@@ -266,7 +269,9 @@ const stopWayText = (s: FxOrderSettings) => s.stopWay === "pips" && s.stopPips ?
 const takeWayText = (s: FxOrderSettings) => s.takeWay === "pips" && s.takePips ? `・利確${s.takePips}pips` : s.takeWay === "r" ? `・利確は損切りの幅の${s.takeR}倍` : "";
 const setText = (s: FxOrderSettings) => `${s.size}通貨・${s.entry === "IFDOCO" ? `IFDOCO（指値は今の値から${s.limitPips}pips）` : `成行（範囲${s.boundPips}pips）`}・${stopWayText(s)}${takeWayText(s)}`;
 
-type Armed = { side: OrderSide; at: number; ask?: FxOrderAsk; plan?: FxOrderPlan; refused?: FxOrderCheck[]; note?: string; got?: Resolved };
+type Armed = { side: OrderSide; at: number; ask?: FxOrderAsk; plan?: FxOrderPlan; refused?: FxOrderCheck[]; note?: string; got?: Resolved;
+  /** Why nothing is asked of the Service: a value of the settings that is not accepted, or a size larger than the position to close (said, never changed). */
+  problem?: string };
 
 /**
  * 「買い」「売り」 over the chart. The first press of a side sets it (the Service's plan for the terms set beforehand is read and shown
@@ -305,10 +310,14 @@ export default function FxOrderButtons({ trade, quote, pair, pip, bars, settings
     const at = Date.now();
     // The stop and take worked out now, from the bars and the quote (a close takes neither): the chart's bars, or those of the frame
     // picked in the settings, read now (the last ones, enough for the ways set).
+    const bad = settingsProblems(set);
+    if (bad.length > 0) { setArmed({ side, at, problem: t("fxo.set.bad", { list: bad.map(b => `${b.label}: ${b.text}`).join(" / ") }) }); return; }
     const needs = set.stopWay === "low" || set.stopWay === "swing" || set.stopWay === "atr";
     const picked = needs && set.barsFrame !== "chart" ? set.barsFrame : undefined;
     const go = (from: StopBars | undefined) => {
       if (seq.current !== n) return;
+      const held = pressOf(pair, side, trade.positions);
+      if (held.action === "close" && set.size > Number(held.other.size)) { setArmed({ side, at, problem: t("fxo.close.big", { size: set.size, held: Number(held.other.size) }) }); return; }
       const got = forLimit(set, resolveStop(set, side, quote, from, pip, pip >= 0.01 ? 3 : 5));
       const plain = trade.account && !trade.unavailable ? askOf(trade.account, pair, side, set, trade.positions, got) : undefined;
       const ask = plain && (plain.action === "close" || !got.problem) ? plain : undefined;
@@ -378,7 +387,7 @@ export default function FxOrderButtons({ trade, quote, pair, pip, bars, settings
     return !ready;
   };
   const warnings = (armed?.plan?.checks ?? []).filter(c => c.ok && c.warning);
-  const local = armed && !armed.plan && quote ? ticketOf({ side: armed.side, size: set.size, boundPips: set.boundPips, stopPips: armed.got?.stopPips, takePips: armed.got?.takePips }, quote, pip) : undefined;
+  const local = armed && !armed.plan && !armed.problem && quote ? ticketOf({ side: armed.side, size: set.size, boundPips: set.boundPips, stopPips: armed.got?.stopPips, takePips: armed.got?.takePips }, quote, pip) : undefined;
   const digits = pip >= 0.01 ? 3 : 5;
   const lev = armed?.plan?.estimates.leverage_after ?? (armed?.refused ?? armed?.plan?.checks ?? []).find(c => c.name === "leverage")?.effective;
   return <>
@@ -402,6 +411,7 @@ export default function FxOrderButtons({ trade, quote, pair, pip, bars, settings
       {armed?.got?.takeText && <span className="num">利確: {armed.got.takeText}</span>}
       {armed?.got?.spreadText && <span className="num">{armed.got.spreadText}</span>}
       {armed?.got?.problem && <strong role="alert" className="fx-order-refused-line">{armed.got.problem}</strong>}
+      {armed?.problem && <strong role="alert" className="fx-order-refused-line">{armed.problem}</strong>}
       {armed && lev != null && <span className="num">送った後の実効レバレッジ {Number(lev).toFixed(2)}倍</span>}
       {local && <span className="num">いまの{armed!.side === "BUY" ? "ASK" : "BID"} {local.at.toFixed(digits)}</span>}
       {local && set.entry === "IFDOCO" && armed?.ask?.action !== "close" && <span className="num">指値 {(local.at + (armed!.side === "BUY" ? -1 : 1) * set.limitPips * pip).toFixed(digits)}</span>}
@@ -409,7 +419,7 @@ export default function FxOrderButtons({ trade, quote, pair, pip, bars, settings
       {warnings.map(c => <span key={c.name} className="fx-down">{c.warning}</span>)}
       {armed?.note && <span className="muted">{armed.note}</span>}
       {armed?.plan?.dry_run_only && <span className="muted">実口座の入口がまだ開いていないので、送れません（予行）。</span>}
-      {armed && !armed.ask && !armed.got?.problem && <span className="muted">{trade.accounts.length > 0 ? (trade.refusal ? `Service が断ったので（${trade.refusal}）` : "Service 側の注文の入口がまだ無いので") : trade.low.length > 0 ? `GMO の口座（${trade.low[0].name}）が段階1なので（口座の画面で段階2にすると送れます）` : "GMO の口座がまだ登録されていないので"}、送れません（予行）。</span>}
+      {armed && !armed.ask && !armed.got?.problem && !armed.problem && <span className="muted">{trade.accounts.length > 0 ? (trade.refusal ? `Service が断ったので（${trade.refusal}）` : "Service 側の注文の入口がまだ無いので") : trade.low.length > 0 ? `GMO の口座（${trade.low[0].name}）が段階1なので（口座の画面で段階2にすると送れます）` : "GMO の口座がまだ登録されていないので"}、送れません（予行）。</span>}
       {armed && ready && <span className="muted">もう一度「{label(armed.side)}」で送ります。反対のボタンか Esc で取り消します。</span>}
       {!armed && done && <span>{done}</span>}
     </div>}
@@ -424,38 +434,52 @@ export default function FxOrderButtons({ trade, quote, pair, pip, bars, settings
 /** The terms set beforehand: size (up to 100 for now), the market order's bound, the stop and the take in pips (empty: none). */
 function FxOrderSettingsEditor({ value, close, save }: { value: FxOrderSettings; close: () => void; save: (v: FxOrderSettings) => void }) {
   const [v, setV] = useState(value);
+  // What was typed in each number field, as it was typed: shown as it is, and taken into the settings only when it is accepted.
+  const [drafts, setDrafts] = useState<Partial<Record<NumKey, string>>>({});
   const opener = useRef<HTMLElement | null>(document.activeElement as HTMLElement | null);
-  const pipsOf = (s: string) => { const n = Number(s); return s === "" || !(n > 0) ? undefined : Math.round(n * 10) / 10; };
+  const text = (k: NumKey) => drafts[k] ?? textOf(v, k);
+  const edit = (k: NumKey, raw: string) => {
+    setDrafts(d => ({ ...d, [k]: raw }));
+    const spec = SPECS[k];
+    if (!problemOf(spec.kind, raw, spec)) setV(x => ({ ...x, [k]: Number(raw) }));
+  };
+  const bad = (Object.keys(SPECS) as NumKey[]).some(k => fieldProblem(v, k, text(k)));
+  /** A number field: its text as typed, and beside it why it is not accepted and what is (never a value moved to fit). */
+  const num = (k: NumKey, label: ReactNode, attrs: { min?: number; max?: number; step?: number; aria?: string }) => {
+    const why = fieldProblem(v, k, text(k));
+    return <label>{label}<input aria-label={attrs.aria} aria-invalid={why ? true : undefined} type="number" min={attrs.min} max={attrs.max} step={attrs.step} value={text(k)} onChange={e => edit(k, e.target.value)} />
+      {why && <span role="alert" className="fx-order-problem">{why}</span>}</label>;
+  };
   return <Modal title="売買設定" opener={opener.current} close={close}>
     <p className="muted">「買い」「売り」を押したときの中身です。この画面（このブラウザ）にだけ残ります。</p>
     <div className="fx-order-form">
-      <label>数量（通貨）<input type="number" min={MIN_SIZE} max={MAX_SIZE} step={MIN_SIZE} value={v.size}
-        onChange={e => { const n = Math.round(Number(e.target.value) / MIN_SIZE) * MIN_SIZE; if (n >= MIN_SIZE && n <= MAX_SIZE) setV({ ...v, size: n }); }} /></label>
+      {num("size", "数量（通貨）", { min: MIN_SIZE, max: MAX_SIZE, step: MIN_SIZE })}
       <label>新規の出し方<select value={v.entry} onChange={e => setV({ ...v, entry: e.target.value as EntryWay })}>
         <option value="MARKET">成行</option><option value="IFDOCO">IFDOCO（指値と損切り・利確を1つの注文で）</option></select></label>
-      {v.entry === "MARKET" && <label>成行の範囲（pips<Term name="pips" />）<input aria-label="成行の範囲（pips）" type="number" min={0.1} step={0.1} value={v.boundPips} onChange={e => { const n = pipsOf(e.target.value); if (n !== undefined) setV({ ...v, boundPips: n }); }} /></label>}
-      {v.entry === "IFDOCO" && <label>指値の幅（pips）<input type="number" min={0} step={0.1} value={v.limitPips} onChange={e => { const n = Number(e.target.value); if (e.target.value !== "" && n >= 0) setV({ ...v, limitPips: Math.round(n * 10) / 10 }); }} /></label>}
+      {v.entry === "MARKET" && num("boundPips", <>成行の範囲（pips<Term name="pips" />）</>, { min: 0.1, step: 0.1, aria: "成行の範囲（pips）" })}
+      {v.entry === "IFDOCO" && num("limitPips", "指値の幅（pips）", { min: 0, step: 0.1 })}
       <label>損切りの決め方<select value={v.stopWay} onChange={e => setV({ ...v, stopWay: e.target.value as StopWay })}>
         {STOP_WAYS.map(w => <option key={w.id} value={w.id}>{w.label}</option>)}</select></label>
       {(v.stopWay === "low" || v.stopWay === "swing" || v.stopWay === "atr") && <label>計算に使う足<select value={v.barsFrame} onChange={e => setV({ ...v, barsFrame: e.target.value as FxOrderSettings["barsFrame"] })}>
         <option value="chart">チャートに出ている足</option>
         {FRAMES.map(f => <option key={f.id} value={f.id}>{FX_FRAMES[f.id] ?? f.label}</option>)}</select></label>}
-      {v.stopWay === "pips" && <label>損切り<Term name="損切り・利確" />（pips<Term name="pips" />）<input aria-label="損切り（pips）" type="number" min={0.1} step={0.1} value={v.stopPips ?? ""} onChange={e => setV({ ...v, stopPips: pipsOf(e.target.value) })} /></label>}
-      {v.stopWay === "low" && <label>直近の本数<input type="number" min={1} max={500} step={1} value={v.stopBars} onChange={e => { const n = Math.round(Number(e.target.value)); if (n >= 1 && n <= 500) setV({ ...v, stopBars: n }); }} /></label>}
-      {v.stopWay === "swing" && <label>谷・山の左右の本数<input type="number" min={1} max={50} step={1} value={v.swingK} onChange={e => { const n = Math.round(Number(e.target.value)); if (n >= 1 && n <= 50) setV({ ...v, swingK: n }); }} /></label>}
-      {(v.stopWay === "low" || v.stopWay === "swing") && <label>そこから離す（pips）<input type="number" min={0} step={0.1} value={v.stopBuffer} onChange={e => { const n = Number(e.target.value); if (e.target.value !== "" && n >= 0) setV({ ...v, stopBuffer: Math.round(n * 10) / 10 }); }} /></label>}
-      {v.stopWay === "atr" && <label>ATR の本数<input type="number" min={1} max={200} step={1} value={v.atrBars} onChange={e => { const n = Math.round(Number(e.target.value)); if (n >= 1 && n <= 200) setV({ ...v, atrBars: n }); }} /></label>}
-      {v.stopWay === "atr" && <label>ATR の何倍<input type="number" min={0.1} step={0.1} value={v.atrMult} onChange={e => { const n = pipsOf(e.target.value); if (n !== undefined) setV({ ...v, atrMult: n }); }} /></label>}
+      {v.stopWay === "pips" && num("stopPips", <>損切り<Term name="損切り・利確" />（pips<Term name="pips" />）</>, { min: 0.1, step: 0.1, aria: "損切り（pips）" })}
+      {v.stopWay === "low" && num("stopBars", "直近の本数", { min: 1, max: 500, step: 1 })}
+      {v.stopWay === "swing" && num("swingK", "谷・山の左右の本数", { min: 1, max: 50, step: 1 })}
+      {(v.stopWay === "low" || v.stopWay === "swing") && num("stopBuffer", "そこから離す（pips）", { min: 0, step: 0.1 })}
+      {v.stopWay === "atr" && num("atrBars", "ATR の本数", { min: 1, max: 200, step: 1 })}
+      {v.stopWay === "atr" && num("atrMult", "ATR の何倍", { min: 0.1, step: 0.1 })}
       <label>利確の決め方<select value={v.takeWay} onChange={e => setV({ ...v, takeWay: e.target.value as TakeWay })}>
         {TAKE_WAYS.map(w => <option key={w.id} value={w.id}>{w.label}</option>)}</select></label>
-      {v.takeWay === "pips" && <label>利確（pips）<input type="number" min={0.1} step={0.1} value={v.takePips ?? ""} onChange={e => setV({ ...v, takePips: pipsOf(e.target.value) })} /></label>}
-      {v.takeWay === "r" && <label>損切りの幅の何倍<input type="number" min={0.1} step={0.1} value={v.takeR} onChange={e => { const n = pipsOf(e.target.value); if (n !== undefined) setV({ ...v, takeR: n }); }} /></label>}
+      {v.takeWay === "pips" && num("takePips", "利確（pips）", { min: 0.1, step: 0.1 })}
+      {v.takeWay === "r" && num("takeR", "損切りの幅の何倍", { min: 0.1, step: 0.1 })}
       <label>トレーリング（合図だけ）<select value={v.trailWay} onChange={e => setV({ ...v, trailWay: e.target.value as TrailWay })}>
         {TRAIL_WAYS.map(w => <option key={w.id} value={w.id}>{w.label}</option>)}</select></label>
-      {v.trailWay === "pips" && <label>トレーリングの幅（pips）<input type="number" min={0.1} step={0.1} value={v.trailPips ?? ""} onChange={e => setV({ ...v, trailPips: pipsOf(e.target.value) })} /></label>}
-      {v.trailWay === "atr" && v.stopWay !== "atr" && <label>ATR の本数<input type="number" min={1} max={200} step={1} value={v.atrBars} onChange={e => { const n = Math.round(Number(e.target.value)); if (n >= 1 && n <= 200) setV({ ...v, atrBars: n }); }} /></label>}
-      {v.trailWay === "atr" && <label>トレーリングの ATR の何倍<input type="number" min={0.1} step={0.1} value={v.trailAtrMult} onChange={e => { const n = pipsOf(e.target.value); if (n !== undefined) setV({ ...v, trailAtrMult: n }); }} /></label>}
+      {v.trailWay === "pips" && num("trailPips", "トレーリングの幅（pips）", { min: 0.1, step: 0.1 })}
+      {v.trailWay === "atr" && v.stopWay !== "atr" && num("atrBars", "ATR の本数", { min: 1, max: 200, step: 1 })}
+      {v.trailWay === "atr" && num("trailAtrMult", "トレーリングの ATR の何倍", { min: 0.1, step: 0.1 })}
     </div>
+    {(v.stopWay === "low" || v.stopWay === "swing" || v.stopWay === "atr" || v.takeWay === "r" || v.entry === "IFDOCO") && <p className="muted" role="note">{t("fxo.round")}</p>}
     <p className="muted">トレーリングは注文を動かしません。建ててからの最良の値（買いは高値、売りは安値）から決めた幅の線をチャートに引き、足の終値が越えたら決済の合図を出します。決済はご自分で押してください。</p>
     {v.entry === "IFDOCO" && <p className="muted">IFDOCO は、新規の指値と損切り（と利確）を1つの注文で出します。約定した瞬間から損切りがかかっています。指値は、今の値（買いは ASK、売りは BID）から決めた幅だけ有利な値です（0 なら今の値）。損切りが要ります。利確が無ければ IFD になります。送ってから5秒で約定しなければ、注文は会社にかかったまま残ります。下の「注文と建玉」の今日の注文から取り消せます。</p>}
     <p className="muted">数量は今は {MAX_SIZE} 通貨までです。損切りが無いときは警告が出ます。送った後の実効レバレッジが2倍を超えるときは送れません。</p>
@@ -467,7 +491,7 @@ function FxOrderSettingsEditor({ value, close, save }: { value: FxOrderSettings;
     </details>}
     <div className="setup-actions">
       <button className="secondary" onClick={close}>やめる</button>
-      <button onClick={() => save(v)}>決める</button>
+      <button disabled={bad} onClick={() => save(v)}>決める</button>
     </div>
   </Modal>;
 }
@@ -612,10 +636,11 @@ function CancelResting({ trade, pair, clientId }: { trade: FxTrading; pair: stri
  */
 function FxOrderTicket({ trade, intent, pair, pip, quote }: { trade: FxTrading; intent: Intent; pair: string; pip: number; quote: FxQuote }) {
   const side: OrderSide = intent.action === "close" || intent.action === "protect" ? intent.position.side : intent.side;
-  const [size, setSize] = useState(intent.action === "close" ? intent.size : MIN_SIZE);
-  const [boundPips, setBoundPips] = useState(3);
-  const [stopPips, setStopPips] = useState<number>();
-  const [takePips, setTakePips] = useState<number>();
+  // What was typed, as it was typed: shown as it is, never moved to a size or a step that fits; a value not accepted says why and stops the sending.
+  const [sizeText, setSizeText] = useState(String(intent.action === "close" ? intent.size : MIN_SIZE));
+  const [boundText, setBoundText] = useState("3");
+  const [stopText, setStopText] = useState("");
+  const [takeText, setTakeText] = useState("");
   const [plan, setPlan] = useState<FxOrderPlan>();
   const [refused, setRefused] = useState<FxOrderCheck[]>();
   const [planNote, setPlanNote] = useState("");
@@ -625,7 +650,17 @@ function FxOrderTicket({ trade, intent, pair, pip, quote }: { trade: FxTrading; 
   const opener = useRef<HTMLElement | null>(document.activeElement as HTMLElement | null);
   const close = () => trade.setIntent(undefined);
   const digits = pip >= 0.01 ? 3 : 5;
-  const ask: FxOrderAsk | undefined = trade.account && !trade.unavailable ? {
+  const withSize = intent.action === "open" || intent.action === "add" || intent.action === "close";
+  const withBound = intent.action === "open" || intent.action === "add";
+  const optionalPips = (x: string) => x.trim() === "" ? undefined : problemOf("pips", x);
+  const sizeWhy = withSize ? problemOf("size", sizeText, { held: intent.action === "close" ? Number(intent.position.size) : undefined }) : undefined;
+  const boundWhy = withBound ? problemOf("pips", boundText) : undefined;
+  const stopWhy = intent.action !== "close" ? optionalPips(stopText) : undefined;
+  const takeWhy = intent.action !== "close" ? optionalPips(takeText) : undefined;
+  const inputBad = !!(sizeWhy || boundWhy || stopWhy || takeWhy);
+  const size = Number(sizeText), boundPips = Number(boundText);
+  const stopPips = stopText.trim() === "" ? undefined : Number(stopText), takePips = takeText.trim() === "" ? undefined : Number(takeText);
+  const ask: FxOrderAsk | undefined = trade.account && !trade.unavailable && !inputBad ? {
     account: trade.account, pair, action: intent.action,
     ...(intent.action === "open" || intent.action === "add" ? { side, size: String(size), bound_pips: String(boundPips), stop_pips: stopPips === undefined ? null : String(stopPips), take_pips: takePips === undefined ? null : String(takePips) } : {}),
     ...(intent.action === "close" ? { position: intent.position.position, size: String(size), order_type: "MARKET", price: null } : {}),
@@ -655,9 +690,11 @@ function FxOrderTicket({ trade, intent, pair, pip, quote }: { trade: FxTrading; 
     const wait = setTimeout(() => setAgain(n => n + 1), Math.max(0, left));
     return () => clearTimeout(wait);
   }, [plan]);
+  // A plan made for values that are no longer in the fields is not kept.
+  useEffect(() => { if (inputBad) { setPlan(undefined); setRefused(undefined); } }, [inputBad]);
   const failed = (refused ?? plan?.checks ?? []).filter(c => !c.ok);
   const warnings = (plan?.checks ?? []).filter(c => c.ok && c.warning);
-  const canSend = plan && !plan.dry_run_only && failed.length === 0 && !sending;
+  const canSend = plan && !plan.dry_run_only && failed.length === 0 && !sending && !inputBad;
   const send = async () => {
     if (!plan) return;
     const pressedAt = Date.now();
@@ -673,20 +710,21 @@ function FxOrderTicket({ trade, intent, pair, pip, quote }: { trade: FxTrading; 
       else setNote(`送れませんでした: ${e instanceof Error ? e.message : String(e)}`);
     } finally { setSending(false); }
   };
-  const local = intent.action === "open" || intent.action === "add" ? ticketOf({ side, size, boundPips, stopPips, takePips }, quote, pip) : undefined;
-  const pipsOf = (v: string) => { const n = Number(v); return v === "" || !(n > 0) ? undefined : Math.round(n * 10) / 10; };
+  const local = (intent.action === "open" || intent.action === "add") && !inputBad ? ticketOf({ side, size, boundPips, stopPips, takePips }, quote, pip) : undefined;
   const title = intent.action === "open" ? `${pairText(pair)} を${side === "BUY" ? "買う" : "売る"}（成行）`
     : intent.action === "add" ? `${pairText(pair)} を${side === "BUY" ? "買い増す" : "売り増す"}（成行）`
     : intent.action === "close" ? `${pairText(pair)} の${sideText(side)}の建玉を決済する`
     : `${pairText(pair)} の${sideText(side)}の建玉に損切り・利確を付ける`;
   return <Modal title={title} opener={opener.current} close={close}>
     <div className="fx-order-form">
-      {(intent.action === "open" || intent.action === "add" || intent.action === "close") && <label>数量（通貨）<input type="number" min={MIN_SIZE} step={MIN_SIZE} value={size}
-        onChange={e => { const n = Math.round(Number(e.target.value) / MIN_SIZE) * MIN_SIZE; if (n >= MIN_SIZE && (intent.action !== "close" || n <= Number(intent.position.size))) setSize(n); }} /></label>}
-      {(intent.action === "open" || intent.action === "add") && <label>成行の範囲（pips）<input type="number" min={0.1} step={0.1} value={boundPips}
-        onChange={e => { const n = pipsOf(e.target.value); if (n !== undefined) setBoundPips(n); }} /></label>}
-      {intent.action !== "close" && <label>損切り（pips）<input type="number" min={0.1} step={0.1} placeholder="なし" value={stopPips ?? ""} onChange={e => setStopPips(pipsOf(e.target.value))} /></label>}
-      {intent.action !== "close" && <label>利確（pips）<input type="number" min={0.1} step={0.1} placeholder="なし" value={takePips ?? ""} onChange={e => setTakePips(pipsOf(e.target.value))} /></label>}
+      {withSize && <label>数量（通貨）<input type="number" min={MIN_SIZE} step={MIN_SIZE} aria-invalid={sizeWhy ? true : undefined} value={sizeText} onChange={e => setSizeText(e.target.value)} />
+        {sizeWhy && <span role="alert" className="fx-order-problem">{sizeWhy}</span>}</label>}
+      {withBound && <label>成行の範囲（pips）<input type="number" min={0.1} step={0.1} aria-invalid={boundWhy ? true : undefined} value={boundText} onChange={e => setBoundText(e.target.value)} />
+        {boundWhy && <span role="alert" className="fx-order-problem">{boundWhy}</span>}</label>}
+      {intent.action !== "close" && <label>損切り（pips）<input type="number" min={0.1} step={0.1} placeholder="なし" aria-invalid={stopWhy ? true : undefined} value={stopText} onChange={e => setStopText(e.target.value)} />
+        {stopWhy && <span role="alert" className="fx-order-problem">{stopWhy}</span>}</label>}
+      {intent.action !== "close" && <label>利確（pips）<input type="number" min={0.1} step={0.1} placeholder="なし" aria-invalid={takeWhy ? true : undefined} value={takeText} onChange={e => setTakeText(e.target.value)} />
+        {takeWhy && <span role="alert" className="fx-order-problem">{takeWhy}</span>}</label>}
     </div>
     <p className="num muted">いまの BID {quote.bid.toFixed(digits)}・ASK {quote.ask.toFixed(digits)}</p>
     {plan ? <>
@@ -709,7 +747,7 @@ function FxOrderTicket({ trade, intent, pair, pip, quote }: { trade: FxTrading; 
     {warnings.map(c => <p key={c.name} className="fx-down">{c.warning}</p>)}
     {planNote && <p className="muted">{planNote}</p>}
     {plan?.dry_run_only && <p className="muted">実口座の入口がまだ開いていないので、送れません（予行）。</p>}
-    {!ask && <p className="muted">予行です。{trade.accounts.length === 0 ? "GMO の口座がまだ登録されていないので、" : ""}送れません。</p>}
+    {!ask && !inputBad && <p className="muted">予行です。{trade.accounts.length === 0 ? "GMO の口座がまだ登録されていないので、" : ""}送れません。</p>}
     {note && <p role="status">{note}</p>}
     <div className="setup-actions">
       <button className="secondary" onClick={close}>やめる</button>

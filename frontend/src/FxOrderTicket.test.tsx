@@ -1,14 +1,15 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeAll, expect, it, vi } from "vitest";
 import FxOrderButtons, { CLOSED_FOR, DEFAULT_SETTINGS, FxOrderDesk, askOf, closedLately, forLimit, pressText, pressOf, originText, halfOf, ticketOf, useFxTrading } from "./FxOrderTicket";
 import type { FxOrderPlan, FxOrders, FxPositions, FxQuote } from "./api";
 import type { StopBars } from "./fxStopWays";
+import { setLang } from "./i18n";
 
 beforeAll(() => {
   HTMLDialogElement.prototype.showModal ??= function (this: HTMLDialogElement) { this.open = true; };
   HTMLDialogElement.prototype.close ??= function (this: HTMLDialogElement) { this.open = false; };
 });
-afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); localStorage.clear(); });
+afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); localStorage.clear(); setLang("ja"); });
 
 const q: FxQuote = { pair: "USD_JPY", bid: 150.1, ask: 150.104, t: 0 };
 
@@ -106,7 +107,7 @@ it("a refusal that is not a missing entry (a provider not up yet) is shown in it
 });
 
 it("asks the plan for the terms set beforehand on the first press, sends only its plan_id on the second, and a double click sends nothing", async () => {
-  localStorage.setItem("qrp.fx-order.settings", JSON.stringify({ size: 500, boundPips: 2, stopPips: 20 }));
+  localStorage.setItem("qrp.fx-order.settings", JSON.stringify({ size: 100, boundPips: 2, stopPips: 20 }));
   const calls = serve({ positions: positionsAnswer({ positions: [] }) });
   render(<Desk />);
   await ready();
@@ -229,6 +230,12 @@ it("keeps the terms set beforehand in this browser, up to 100 units", async () =
   render(<Desk />);
   fireEvent.click(screen.getByRole("button", { name: "売買設定" }));
   fireEvent.change(await screen.findByLabelText("数量（通貨）"), { target: { value: "300" } });
+  // A value typed is not moved to fit: it stays as typed, with the reason beside it, and the settings cannot be kept while it stands.
+  expect((screen.getByLabelText(/^数量（通貨）/) as HTMLInputElement).value).toBe("300");
+  expect(screen.getByRole("alert").textContent).toBe("300 は受け付けられません。数量は今は100通貨だけです。");
+  expect(screen.getByRole("button", { name: "決める" })).toBeDisabled();
+  fireEvent.change(screen.getByLabelText(/^数量（通貨）/), { target: { value: "100" } });
+  expect(screen.queryByRole("alert")).toBeNull();
   // With no stop and no trailing, nothing reads the bars: no fold of how they are read.
   expect(screen.queryByText("損切りの決め方の中身")).toBeNull();
   fireEvent.change(screen.getByLabelText("損切りの決め方"), { target: { value: "pips" } });
@@ -450,4 +457,135 @@ it("keeps the market-closed reason while an account is there and no price comes"
   }
   render(<NoQuote />);
   await waitFor(() => expect(screen.getByText(/市場が閉まっている間/)).toBeInTheDocument());
+});
+
+// 2026-12-30: a value typed is never moved to fit (a size to 100, pips to 0.1, a count to a whole number); it stays as typed, says why it is not
+// accepted and what is, and nothing is sent or saved while it stands.
+const openSettings = async () => { fireEvent.click(await screen.findByRole("button", { name: "売買設定" })); return await screen.findByRole("heading", { name: "売買設定" }).catch(() => undefined); };
+
+it("keeps a size or pips typed as it was typed, says what is accepted, and does not keep the settings while it stands", async () => {
+  serve({ noEntry: true });
+  render(<Desk />);
+  await openSettings();
+  const size = screen.getByLabelText(/^数量（通貨）/) as HTMLInputElement;
+  fireEvent.change(size, { target: { value: "433" } });
+  expect(size.value).toBe("433");
+  expect(screen.getByRole("alert").textContent).toContain("433 は受け付けられません");
+  expect(screen.getByRole("button", { name: "決める" })).toBeDisabled();
+  fireEvent.change(size, { target: { value: "100" } });
+  const bound = screen.getByLabelText("成行の範囲（pips）") as HTMLInputElement;
+  fireEvent.change(bound, { target: { value: "2.35" } });
+  expect(bound.value).toBe("2.35");
+  expect(screen.getByRole("alert").textContent).toBe("2.35 は受け付けられません。pips は0.1ごとの数で、0より大きい値です。");
+  expect(screen.getByRole("button", { name: "決める" })).toBeDisabled();
+  fireEvent.change(screen.getByLabelText("新規の出し方"), { target: { value: "IFDOCO" } });
+  // The market range is not in use now: its text is not looked at.
+  expect(screen.getByRole("button", { name: "決める" })).toBeEnabled();
+  fireEvent.change(screen.getByLabelText(/^指値の幅/), { target: { value: "0.05" } });
+  expect(screen.getByRole("alert").textContent).toBe("0.05 は受け付けられません。pips は0.1ごとの数で、0以上の値です。");
+  fireEvent.change(screen.getByLabelText(/^指値の幅/), { target: { value: "0.3" } });
+  fireEvent.click(screen.getByRole("button", { name: "決める" }));
+  expect(JSON.parse(localStorage.getItem("qrp.fx-order.settings")!)).toMatchObject({ size: 100, entry: "IFDOCO", limitPips: 0.3 });
+});
+
+it("takes a count of bars only as a whole number in its range, and an empty field that is in use is not accepted", async () => {
+  serve({ noEntry: true });
+  render(<Desk />);
+  await openSettings();
+  fireEvent.change(screen.getByLabelText("損切りの決め方"), { target: { value: "low" } });
+  const bars = screen.getByLabelText(/^直近の本数/) as HTMLInputElement;
+  fireEvent.change(bars, { target: { value: "4.5" } });
+  expect(bars.value).toBe("4.5");
+  expect(screen.getByRole("alert").textContent).toBe("4.5 は受け付けられません。1〜500の整数です。");
+  fireEvent.change(bars, { target: { value: "501" } });
+  expect(screen.getByRole("alert").textContent).toContain("501 は受け付けられません");
+  fireEvent.change(bars, { target: { value: "20" } });
+  fireEvent.change(screen.getByLabelText("損切りの決め方"), { target: { value: "pips" } });
+  expect(screen.getByRole("alert").textContent).toBe("値を入れてください。");
+  expect(screen.getByRole("button", { name: "決める" })).toBeDisabled();
+});
+
+it("shows a saved value that is not accepted as it was saved, and sends nothing until it is corrected", async () => {
+  localStorage.setItem("qrp.fx-order.settings", JSON.stringify({ size: 250, boundPips: 2.35, stopWay: "pips", stopPips: 20.07 }));
+  const calls = serve({ positions: positionsAnswer({ positions: [] }) });
+  render(<Desk />);
+  await waitFor(() => expect(calls.some(c => c.url.startsWith("/api/fx/positions"))).toBe(true));
+  fireEvent.click(await screen.findByRole("button", { name: "新規買い" }));
+  const said = (await screen.findAllByRole("alert")).map(a => a.textContent).join("\n");
+  expect(said).toContain("数量: 250 は受け付けられません");
+  expect(said).toContain("成行の範囲: 2.35 は受け付けられません");
+  expect(said).toContain("損切り（pips）: 20.07 は受け付けられません");
+  expect(calls.some(c => c.body?.dry_run)).toBe(false);
+  expect(screen.getByRole("button", { name: "買いを実行" })).toBeDisabled();
+  fireEvent.click(screen.getByRole("button", { name: "取消" }));
+  await openSettings();
+  expect((screen.getByLabelText(/^数量（通貨）/) as HTMLInputElement).value).toBe("250");
+  expect((screen.getByLabelText("成行の範囲（pips）") as HTMLInputElement).value).toBe("2.35");
+  expect(screen.getByRole("button", { name: "決める" })).toBeDisabled();
+});
+
+it("does not shorten a close to the position: a size set larger than the position is not sent, and the press says why", async () => {
+  const small = positionsAnswer().positions[1];
+  const set = { ...DEFAULT_SETTINGS, size: 100 };
+  const half = { ...small, position: "9001", side: "BUY" as const, size: "50" };
+  expect(askOf("a3", "USD_JPY", "SELL", set, positionsAnswer({ positions: [half] }))).toBeUndefined();
+  expect(askOf("a3", "USD_JPY", "SELL", set, positionsAnswer({ positions: [{ ...half, size: "100" }] }))).toMatchObject({ action: "close", size: "100" });
+  const calls = serve({ positions: positionsAnswer({ positions: [half] }) });
+  render(<Desk />);
+  fireEvent.click(await screen.findByRole("button", { name: "決済(売り)" }));
+  expect((await screen.findByRole("alert")).textContent).toBe("売買設定の数量（100通貨）が、決済する建玉（50通貨）より大きいので、送りません。建玉の行の「全部決済」か「半分決済」で決済してください。");
+  expect(calls.some(c => c.body?.dry_run)).toBe(false);
+  expect(screen.getByRole("button", { name: "売りを実行" })).toBeDisabled();
+});
+
+it("in the window of one order, keeps what was typed, says what is accepted and does not send while it stands", async () => {
+  const calls = serve({});
+  render(<Desk />);
+  const table = await screen.findByRole("table", { name: "建玉" });
+  fireEvent.click(within(within(table).getAllByRole("row")[1]).getByRole("button", { name: "半分決済" }));
+  const size = await screen.findByLabelText(/^数量（通貨）/) as HTMLInputElement;
+  await waitFor(() => expect(calls.some(c => c.body?.dry_run && c.body.action === "close")).toBe(true));
+  const asked = calls.filter(c => c.body?.dry_run).length;
+  fireEvent.change(size, { target: { value: "150" } });
+  expect(size.value).toBe("150");
+  expect(screen.getByRole("alert").textContent).toBe("150 は受け付けられません。決済できる数量は、建玉の300通貨までで、100通貨ごとの数です。");
+  expect(screen.getByRole("button", { name: "送る" })).toBeDisabled();
+  await new Promise(r => setTimeout(r, 600));
+  expect(calls.filter(c => c.body?.dry_run).length).toBe(asked);
+  fireEvent.change(size, { target: { value: "200" } });
+  await waitFor(() => expect(calls.filter(c => c.body?.dry_run).at(-1)?.body).toMatchObject({ action: "close", size: "200" }));
+  await waitFor(() => expect(screen.getByRole("button", { name: "送る" })).toBeEnabled());
+});
+
+it("says what is not accepted in English too, in the same form, with no Japanese in the sentences", async () => {
+  setLang("en");
+  localStorage.setItem("qrp.fx-order.settings", JSON.stringify({ size: 100, boundPips: 2.35 }));
+  const calls = serve({ positions: positionsAnswer({ positions: [{ ...positionsAnswer().positions[1], size: "50" }] }) });
+  render(<Desk />);
+  await waitFor(() => expect(calls.some(c => c.url.startsWith("/api/fx/positions"))).toBe(true));
+  fireEvent.click(await screen.findByRole("button", { name: /決済\(売り\)|売り/ }));
+  expect((await screen.findByRole("alert")).textContent).toBe("The order settings hold values that are not accepted (Market range: 2.35 is not accepted. Pips go in steps of 0.1, and must be above 0.). Nothing is sent until they are corrected in the order settings.");
+  fireEvent.click(screen.getByRole("button", { name: "取消" }));
+  fireEvent.click(screen.getByRole("button", { name: "売買設定" }));
+  fireEvent.change(screen.getByLabelText(/^数量（通貨）/), { target: { value: "433" } });
+  const texts = ["433 is not accepted. For now the size is 100 units only."];
+  expect(screen.getAllByRole("alert").map(a => a.textContent)).toEqual(expect.arrayContaining(texts));
+  for (const a of screen.getAllByRole("alert")) expect(a.textContent).not.toMatch(/[\u3040-\u30fa\u30fc-\u30ff\u3400-\u9fff]/);
+});
+
+it("says beside the fields that a width worked out by a rule is rounded to 0.1 pips, in both languages, and not for a plain pips stop", async () => {
+  localStorage.setItem("qrp.fx-order.settings", JSON.stringify({ size: 100, boundPips: 2, stopWay: "low", stopBars: 3, stopBuffer: 1 }));
+  serve({});
+  render(<Desk />);
+  fireEvent.click(await screen.findByRole("button", { name: "売買設定" }));
+  expect(screen.getAllByRole("note").map(n => n.textContent).join("|")).toContain("損切りの幅（直近の安値・高値、ATR、IFDOCO の指値から測り直した損切り）は、損が規則より大きくならない側です");
+  fireEvent.change(screen.getByLabelText("損切りの決め方"), { target: { value: "pips" } });
+  expect(screen.queryAllByRole("note").map(n => n.textContent).join("|")).not.toContain("切り下げ");
+  fireEvent.change(screen.getByLabelText("損切りの決め方"), { target: { value: "low" } });
+  cleanup();
+  setLang("en");
+  render(<Desk />);
+  fireEvent.click(await screen.findByRole("button", { name: "売買設定" }));
+  const en = screen.getAllByRole("note").map(n => n.textContent).join("|");
+  expect(en).toContain("is rounded down so that the loss is never larger than the rule says");
 });

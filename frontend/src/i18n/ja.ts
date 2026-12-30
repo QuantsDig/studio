@@ -1,4 +1,5 @@
 import { jaFx } from "./ja.fx";
+import { jaOrder } from "./ja.order";
 
 /**
  * The screen's words, in Japanese: the source of the words (docs/i18n/README.md). One flat object, `key → text`; a key is `place.meaning`
@@ -3205,6 +3206,7 @@ export const ja = {
   "curve.lost": "負け",
   // 為替・暗号資産の画面の続き(ja.fx.ts: 辞書を領域ごとのファイルに分け、同じ末尾への追記でぶつからないようにする)
   ...jaFx,
+  ...jaOrder,
   "ind.sma.help": "終値の単純移動平均。",
   "ind.sma2.name": "SMA（2本目）",
   "ind.sma2.help": "2本目の単純移動平均（長短の交差を見るとき）。",
@@ -3348,6 +3350,7 @@ export const ja = {
   "fxam.size": "1回に建てる数量（通貨）",
   "fxam.sizeExample": "例 1000",
   "fxam.cross": "指値を今の値から越えて置く幅（pips）",
+  "fxam.crossEmpty": "この欄が空です。値（0.3 など）を入れてください。空のままでは印を付けません。",
   "fxam.guard": "保険の損切り（pips、任意）",
   "fxam.guardUnused": "規則に損切りがあるので使いません",
   "fxam.guardEmpty": "空なら付けません",
