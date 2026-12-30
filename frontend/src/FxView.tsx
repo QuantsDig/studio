@@ -16,6 +16,7 @@ import { useLives } from "./fxStream";
 import { holdOverscroll, releaseOverscroll } from "./chartWindow";
 import { LabelRoom } from "./chartLabels";
 import { AutoCell, unmarkFacts } from "./FxAutoMark";
+import { UnsettledBand, UnsettledContext, UnsettledRow, unsettledFor, useUnsettled, useUnsettledList } from "./FxUnsettled";
 import { useScreenHandle } from "./screenBridge";
 import { offerFxTrading } from "./fxAiSeat";
 import { fxBarsView, jstMinute } from "./screenView";
@@ -253,7 +254,9 @@ export default function FxView() {
   waiting.current = making;
   // Under the chart, as the crypto screen's: shown above it, the note would push the chart down by its own height when it appears.
   const lostNote = liveState.lost ? <p role="status" className="muted fx-view-note">{t("fxv.lost")}</p> : null;
-  return <section className="fx-view">
+  // Entries whose result is not known, for the accounts the bindings order for: said over the screen and in the row of the binding.
+  const unsettled = useUnsettled(watch);
+  return <UnsettledContext.Provider value={unsettled}><section className="fx-view">
     {/* The title, its line and the layout on one row, so the chart starts higher. */}
     <div className="fx-view-head">
       <h1>{t("fxv.title")}</h1>
@@ -264,6 +267,7 @@ export default function FxView() {
         <button type="button" aria-pressed={layout === "grid"} onClick={() => pickLayout("grid")}>{t("fxv.layout.grid")}</button>
       </div>}
     </div>
+    <UnsettledBand pairText={pairText} />
     {error && <p role="alert">{error}</p>}
     {!rows && !error && <p className="muted">{t("fxv.loading")}</p>}
     {making && <p role="status" className="fx-view-none">{t("fxv.making")}</p>}
@@ -299,7 +303,7 @@ export default function FxView() {
         {lostNote}
       </div>
     </div>}
-  </section>;
+  </section></UnsettledContext.Provider>;
 }
 
 type Timing = { server: number; total: number; bars: number; draw?: number; /** Bars drawn (not read). */ shown?: number; /** Working out the lines laid over (ms). */ calc?: number };
@@ -1762,11 +1766,12 @@ function SignalPanel({ pair, chosen, bindings, names, busy, bind, show, marked, 
   const both = held.some(h => h.side === "long") && held.some(h => h.side === "short");
   // The public demo refuses the marks that order by themselves (runtime.md 1.6.3).
   const publicDemo = usePublicDemo();
+  const unsettled = useUnsettledList();
   return <div className="fx-signal">
     {bindings.length > 0 && <p className="muted fx-view-note">{t("fxs.bound.note", { n: bindings.length, max: MAX_BOUND })}</p>}
     {bindings.length > 0 && <div className="table-scroll"><table className="qql-table fx-signal-bound" aria-label={t("fxs.bound.aria")}>
       <thead><tr><th>{t("fxs.th.strategy")}</th><th>{t("fxs.th.signal")}</th><th>{t("fxs.th.last")}</th><th>{t("fxs.th.orders")}</th><th></th></tr></thead>
-      <tbody>{bindings.map(b => <tr key={b.strategy.id} aria-current={b === mine ? "true" : undefined}>
+      <tbody>{bindings.map(b => { const open = unsettledFor(unsettled, pair, b.strategy.id); return <Fragment key={b.strategy.id}><tr aria-current={b === mine ? "true" : undefined}>
         <td>{t("fxs.nameVersion", { name: nameOf(names, b.strategy.id), id: b.strategy.id, version: b.strategy.version })}</td>
         <td><button type="button" className={b.signal ? undefined : "secondary"} aria-pressed={b.signal} aria-label={t("fxs.signal.aria", { name: nameOf(names, b.strategy.id) })} disabled={busy || Boolean(b.auto)} title={b.auto ? markedNote() : undefined} onClick={() => bind(b.strategy.id, b.strategy.version, !b.signal)}>{b.signal ? t("fxs.on") : t("fxs.off")}</button></td>
         <td className="num">{b.error ? t("fxs.stopped") : watchText([b])}</td>
@@ -1775,7 +1780,7 @@ function SignalPanel({ pair, chosen, bindings, names, busy, bind, show, marked, 
           {b !== mine && <button type="button" className="link-button" onClick={() => show(b.strategy.id)}>{t("fxs.show")}</button>}
           <button type="button" className="link-button" aria-label={t("fxs.unbind.aria", { name: nameOf(names, b.strategy.id) })} disabled={busy || Boolean(b.auto)} title={b.auto ? markedNote() : undefined} onClick={() => bind(b.strategy.id, null, false)}>{t("fxs.unbind")}</button>
         </td>
-      </tr>)}</tbody>
+      </tr>{open && <UnsettledRow unsettled={open} columns={5} />}</Fragment>; })}</tbody>
     </table></div>}
     {bindings.some(b => b.auto) && <p className="muted fx-view-note">{markedNote()}</p>}
     {both && <p className="muted fx-view-note" role="status">

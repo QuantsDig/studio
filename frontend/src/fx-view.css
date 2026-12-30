@@ -36,6 +36,12 @@
 .fx-signal button[aria-pressed="true"] { background: var(--primary); color: var(--on-primary); border-color: transparent; }
 .fx-signal-calls summary { cursor: pointer; }
 .fx-signal-bound tr[aria-current="true"] td:first-child { font-weight: 600; }
+/* An entry whose result is not known: the note is a row of the table of bindings and stays inside the screen's width, though the table scrolls (sideways) on a phone. */
+.fx-unsettled-row td { padding-top: 0; }
+.fx-unsettled-note { margin: 0; font-size: .85rem; position: sticky; left: 0; width: min(100%, calc(100vw - 2.5rem)); white-space: normal; overflow-wrap: anywhere; border-left: 3px solid var(--border); padding-left: .6rem; }
+.fx-unsettled-note-held { font-weight: 600; border-left-color: var(--warn-text); }
+/* The line over the screen while a position the ledger does not hold may be an entry's fill: no button to close it. */
+.fx-unsettled-band { margin: 0 0 .6rem; padding: .6rem .9rem; border-radius: var(--radius); background: var(--warn-bg); color: var(--warn-text); }
 .fx-signal-acts { display: flex; gap: .75rem; white-space: nowrap; }
 @media (pointer: coarse) { .fx-signal button { min-height: 44px; } }
 

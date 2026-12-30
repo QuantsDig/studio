@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import FxView, { MarkKey, fxSecondBarsNote, clampSpan, paramFrom, secondsEnd, zoomAtLatest } from "./FxView";
 import { DAY, MINI_LEAST, MINUTE, faintOf, midOf, miniSpan, spreadFaint, type Kept } from "./fxViewLogic";
@@ -7,7 +7,7 @@ import { ShowcaseContext, SyntheticContext } from "./showcase";
 import { setLang } from "./i18n";
 import { rawKeysIn } from "./i18n/rawKeys";
 
-afterEach(() => { vi.unstubAllGlobals(); localStorage.clear(); ticksHeld = null; setLang("ja"); });
+afterEach(() => { vi.unstubAllGlobals(); localStorage.clear(); ticksHeld = null; autoStanding = undefined; setLang("ja"); });
 
 const end = Date.UTC(2026, 10, 24, 22, 0);
 const pairs = [
@@ -40,6 +40,8 @@ const shapesAnswer = {
   points_truncated: false,
 };
 
+/** The rows of `standing` that `GET /api/fx/auto` answers (none when unset), for the tests of the entries whose result is not known. */
+let autoStanding: unknown[] | undefined;
 /** Bars the Service joins after the last minute taken in (from the live rates), for the test that reads them apart. */
 let liveBarsJoined: number[] = [];
 /** The bars' times in place of the three daily ones, for the test that pans across a gap. */
@@ -81,6 +83,7 @@ function serve(bound: Record<string, unknown> = {}, quotes?: { pair: string; bid
     const json = (v: unknown) => new Response(JSON.stringify(v), { status: 200, headers: { "content-type": "application/json" } });
     const watched = () => json({ pairs: Object.fromEntries(Object.entries(watch).map(([pair, row]) => [pair, { bindings: row }])) });
     if (url === "/api/fx/watch") return watched();
+    if (url.startsWith("/api/fx/auto?")) { asked.push(`auto ${decodeURIComponent(url.split("account=")[1])}`); return json({ account: "a1", day: "2026-11-24", standing: autoStanding ?? [] }); }
     if (url.startsWith("/api/fx/positions") && positionsAnswer) return json(positionsAnswer);
     if (url.startsWith("/api/fx/ticks/held/")) return json({ pair: url.split("/")[5], held: ticksHeld && { ...ticksHeld, days: 1 }, widths: [1, 5, 15, 30] });
     if (url.startsWith("/api/fx/ticks/bars/")) {
@@ -1544,4 +1547,59 @@ it("brings an opened mark key back opened after the chart has been to the past",
   expect(container.querySelector("details")).toBeNull();
   rerender(<MarkKey {...none} live />);
   expect(details().open).toBe(true);
+});
+
+// An entry whose result is not known (design 2026-12-30-unsettled-screen): the note is in the binding's row, and a position the ledger does not hold is also said over the screen.
+const markedS50 = { strategy: { id: "s50", version: 1 }, signal: true, since: end - DAY, changed: end - DAY, checked: end, last_bar: end - 300_000, error: null, calls: [], total_calls: 0, auto: { account: "a1", size: "100", cross_pips: "0.3", marked_at: end } };
+const unsettledRow = (extra: Record<string, unknown>) => ({ plan_id: "p1", pair: "USD_JPY", strategy: { id: "s50", version: 1 }, stands: "UNSETTLED", step: { state: "UNKNOWN", sent_at: Date.now() - 4 * 60_000 }, ...extra });
+
+it("says an entry with no known result in the binding's row, and over the screen when a position of the broker is in no line of the ledger", async () => {
+  autoStanding = [unsettledRow({ held_unlisted: true, checked_at: Date.now() - 20_000 })];
+  const asked = serve({ USD_JPY: markedS50 });
+  render(<FxView />);
+  const band = await screen.findByRole("alert");
+  expect(band.textContent).toContain("取引先の画面で建玉を確かめてください");
+  expect(band.textContent).toContain("USD/JPY");
+  expect(asked).toContain("auto a1");
+  const note = await waitFor(() => { const n = document.querySelector("tr.fx-unsettled-row"); expect(n).not.toBeNull(); return n!; });
+  expect(note.textContent).toMatch(/規則の損切りと手じまいは出ません.*送ってから4分。\d{2}:\d{2}に確認。/);
+  await waitFor(() => expect(screen.getByRole("alert").textContent).toContain("EMAの交差（s50 版1）"));
+});
+
+it("says an entry with no known result in the row only, for 'none found' and 'not read yet', and nothing for an older Service", async () => {
+  autoStanding = [unsettledRow({ held_unlisted: false, checked_at: Date.now() })];
+  serve({ USD_JPY: markedS50 });
+  const first = render(<FxView />);
+  const note = await waitFor(() => { const n = document.querySelector("tr.fx-unsettled-row"); expect(n).not.toBeNull(); return n!; });
+  expect(note.textContent).toContain("取引先に、その注文の約定かもしれない建玉は見つかっていません");
+  expect(screen.queryByRole("alert")).toBeNull();
+  first.unmount();
+  autoStanding = [unsettledRow({ held_unlisted: null, checked_at: null })];
+  serve({ USD_JPY: markedS50 });
+  const second = render(<FxView />);
+  await waitFor(() => expect(document.querySelector("tr.fx-unsettled-row")?.textContent).toContain("確認中です"));
+  expect(screen.queryByRole("alert")).toBeNull();
+  second.unmount();
+  autoStanding = [unsettledRow({})];
+  serve({ USD_JPY: markedS50 });
+  render(<FxView />);
+  await screen.findByRole("table", { name: "このペアに結び付けているStrategy" });
+  expect(document.querySelector("tr.fx-unsettled-row")).toBeNull();
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+
+it("writes the note and the line in English, and reads no account while no binding is marked", async () => {
+  setLang("en");
+  autoStanding = [unsettledRow({ held_unlisted: true, checked_at: Date.now() })];
+  const asked = serve({ USD_JPY: { ...markedS50, auto: undefined } });
+  render(<FxView />);
+  await screen.findByRole("table", { name: "Strategies bound to this pair" });
+  expect(asked.some(a => a.startsWith("auto "))).toBe(false);
+  expect(document.querySelector("tr.fx-unsettled-row")).toBeNull();
+  cleanup();
+  const asked2 = serve({ USD_JPY: markedS50 });
+  render(<FxView />);
+  expect((await screen.findByRole("alert")).textContent).toContain("Check the position on the broker's own screen.");
+  expect(asked2).toContain("auto a1");
+  expect(screen.getByRole("alert").textContent).not.toMatch(/[\u3040-\u30fa\u30fc-\u30ff\u3400-\u9fff]/);
 });
