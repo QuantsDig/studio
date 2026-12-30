@@ -4,6 +4,7 @@ import FxOrderButtons, { CLOSED_FOR, DEFAULT_SETTINGS, FxOrderDesk, askOf, close
 import type { FxOrderPlan, FxOrders, FxPositions, FxQuote } from "./api";
 import type { StopBars } from "./fxStopWays";
 import { setLang } from "./i18n";
+import { problemOf } from "./fxOrderInput";
 
 beforeAll(() => {
   HTMLDialogElement.prototype.showModal ??= function (this: HTMLDialogElement) { this.open = true; };
@@ -32,7 +33,7 @@ const positionsAnswer = (over: Partial<FxPositions> = {}): FxPositions => ({
     { position: "8813", pair: "USD_JPY", side: "BUY", size: "100", avg_price: "150.050", opened_at: 0, unrealized_pnl: "5", unrealized_pips: "0.5", protect: null, origin: "outside" },
   ],
   balance: { cash: "10000", available: "9382", margin: "618", margin_ratio: "16.1" },
-  limits: { size_max: "100", daily_count: { used: 3, limit: 20 }, daily_loss_jpy: { used: "0", limit: "1000" }, new_orders_open: true },
+  limits: { size_unit: "100", daily_count: { used: 3, limit: 20 }, daily_loss_jpy: { used: "0", limit: "1000" }, new_orders_open: true },
   as_of: Date.now(), ...over,
 });
 const ordersAnswer = (over: Partial<FxOrders> = {}): FxOrders => ({ plans: [], outside: [], fills: [], as_of: Date.now(), ...over });
@@ -67,9 +68,12 @@ it("prices a buy at the ASK and a sell at the BID, with the stop and take on the
   expect(sell.bound).toBeCloseTo(150.07, 6);
   expect(sell.stop).toBeCloseTo(150.3, 6);
   expect(ticketOf({ side: "BUY", size: 100, boundPips: 3 }, { ...q, pair: "EUR_USD" }, 0.0001).margin).toBeUndefined();
-  expect([50, 100, 200, 300, 1000].map(halfOf)).toEqual([0, 0, 100, 100, 500]);
+  expect([50, 100, 200, 300, 1000].map(n => halfOf(n, 100))).toEqual([0, 0, 100, 100, 500]);
+  // No unit read: no half is made up (1 would give 150 of 300).
+  expect([halfOf(300), halfOf(300, undefined)]).toEqual([0, 0]);
   // 半分決済 only when the part is exactly half; else the button says the size it closes (the size itself is not changed).
-  expect([200, 300, 1000, 400, 500].map(partLabel)).toEqual(["半分決済", "100通貨を決済", "半分決済", "半分決済", "200通貨を決済"]);
+  expect([200, 300, 1000, 400, 500].map(n => partLabel(n, 100))).toEqual(["半分決済", "100通貨を決済", "半分決済", "半分決済", "200通貨を決済"]);
+  expect([300, 301].map(n => partLabel(n, 1))).toEqual(["半分決済", "150通貨を決済"]);
 });
 
 const ready = async () => { await screen.findAllByText(/建玉はありません/); };
@@ -223,18 +227,20 @@ it("closes the other side's position on an account that does not hedge, and open
   const held = positionsAnswer();
   expect(askOf("a3", "USD_JPY", "SELL", set, held)).toEqual({ account: "a3", pair: "USD_JPY", action: "close", position: "8812", size: "100", order_type: "MARKET", price: null });
   expect(askOf("a3", "USD_JPY", "BUY", set, held)).toMatchObject({ action: "add", side: "BUY", size: "100" });
-  expect(askOf("a3", "USD_JPY", "SELL", set, positionsAnswer({ limits: { size_max: "100", hedging: true, new_orders_open: true } }))).toMatchObject({ action: "open", side: "SELL" });
+  expect(askOf("a3", "USD_JPY", "SELL", set, positionsAnswer({ limits: { size_unit: "100", hedging: true, new_orders_open: true } }))).toMatchObject({ action: "open", side: "SELL" });
   expect(askOf("a3", "EUR_USD", "SELL", set, held)).toMatchObject({ action: "open", side: "SELL", stop_pips: null });
 });
 
-it("keeps the terms set beforehand in this browser, up to 100 units", async () => {
+it("keeps the terms set beforehand in this browser, with no size limit of its own: only the connection's unit is checked, and only where it is said", async () => {
   serve({ noEntry: true });
   render(<Desk />);
   fireEvent.click(screen.getByRole("button", { name: "売買設定" }));
+  // The connection says nothing (no positions read): a size of 300 is kept as typed and accepted; only a non-whole number is not.
   fireEvent.change(await screen.findByLabelText("数量（通貨）"), { target: { value: "300" } });
-  // A value typed is not moved to fit: it stays as typed, with the reason beside it, and the settings cannot be kept while it stands.
   expect((screen.getByLabelText(/^数量（通貨）/) as HTMLInputElement).value).toBe("300");
-  expect(screen.getByRole("alert").textContent).toBe("300 は受け付けられません。数量は今は100通貨だけです。");
+  expect(screen.queryByRole("alert")).toBeNull();
+  fireEvent.change(screen.getByLabelText(/^数量（通貨）/), { target: { value: "150.5" } });
+  expect(screen.getByRole("alert").textContent).toBe("150.5 は受け付けられません。数量は1以上の整数（通貨）です。");
   expect(screen.getByRole("button", { name: "決める" })).toBeDisabled();
   fireEvent.change(screen.getByLabelText(/^数量（通貨）/), { target: { value: "100" } });
   expect(screen.queryByRole("alert")).toBeNull();
@@ -285,7 +291,7 @@ it("says the margin ratio only while some margin is held (none is sent with no p
 });
 
 it("closes new orders and adds when the day's limits say so (closing still open)", async () => {
-  serve({ positions: positionsAnswer({ limits: { size_max: "100", daily_count: { used: 20, limit: 20 }, daily_loss_jpy: { used: "1000", limit: "1000" }, new_orders_open: false } }) });
+  serve({ positions: positionsAnswer({ limits: { size_unit: "100", daily_count: { used: 20, limit: 20 }, daily_loss_jpy: { used: "1000", limit: "1000" }, new_orders_open: false } }) });
   render(<Desk />);
   await screen.findByRole("table", { name: "建玉" });
   // The buy button says what it does with the buy held (an add), the sell button that it closes it.
@@ -295,7 +301,7 @@ it("closes new orders and adds when the day's limits say so (closing still open)
 });
 
 it("says under the buttons why neither can be pressed, not in a title a phone does not show", async () => {
-  serve({ positions: positionsAnswer({ positions: [], limits: { size_max: "100", new_orders_open: false } }) });
+  serve({ positions: positionsAnswer({ positions: [], limits: { size_unit: "100", new_orders_open: false } }) });
   render(<Desk />);
   await screen.findByRole("table", { name: "建玉" }).catch(() => undefined);
   const note = await screen.findByText(/新規の注文は出せません/);
@@ -356,7 +362,7 @@ it("says before the press what a side does with the positions held: close the ot
   expect(pressText("USD_JPY", "SELL", held)).toBe("決済(売り)");
   expect(pressText("USD_JPY", "BUY", held)).toBe("買い増し");
   expect(pressText("EUR_USD", "SELL", held)).toBe("新規売り");
-  expect(pressText("USD_JPY", "SELL", positionsAnswer({ limits: { size_max: "100", hedging: true, new_orders_open: true } }))).toBe("新規売り");
+  expect(pressText("USD_JPY", "SELL", positionsAnswer({ limits: { size_unit: "100", hedging: true, new_orders_open: true } }))).toBe("新規売り");
   expect(pressText("USD_JPY", "SELL", undefined)).toBe("売り");
 });
 
@@ -421,7 +427,7 @@ it("reads the day's orders again when a position is gone since the last read", a
 it("tells a position of a Strategy marked 自動 apart, offers closing it all only, and never adds to it or closes it from a side's press", async () => {
   const auto = { position: "9001", pair: "USD_JPY", side: "SELL" as const, size: "1000", avg_price: "150.200", opened_at: 1, unrealized_pnl: "30", unrealized_pips: "0.3",
     protect: { stop_price: "150.400", take_price: null, size: "1000", client_ids: ["a1"], covered: true }, origin: "auto" as const, strategy: { id: "s47", version: 4 } };
-  const positions = positionsAnswer({ positions: [auto], limits: { size_max: "100", new_orders_open: true, hedging: false } });
+  const positions = positionsAnswer({ positions: [auto], limits: { size_unit: "100", new_orders_open: true, hedging: false } });
   serve({ positions, orders: ordersAnswer({ fills: [{ fill_id: "f1", at: Date.now(), pair: "USD_JPY", side: "SELL", position_effect: "OPEN", size: "1000", price: "150.200", fee: "0", realized_pnl: null, origin: "auto", strategy: { id: "s47", version: 4 } }] }) });
   render(<Desk />);
   const table = await screen.findByRole("table", { name: "建玉" });
@@ -466,13 +472,13 @@ it("keeps the market-closed reason while an account is there and no price comes"
 const openSettings = async () => { fireEvent.click(await screen.findByRole("button", { name: "売買設定" })); return await screen.findByRole("heading", { name: "売買設定" }).catch(() => undefined); };
 
 it("keeps a size or pips typed as it was typed, says what is accepted, and does not keep the settings while it stands", async () => {
-  serve({ noEntry: true });
+  serve({});
   render(<Desk />);
   await openSettings();
   const size = screen.getByLabelText(/^数量（通貨）/) as HTMLInputElement;
   fireEvent.change(size, { target: { value: "433" } });
   expect(size.value).toBe("433");
-  expect(screen.getByRole("alert").textContent).toContain("433 は受け付けられません");
+  await waitFor(() => expect(screen.getByRole("alert").textContent).toBe("433 は受け付けられません。数量は100通貨の倍数です（接続先の単位）。"));
   expect(screen.getByRole("button", { name: "決める" })).toBeDisabled();
   fireEvent.change(size, { target: { value: "100" } });
   const bound = screen.getByLabelText("成行の範囲（pips）") as HTMLInputElement;
@@ -560,7 +566,9 @@ it("in the window of one order, keeps what was typed, says what is accepted and 
   const asked = calls.filter(c => c.body?.dry_run).length;
   fireEvent.change(size, { target: { value: "150" } });
   expect(size.value).toBe("150");
-  expect(screen.getByRole("alert").textContent).toBe("150 は受け付けられません。決済できる数量は、建玉の300通貨までで、100通貨ごとの数です。");
+  expect(screen.getByRole("alert").textContent).toBe("150 は受け付けられません。数量は100通貨の倍数です（接続先の単位）。");
+  fireEvent.change(size, { target: { value: "400" } });
+  expect(screen.getByRole("alert").textContent).toBe("400 は受け付けられません。決済できる数量は、建玉の300通貨までです。");
   expect(screen.getByRole("button", { name: "送る" })).toBeDisabled();
   await new Promise(r => setTimeout(r, 600));
   expect(calls.filter(c => c.body?.dry_run).length).toBe(asked);
@@ -580,7 +588,7 @@ it("says what is not accepted in English too, in the same form, with no Japanese
   fireEvent.click(screen.getByRole("button", { name: "取消" }));
   fireEvent.click(screen.getByRole("button", { name: "売買設定" }));
   fireEvent.change(screen.getByLabelText(/^数量（通貨）/), { target: { value: "433" } });
-  const texts = ["433 is not accepted. For now the size is 100 units only."];
+  const texts = ["433 is not accepted. The size is a multiple of 100 units (the connection's unit)."];
   expect(screen.getAllByRole("alert").map(a => a.textContent)).toEqual(expect.arrayContaining(texts));
   for (const a of screen.getAllByRole("alert")) expect(a.textContent).not.toMatch(/[\u3040-\u30fa\u30fc-\u30ff\u3400-\u9fff]/);
 });
@@ -600,4 +608,116 @@ it("says beside the fields that a width worked out by a rule is rounded to 0.1 p
   fireEvent.click(await screen.findByRole("button", { name: "売買設定" }));
   const en = screen.getAllByRole("note").map(n => n.textContent).join("|");
   expect(en).toContain("is rounded down so that the loss is never larger than the rule says");
+});
+
+// No size limit of its own: a size the connection's unit allows goes as typed, in the strip, the window and the order (not 100).
+it("sends the size as typed with no limit of the screen's own (250 units from the buttons, 1,000 from the window), and the window shows the size that is sent", async () => {
+  localStorage.setItem("qrp.fx-order.settings", JSON.stringify({ size: 250, boundPips: 3 }));
+  const calls = serve({ positions: positionsAnswer({ positions: [], limits: { size_unit: "10", new_orders_open: true } }), plan: () => [200, planAnswer({ steps: [{ n: 1, kind: "MARKET", position_effect: "OPEN", side: "BUY", size: "250", bound: "150.134", when: "NOW", text: "成行で 250 通貨を買う(150.134 まで)" }] })] });
+  render(<Desk />);
+  await ready();
+  fireEvent.click(screen.getByRole("button", { name: "新規買い" }));
+  await waitFor(() => expect(calls.filter(c => c.body?.dry_run).at(-1)?.body).toMatchObject({ action: "open", side: "BUY", size: "250" }));
+  expect(await screen.findByText(/成行で 250 通貨を買う/)).toBeTruthy();
+  await new Promise(r => setTimeout(r, 350));
+  fireEvent.click(screen.getByRole("button", { name: "新規買いを実行" }));
+  await waitFor(() => expect(calls.some(c => c.method === "POST" && !c.body?.dry_run)).toBe(true));
+  // What is sent is the plan that was asked for and shown (plan_id of the dry run whose body held size 250): one plan, no other size.
+  expect(calls.filter(c => c.method === "POST" && !c.body?.dry_run)[0].body).toMatchObject({ plan_id: "p1" });
+  expect(new Set(calls.filter(c => c.body?.dry_run).map(c => c.body!.size))).toEqual(new Set(["250"]));
+});
+
+it("a connection that says a unit of 100 refuses 250 on the screen before anything is asked; a refusal of the connection is shown as it comes and not sent again", async () => {
+  localStorage.setItem("qrp.fx-order.settings", JSON.stringify({ size: 250, boundPips: 3 }));
+  const calls = serve({ positions: positionsAnswer({ positions: [], limits: { size_unit: "100", new_orders_open: true } }) });
+  render(<Desk />);
+  await ready();
+  fireEvent.click(screen.getByRole("button", { name: "新規買い" }));
+  expect((await screen.findByRole("alert")).textContent).toContain("250 は受け付けられません。数量は100通貨の倍数です（接続先の単位）。");
+  expect(calls.some(c => c.body?.dry_run)).toBe(false);
+  cleanup();
+  localStorage.setItem("qrp.fx-order.settings", JSON.stringify({ size: 200, boundPips: 3 }));
+  const refused = serve({ positions: positionsAnswer({ positions: [], limits: { size_unit: "10", new_orders_open: true } }), plan: () => [409, { error: { code: "FX_ORDER_REFUSED", message: "数量は100通貨の倍数です" }, checks: [{ name: "unit", ok: false, message: "数量は100通貨の倍数です" }] }] });
+  render(<Desk />);
+  await ready();
+  fireEvent.click(screen.getByRole("button", { name: "新規買い" }));
+  expect(await screen.findByText(/数量は100通貨の倍数です/)).toBeTruthy();
+  await new Promise(r => setTimeout(r, 400));
+  expect(refused.filter(c => c.body?.dry_run).length).toBe(1);
+  expect(refused.some(c => c.method === "POST" && !c.body?.dry_run)).toBe(false);
+});
+
+it("in the window of an add, a size of 1,000 is kept as typed, asked as 1000, shown as 1000 and sent as 1000", async () => {
+  const calls = serve({ plan: () => [200, planAnswer({ steps: [{ n: 1, kind: "MARKET", position_effect: "OPEN", side: "BUY", size: "1000", bound: "150.134", when: "NOW", text: "成行で 1000 通貨を買う(150.134 まで)" }] })] });
+  render(<Desk />);
+  const table = await screen.findByRole("table", { name: "建玉" });
+  fireEvent.click(within(within(table).getAllByRole("row")[1]).getByRole("button", { name: "買い増し" }));
+  const size = await screen.findByLabelText(/^数量（通貨）/) as HTMLInputElement;
+  fireEvent.change(size, { target: { value: "1000" } });
+  expect(size.value).toBe("1000");
+  expect(screen.queryByRole("alert")).toBeNull();
+  await waitFor(() => expect(calls.filter(c => c.body?.dry_run).at(-1)?.body).toMatchObject({ action: "add", size: "1000" }));
+  expect(await screen.findByText(/成行で 1000 通貨を買う/)).toBeTruthy();
+  await waitFor(() => expect(screen.getByRole("button", { name: "送る" })).toBeEnabled());
+  fireEvent.click(screen.getByRole("button", { name: "送る" }));
+  await waitFor(() => expect(calls.some(c => c.method === "POST" && !c.body?.dry_run)).toBe(true));
+  expect(calls.filter(c => c.method === "POST" && !c.body?.dry_run)[0].body).toMatchObject({ plan_id: "p1" });
+  expect(calls.filter(c => c.body?.dry_run).at(-1)!.body!.size).toBe("1000");
+});
+
+// The connection gives no unit (the positions are read, `size_unit` is missing): nothing is guessed. A new order and a part are not sent, no part button is shown,
+// and the whole position closes as before (its size is the position's own).
+const noUnitLimits = { new_orders_open: true, hedging: false };
+
+it("with no unit read, shows no part-close button, refuses a new order and a part with a reason and asks nothing, and still closes the whole position", async () => {
+  localStorage.setItem("qrp.fx-order.settings", JSON.stringify({ size: 150, boundPips: 3 }));
+  const base = positionsAnswer().positions[1];
+  const calls = serve({ positions: positionsAnswer({ positions: [{ ...base, position: "7001", side: "BUY", size: "300", protect: null }], limits: noUnitLimits }) });
+  render(<Desk />);
+  await screen.findByRole("table", { name: "建玉" });
+  const table = await screen.findByRole("table", { name: "建玉" });
+  const row = within(table).getAllByRole("row")[1];
+  expect(within(row).queryAllByRole("button").map(b => b.textContent).filter(x => /決済/.test(x ?? ""))).toEqual(["全部決済"]);
+  expect(calls.some(c => c.body?.dry_run)).toBe(false);
+  // The window of the whole close keeps 300 with no alert; a smaller size typed is refused with the reason.
+  fireEvent.click(within(row).getByRole("button", { name: "全部決済" }));
+  const size = await screen.findByLabelText(/^数量（通貨）/) as HTMLInputElement;
+  expect(size.value).toBe("300");
+  expect(screen.queryByRole("alert")).toBeNull();
+  fireEvent.change(size, { target: { value: "150" } });
+  expect(screen.getByRole("alert").textContent).toBe("取引単位を読めないので、送れません。");
+  expect(screen.getByRole("button", { name: "送る" })).toBeDisabled();
+});
+
+it("with no unit read, a new order from the add window is refused with the reason in both languages, and a press that closes the whole position is asked", async () => {
+  const base = positionsAnswer().positions[1];
+  localStorage.setItem("qrp.fx-order.settings", JSON.stringify({ size: 300, boundPips: 3 }));
+  const calls = serve({ positions: positionsAnswer({ positions: [{ ...base, position: "7001", side: "BUY", size: "300", protect: null }], limits: noUnitLimits }) });
+  render(<Desk />);
+  await screen.findByRole("table", { name: "建玉" });
+  fireEvent.click(screen.getByRole("button", { name: "決済(売り)" }));
+  await waitFor(() => expect(calls.filter(c => c.body?.dry_run).at(-1)?.body).toMatchObject({ action: "close", size: "300" }));
+  cleanup();
+  render(<Desk />);
+  const table = await screen.findByRole("table", { name: "建玉" });
+  fireEvent.click(within(within(table).getAllByRole("row")[1]).getByRole("button", { name: "買い増し" }));
+  const size = await screen.findByLabelText(/^数量（通貨）/) as HTMLInputElement;
+  fireEvent.change(size, { target: { value: "100" } });
+  expect(screen.getByRole("alert").textContent).toBe("取引単位を読めないので、送れません。");
+  setLang("en");
+  expect(problemOf("size", "100", { rule: {}, needUnit: true })).toBe("The trading unit could not be read, so this cannot be sent.");
+  expect(problemOf("size", "100", { rule: {}, needUnit: true, held: 100 })).toBeUndefined();
+  expect(problemOf("size", "50", { rule: {}, needUnit: true, held: 100 })).toBe("The trading unit could not be read, so this cannot be sent.");
+});
+
+it("with no unit read, a press that would close a part (150 of 300) is refused with the reason and asks nothing", async () => {
+  localStorage.setItem("qrp.fx-order.settings", JSON.stringify({ size: 150, boundPips: 3 }));
+  const base = positionsAnswer().positions[1];
+  const calls = serve({ positions: positionsAnswer({ positions: [{ ...base, position: "7001", side: "BUY", size: "300", protect: null }], limits: noUnitLimits }) });
+  render(<Desk />);
+  await screen.findByRole("table", { name: "建玉" });
+  fireEvent.click(screen.getByRole("button", { name: "決済(売り)" }));
+  expect((await screen.findByRole("alert")).textContent).toBe("取引単位を読めないので、送れません。");
+  await new Promise(r => setTimeout(r, 400));
+  expect(calls.some(c => c.body?.dry_run)).toBe(false);
 });

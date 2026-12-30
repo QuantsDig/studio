@@ -2337,7 +2337,7 @@ export type FxPositions = {
   positions: FxPosition[];
   balance: { cash: string; available: string; margin: string | null; margin_ratio: string | null; net_liquidation?: string | null };
   /** hedging: the account's own setting, whether it holds a buy and a sell of one pair at once (QRP's rule is no, set per account). */
-  limits: { size_max: string; leverage_max_without_stop?: string; hedging?: boolean; ai_trading?: boolean; new_orders_open?: boolean; daily_count?: { used: number; limit: number }; daily_loss_jpy?: { used: string; limit: string } };
+  limits: { /** The unit a size moves in (the connection's smallest order); absent when the Service does not say. */ size_unit?: string | null; hedging?: boolean; ai_trading?: boolean; new_orders_open?: boolean; daily_count?: { used: number; limit: number }; daily_loss_jpy?: { used: string; limit: string } };
   as_of: number;
 };
 

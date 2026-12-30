@@ -4,7 +4,7 @@ import { resetScreenBridge } from "./screenBridge";
 import { offerFxTrading } from "./fxAiSeat";
 import { WebMcpNotice } from "./WebMcpNotice";
 
-type Registered = { name: string; execute: (i: Record<string, unknown>) => Promise<{ content: { text: string }[]; isError?: boolean }> };
+type Registered = { name: string; description?: string; execute: (i: Record<string, unknown>) => Promise<{ content: { text: string }[]; isError?: boolean }> };
 function fakeContext() {
   const tools = new Map<string, Registered>();
   return { tools, registerTool: vi.fn((t: Registered, o?: { signal?: AbortSignal }) => {
@@ -13,7 +13,7 @@ function fakeContext() {
   }) };
 }
 const json = (v: unknown, status = 200) => new Response(JSON.stringify(v), { status, headers: { "content-type": "application/json" } });
-const positions = (held: unknown[] = [], hedging = false) => ({ positions: held, balance: { cash: "10000", available: "10000", margin: null, margin_ratio: null }, limits: { size_max: "100", hedging, ai_trading: true }, as_of: 1 });
+const positions = (held: unknown[] = [], hedging = false) => ({ positions: held, balance: { cash: "10000", available: "10000", margin: null, margin_ratio: null }, limits: { size_unit: "100", hedging, ai_trading: true }, as_of: 1 });
 const plan = (ok = true) => ({ plan_id: "p1", expires_at: Date.now() + 30_000, quote: { bid: "150", ask: "150.01", t: 1 }, steps: [{ n: 1, kind: "MARKET", when: "NOW", text: "成行で買い 1" }],
   checks: [{ name: "size", ok }], estimates: {}, dry_run_only: false });
 const FX = ["quantsdig_fx_cancel", "quantsdig_fx_close", "quantsdig_fx_order", "quantsdig_fx_positions"];
@@ -93,6 +93,22 @@ it("a step the company refused, a stopped run or a step not known is not said as
     expect(done.isError).toBe(true);
     expect(done.content[0].text).toContain(word);
   }
+});
+
+it("the two limits an AI keeps are told in the tool's words, and a refusal for them is said as the Service says it, not sent again changed", async () => {
+  render(<WebMcpNotice />);
+  act(() => offerFxTrading({ accounts: [{ id: "a1", name: "GMO" }], refresh: () => {} }));
+  const order = ctx.tools.get("quantsdig_fx_order")!;
+  expect(order.description).toContain("100通貨まで");
+  expect(order.description).toContain("2倍まで");
+  expect(order.description).toContain("FX_AI_LIMIT");
+  const refusal = { error: { code: "FX_AI_LIMIT", message: "AI が1回に送れる数量は 100 通貨までです" } };
+  const calls = service((method, _path, body) => method === "GET" ? json(positions()) : body?.dry_run ? json(plan()) : json(refusal, 403));
+  const refused = await order.execute({ pair: "USD_JPY", side: "BUY", size: 200, agent: "claude" });
+  expect(refused.isError).toBe(true);
+  expect(refused.content[0].text).toContain("送っていません(FX_AI_LIMIT)");
+  expect(refused.content[0].text).toContain("AI が1回に送れる数量は 100 通貨までです");
+  expect(calls.filter(c => c.method === "POST" && !c.body?.dry_run)).toHaveLength(1);
 });
 
 it("a refusal of the Service on sending (no budget, AIs not let) is said in its words as not sent; no answer is said as not known", async () => {

@@ -432,7 +432,7 @@ export function fxTradingTools(): Tool[] {
   return [
     {
       name: `${PREFIX}fx_positions`,
-      description: "為替の口座(AI の売買を許した口座)の建玉・残高・決まり(1回の数量の上限など)と、今日の注文。読むだけ。account を省くと許した口座すべて。値は本物の口座の数字。",
+      description: "為替の口座(AI の売買を許した口座)の建玉・残高・決まり(数量の単位 limits.size_unit など。AI が1回に送れる上限は fx_order の説明)と、今日の注文。読むだけ。account を省くと許した口座すべて。値は本物の口座の数字。",
       inputSchema: { type: "object", additionalProperties: false, properties: { account: accountArg } },
       execute: async input => {
         const seat = fxSeat();
@@ -450,12 +450,12 @@ export function fxTradingTools(): Tool[] {
     },
     {
       name: `${PREFIX}fx_order`,
-      description: "為替の新規・買い増し・売り増しの注文を本物の口座へ送る(人が画面で「買い」「売り」を押すのと同じ検査と手順)。反対向きの建玉がある時は送らない(閉じるのは quantsdig_fx_close)。entry: MARKET=成行(bound_pips まで滑りを許す)、LIMIT=今の値から limit_pips 有利な指値(損切りが要る)。stop_pips・take_pips は約定からの幅。",
+      description: "為替の新規・買い増し・売り増しの注文を本物の口座へ送る(人が画面で「買い」「売り」を押すのと同じ検査と手順)。反対向きの建玉がある時は送らない(閉じるのは quantsdig_fx_close)。entry: MARKET=成行(bound_pips まで滑りを許す)、LIMIT=今の値から limit_pips 有利な指値(損切りが要る)。stop_pips・take_pips は約定からの幅。人が画面で送る注文と違い、AI が送る注文には上限が2つある: 1回は100通貨まで、損切り(stop_pips)がない時は送った後の実効レバレッジが口座の時価の2倍まで(計算できない時も)。超える注文は、構えの段では通って見えても、送る時に断られる(403 FX_AI_LIMIT)。数量を減らすか損切りを付ける。",
       inputSchema: { type: "object", additionalProperties: false, required: ["pair", "side", "size", "agent"], properties: {
         account: accountArg, agent: agentArg,
         pair: { type: "string", maxLength: 20, description: "通貨ペア(例: USD_JPY)" },
         side: { type: "string", enum: ["BUY", "SELL"] },
-        size: { type: "integer", minimum: 1, description: "数量(通貨)。上限は fx_positions の limits.size_max" },
+        size: { type: "integer", minimum: 1, description: "数量(通貨)。単位は fx_positions の limits.size_unit の倍数。AI が1回に送れるのは100通貨まで(縮めて送ることはしない)" },
         entry: { type: "string", enum: ["MARKET", "LIMIT"], description: "既定は MARKET" },
         bound_pips: { type: "number", minimum: 0, description: "成行の滑りを許す幅(pips、既定 3)" },
         limit_pips: { type: "number", minimum: 0, description: "LIMIT の時、今の値から有利な向きの幅(pips)" },
