@@ -1121,6 +1121,27 @@ it("does not run when 試算する at the bottom bar is pressed with the holding
   expect(calls.filter(c => c.url === "/api/strategies/preview")).toHaveLength(1);
 });
 
+it("does not keep the bar's note about what is unset when the script is changed to the FX one and back", async () => {
+  serve({ ...common([[saved()]]), ...runOnce("p1", 2),
+    "POST /api/strategies/analyze": body => [200, String((body as { script: string }).script).startsWith("market(fx")
+      ? analysis({ imports: [], draft: null, entry_threshold: null, market: "fx", fx: fxRules }) : analysis({ diagnostics: [] })] });
+  render(<Strategies path="/strategies/new" />);
+  const editor = await screen.findByRole("textbox", { name: "スクリプト" });
+  typeScript(editor, SCRIPT);
+  await enterConditionsExcept(["保有上限"]);
+  const bar = screen.getByRole("region", { name: "保存" });
+  fireEvent.click(trialButton());
+  await waitFor(() => expect(within(bar).getByText("未設定: 保有上限")).toBeInTheDocument());
+  // The Japanese-stock trial part leaves the screen: the note it put on the bar goes with it.
+  typeScript(editor, FX_SCRIPT);
+  await screen.findByRole("region", { name: "FXの試算" });
+  expect(within(bar).queryByText(/未設定/)).toBeNull();
+  // And it does not come back when the script goes back to the Japanese stocks.
+  typeScript(editor, SCRIPT);
+  await waitFor(() => expect(screen.queryByRole("region", { name: "FXの試算" })).toBeNull());
+  expect(within(bar).queryByText(/未設定/)).toBeNull();
+});
+
 it("opens the fold of the costs for an unset slippage, and names every unset field in the order of the screen", async () => {
   const calls = serve({ ...common([[saved()]]), ...runOnce("p1", 2) });
   render(<Strategies path="/strategies/new" />);

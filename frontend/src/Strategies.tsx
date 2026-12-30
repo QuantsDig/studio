@@ -986,7 +986,7 @@ function StrategyEditor({ base, copyOf, sample }: { base?: { strategyId: string;
       {varyApplied.missed?.length ? t("strat.varied.missed", { names: varyApplied.missed.map(n => `$${n}`).join(t("strat.names.join")) }) : ""}</p>}
     {fx && varyApplied && <p role="status" className="muted">{t("strat.varied", { list: varyApplied.numbers.map(c => `${c.name ? `$${c.name}` : c.text} → ${varyApplied.written?.[c.name ? `$${c.name}` : c.text] ?? numberText(c.value)}`).join(t("strat.list.join")) })}
       {varyApplied.missed?.length ? t("strat.varied.missed", { names: varyApplied.missed.map(n => `$${n}`).join(t("strat.names.join")) }) : ""}</p>}
-    {fx ? <FxTrialRunner rules={analysis?.fx} blocked={blocked} runAsk={trialAsk} ask={aiAsk} onConditions={setFxConditions} startHours={varyApplied?.hours} onShown={setFxShown} onBlocked={setFxBlocked}
+    {fx ? <FxTrialRunner rules={analysis?.fx} blocked={blocked} runAsk={trialAsk} ask={aiAsk} onConditions={setFxConditions} startHours={varyApplied?.hours} onShown={setFxShown} onBlocked={setFxBlocked} onGuide={setTrialGuide}
       described={{ parameters: analysis?.parameters, variables: analysis?.variables }}
       onApply={numbers => numbers.length ? applyFx(fields.script, numbers) : undefined} /> : <StrategyPreview
       source={blocked ? undefined : { definition }}
@@ -1011,7 +1011,7 @@ function StrategyEditor({ base, copyOf, sample }: { base?: { strategyId: string;
     </EditSection>
     </PreviewPane>
     </div>
-    <SaveBar guide={fx ? undefined : trialGuide} noSave={publicDemo ? t("strat.demoNoSave") : undefined} onTrial={() => { goTo("trial"); setTrialAsk(n => n + 1); }} changed={changed || Boolean(copyOf)} detail={changedList.join(t("strat.changed.join"))} canSave={canSave} reason={!blocked && !naming.name.trim() ? t("strat.why.needName") : !blocked && nothingToSave ? t("strat.why.nothing") : blocked}
+    <SaveBar guide={trialGuide} noSave={publicDemo ? t("strat.demoNoSave") : undefined} onTrial={() => { goTo("trial"); setTrialAsk(n => n + 1); }} changed={changed || Boolean(copyOf)} detail={changedList.join(t("strat.changed.join"))} canSave={canSave} reason={!blocked && !naming.name.trim() ? t("strat.why.needName") : !blocked && nothingToSave ? t("strat.why.nothing") : blocked}
       onSave={el => { opener.current = el; setConfirmed(false); setSaveError(""); setConfirming(true); }} />
     {confirming && <Modal title={t("strat.confirm.title")} close={() => { if (!busy) setConfirming(false); }} opener={opener.current}>
       <dl className="feature-definition">
