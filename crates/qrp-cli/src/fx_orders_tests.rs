@@ -27,6 +27,16 @@ struct Fake {
     lose_answer: Cell<bool>,
     /// The next order is taken, with a record that only shows later.
     hide_record: Cell<bool>,
+    /// The next order never reaches the broker (its answer is lost, and nothing is kept).
+    drop_order: Cell<bool>,
+    /// The positions as read are these, whatever has happened since (a reading that is late).
+    stale_positions: RefCell<Option<Vec<Value>>>,
+    /// The list of orders leaves out the orders that are filled (a position stands for them).
+    list_hides_filled: Cell<bool>,
+    /// The broker does not answer the reading of the positions while this is set.
+    positions_fail: Cell<bool>,
+    /// The broker does not answer the look-ups of orders (`orders.list`) while this is set.
+    list_fails: Cell<bool>,
     /// The market order fills this far from the rate, against the one who orders.
     slip: Cell<Decimal>,
     /// The widest hours of the spread, as the history would measure them.
@@ -52,6 +62,11 @@ impl Fake {
             rate_limit_guards: Cell::new(0),
             lose_answer: Cell::new(false),
             hide_record: Cell::new(false),
+            drop_order: Cell::new(false),
+            list_hides_filled: Cell::new(false),
+            positions_fail: Cell::new(false),
+            stale_positions: RefCell::new(None),
+            list_fails: Cell::new(false),
             slip: Cell::new(Decimal::ZERO),
             wide: Cell::new(None),
             rest_entries: Cell::new(0),
@@ -106,6 +121,9 @@ impl Fake {
         let id = params["client_id"].clone();
         if let Some(known) = self.orders.borrow().iter().find(|o| o["client_id"] == id) {
             return Called::Ok(known.clone());
+        }
+        if self.drop_order.replace(false) {
+            return Called::Unknown("TIMEOUT".to_owned());
         }
         let pair = params["instrument"]["symbol"].as_str().unwrap().to_owned();
         let side = params["side"].as_str().unwrap();
@@ -241,17 +259,26 @@ impl Venue for Fake {
             .borrow_mut()
             .push((method.to_owned(), params.clone()));
         match method {
-            "account.positions" => Called::Ok(json!({"positions": *self.positions.borrow()})),
+            "account.positions" if self.positions_fail.get() => {
+                Called::Unknown("TIMEOUT".to_owned())
+            }
+            "account.positions" => Called::Ok(json!({"positions": self
+                .stale_positions
+                .borrow()
+                .clone()
+                .unwrap_or_else(|| self.positions.borrow().clone())})),
             "account.balance" => Called::Ok(json!({"balances": [{
                 "currency": "JPY", "cash": *self.equity.borrow(),
                 "buying_power": *self.equity.borrow(), "net_liquidation": *self.equity.borrow(),
             }]})),
             "fills.list" => Called::Ok(json!({"fills": *self.fills.borrow()})),
+            "orders.list" if self.list_fails.get() => Called::Unknown("TIMEOUT".to_owned()),
             "orders.list" => Called::Ok(json!({"orders": self
                 .orders
                 .borrow()
                 .iter()
                 .filter(|o| o["x-hidden"].is_null())
+                .filter(|o| !(self.list_hides_filled.get() && o["state"] == "FILLED"))
                 .filter(|o| params["client_id"].is_null() || o["client_id"] == params["client_id"])
                 .cloned()
                 .collect::<Vec<_>>()})),
