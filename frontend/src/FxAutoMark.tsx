@@ -141,11 +141,12 @@ function MarkDialog({ pair, binding, name, opener, close, done }: {
     return () => { live = false; };
   }, []);
   const noStop = binding.has_stop_loss === false;
+  const crossEmpty = cross.trim() === "";
   const send = async () => {
     setSending(true);
     try {
       done(await fxViewApi.mark(pair, binding.strategy.id, {
-        account, size: size.trim(), cross_pips: cross.trim() || "0.3",
+        account, size: size.trim(), cross_pips: cross.trim(),
         ...(guard.trim() ? { guard_stop_pips: guard.trim() } : { guard_stop_pips: null }),
       }));
     } catch (e) { setError(e instanceof Error ? e.message : String(e)); }
@@ -164,7 +165,7 @@ function MarkDialog({ pair, binding, name, opener, close, done }: {
         {accounts?.length ? accounts.map(a => <option key={a.id} value={a.id}>{a.name}（{a.id}）</option>) : <option value="">{accounts ? t("fxam.noAccount") : t("fxam.reading")}</option>}
       </select></label>
       <label>{t("fxam.size")}<input inputMode="numeric" value={size} placeholder={t("fxam.sizeExample")} onChange={e => setSize(e.target.value)} /></label>
-      <label>{t("fxam.cross")}<input inputMode="decimal" value={cross} onChange={e => setCross(e.target.value)} /></label>
+      <label>{t("fxam.cross")}<input inputMode="decimal" value={cross} aria-invalid={crossEmpty || undefined} onChange={e => setCross(e.target.value)} />{crossEmpty && <span className="fx-order-problem" role="alert">{t("fxam.crossEmpty")}</span>}</label>
       <label>{t("fxam.guard")}<input inputMode="decimal" value={guard} placeholder={binding.has_stop_loss ? t("fxam.guardUnused") : t("fxam.guardEmpty")} onChange={e => setGuard(e.target.value)} /></label>
     </div>
     {binding.has_stop_loss !== true && <AdverseNote pair={pair} binding={binding} guard={guard} />}
@@ -174,7 +175,7 @@ function MarkDialog({ pair, binding, name, opener, close, done }: {
     {error && <p role="alert">{error}</p>}
     <div className="setup-actions">
       <button className="secondary" onClick={close}>{t("fxam.cancel")}</button>
-      <button disabled={sending || !account || !size.trim()} onClick={send}>{t("fxam.makeAuto")}</button>
+      <button disabled={sending || !account || !size.trim() || crossEmpty} onClick={send}>{t("fxam.makeAuto")}</button>
     </div>
   </Modal>;
 }

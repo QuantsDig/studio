@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { STOP_DEFAULTS, atrOf, finished, lastSwing, resolveStop, trailOf, type StopBars, type StopTerms } from "./fxStopWays";
+import { STOP_DEFAULTS, atrOf, finished, floor1, lastSwing, resolveStop, trailOf, type StopBars, type StopTerms } from "./fxStopWays";
 
 const terms = (t: Partial<StopTerms>): StopTerms => ({ stopWay: "none", takeWay: "none", ...STOP_DEFAULTS, ...t } as StopTerms);
 // 10 finished 1-minute bars of USD/JPY: BID lows falling to 149.80 at bar 4, then rising; ASK = BID + 0.004 (the middle's low is 0.002 over the BID's).
@@ -63,4 +63,28 @@ it("draws a buy's trailing line from the best price since the fill, only upward,
   // A sell mirrors it: the line from the lowest low, only downward, crossed by a close above.
   const sell = trailOf(terms({ trailWay: "pips", trailPips: 20 }), { position: "8", side: "SELL", opened_at: 10_000, avg_price: "150.0" }, b, 0.01, 7 * 60_000)!;
   expect(sell.crossed?.t).toBe(60_000);
+});
+
+// A stop's width is cut down to the 0.1 pips step, never rounded up: the loss is not larger than the rule says.
+it("cuts a stop's width down to 0.1 pips (62.27 → 62.2, not 62.3), and sends nothing when it would cut down to 0", () => {
+  const down = resolveStop(terms({ stopWay: "low", stopBars: 8, stopBuffer: 2 }), "BUY", { ...quote, ask: 150.4047 }, bars, 0.01, 3);
+  expect(down.stopPips).toBe(62.2);
+  const none = resolveStop(terms({ stopWay: "low", stopBars: 8, stopBuffer: 2 }), "BUY", { ...quote, ask: 149.7827 }, bars, 0.01, 3);
+  expect(none.stopPips).toBeUndefined();
+  expect(none.problem).toContain("0.1pips に満たないので、損切りを決められません");
+  // Already under the level: the other sentence.
+  expect(resolveStop(terms({ stopWay: "low", stopBars: 8, stopBuffer: 2 }), "BUY", { ...quote, ask: 149.7 }, bars, 0.01, 3).problem).toContain("もう下回っています");
+  expect(floor1(4.299999999999999)).toBe(4.3);
+  expect(floor1(5.6 - 1.3)).toBe(4.3);
+  expect(floor1(0.09)).toBe(0);
+});
+
+it("cuts a take worked out as a multiple of the stop down too: the cut-down stop times the multiple, cut down again; nothing is sent when it is 0", () => {
+  const r = resolveStop(terms({ stopWay: "low", stopBars: 8, stopBuffer: 2, takeWay: "r", takeR: 1.5 }), "BUY", { ...quote, ask: 150.4047 }, bars, 0.01, 3);
+  // The stop is 62.27 → 62.2; 62.2 × 1.5 = 93.3 (not from 62.27 × 1.5 = 93.405 → 93.4).
+  expect(r.stopPips).toBe(62.2);
+  expect(r.takePips).toBe(93.3);
+  expect(floor1(0.1 * 0.9)).toBe(0);
+  const tiny = resolveStop(terms({ stopWay: "low", stopBars: 8, stopBuffer: 2, takeWay: "r", takeR: 0.5 }), "BUY", { ...quote, ask: 149.7832 }, bars, 0.01, 3);
+  expect(tiny.problem).toContain("利確を決められません");
 });

@@ -143,6 +143,7 @@
 .fx-order-armed:disabled { opacity: .7; }
 .fx-order-strip { display: flex; flex-wrap: wrap; gap: .25rem .75rem; align-items: baseline; margin: .25rem 0; font-size: .85rem; }
 .fx-order-refused-line { color: var(--loss); }
+.fx-order-problem { color: var(--loss); font-size: .8rem; line-height: 1.4; }
 .fx-order-row-warning { margin: .15rem 0 0; font-size: .8rem; }
 .fx-view-call span { display: block; white-space: nowrap; }
 .fx-order-hint { margin: .2rem 0; font-size: .8rem; }

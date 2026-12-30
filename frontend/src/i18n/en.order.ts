@@ -1,0 +1,30 @@
+import type { MessageKey } from "./index";
+
+/** The English of ja.order.ts. Partial, as en.ts is. */
+export const enOrder: Partial<Record<MessageKey, string>> = {
+  "fxo.in.empty": "Enter a value.",
+  "fxo.in.nan": "\"{value}\" cannot be read as a number.",
+  "fxo.in.size": "{value} is not accepted. The size is {min} to {max} units, in steps of {step}.",
+  "fxo.in.sizeOne": "{value} is not accepted. For now the size is {size} units only.",
+  "fxo.in.sizeHeld": "{value} is not accepted. A close is up to the position's {held} units, in steps of {step}.",
+  "fxo.in.pips": "{value} is not accepted. Pips go in steps of {step}, and must be above 0.",
+  "fxo.in.pips0": "{value} is not accepted. Pips go in steps of {step}, and must be 0 or more.",
+  "fxo.in.whole": "{value} is not accepted. A whole number from {min} to {max}.",
+  "fxo.in.mult": "{value} is not accepted. A number above 0.",
+  "fxo.f.size": "Size",
+  "fxo.f.boundPips": "Market range",
+  "fxo.f.limitPips": "Limit distance",
+  "fxo.f.stopPips": "Stop (pips)",
+  "fxo.f.stopBars": "Recent bars",
+  "fxo.f.stopBuffer": "Room beyond it",
+  "fxo.f.swingK": "Bars on each side of the swing",
+  "fxo.f.atrBars": "ATR bars",
+  "fxo.f.atrMult": "ATR multiple",
+  "fxo.f.takePips": "Take (pips)",
+  "fxo.f.takeR": "Multiple of the stop's width",
+  "fxo.f.trailPips": "Trailing width",
+  "fxo.f.trailAtrMult": "Trailing ATR multiple",
+  "fxo.round": "A width worked out by a rule is rounded down to steps of 0.1 pips, the side nearer the entry. A stop-loss width (recent low or high, ATR, or a stop measured again from the IFDOCO limit) is rounded down so that the loss is never larger than the rule says. A take-profit width (a multiple of the stop-loss) is the rounded-down stop-loss width times the multiple, rounded down again. If it rounds down to 0, nothing is sent and the reason is shown. The value that will be used shows in the strip at the first press. It is sent only at the second press, after you have checked it.",
+  "fxo.set.bad": "The order settings hold values that are not accepted ({list}). Nothing is sent until they are corrected in the order settings.",
+  "fxo.close.big": "The size in the order settings ({size} units) is larger than the position to close ({held} units), so nothing is sent. Close it with \"Close all\" or \"Close half\" in the position's row.",
+};

@@ -52,6 +52,8 @@ export type Resolved = { stopPips?: number; takePips?: number; stopText?: string
   spreadText?: string };
 
 const round1 = (v: number) => Math.round(v * 10) / 10;
+/** A stop's (and a take's) width goes down to the 0.1 pips step, never up, the side nearer the entry: the loss is never larger than the rule says (the epsilon is the float noise of a sum already on the step). */
+export const floor1 = (v: number) => Math.floor(v * 10 + 1e-7) / 10;
 
 /** The most recent swing low (a buy's, of the values given: the middle's lows) or high (a sell's, of the middle's highs) with k bars on each side, or undefined. */
 export function lastSwing(values: number[], k: number, low: boolean): { i: number; v: number } | undefined {
@@ -81,8 +83,10 @@ export function resolveStop(set: StopTerms, side: "BUY" | "SELL", quote: FxQuote
   const now = quote ? (buy ? quote.ask : quote.bid) : undefined;
   const fromLevel = (level: number, what: string): Resolved => {
     if (now === undefined) return { problem: "現在値が読めないので、損切りの値を決められません。" };
-    const pips = round1((buy ? now - level : level - now) / pip);
-    if (!(pips > 0)) return { problem: `${what} ${level.toFixed(digits)} を、今の値がもう${buy ? "下回って" : "上回って"}います。損切りを決められないので送れません。` };
+    const raw = (buy ? now - level : level - now) / pip;
+    const pips = floor1(raw);
+    if (!(raw > 0)) return { problem: `${what} ${level.toFixed(digits)} を、今の値がもう${buy ? "下回って" : "上回って"}います。損切りを決められないので送れません。` };
+    if (!(pips > 0)) return { problem: `${what} ${level.toFixed(digits)} までの幅が ${raw.toFixed(3)}pips で、0.1pips に満たないので、損切りを決められません（損切りの幅は0.1pipsごとに切り下げます）。送れません。` };
     return { stopPips: pips, stopText: `${what}の${set.stopBuffer}pips${buy ? "下" : "上"} ${level.toFixed(digits)}（今の${buy ? "ASK" : "BID"}から ${pips}pips）` };
   };
   let out: Resolved = {};
@@ -103,8 +107,10 @@ export function resolveStop(set: StopTerms, side: "BUY" | "SELL", quote: FxQuote
     } else {
       const atr = atrOf(m, set.atrBars);
       if (atr === undefined) return { problem: `${bars.frameLabel}の確定した足が ${set.atrBars + 1}本に足りないので、ATR を出せません。` };
-      const pips = round1(atr * set.atrMult / pip);
-      if (!(pips > 0)) return { problem: "ATR が0なので、損切りを決められません。" };
+      const raw = atr * set.atrMult / pip;
+      const pips = floor1(raw);
+      if (!(raw > 0)) return { problem: "ATR が0なので、損切りを決められません。" };
+      if (!(pips > 0)) return { problem: `ATR の${set.atrMult}倍が ${raw.toFixed(3)}pips で、0.1pips に満たないので、損切りを決められません（損切りの幅は0.1pipsごとに切り下げます）。送れません。` };
       out = { stopPips: pips, stopText: `ATR(${set.atrBars}、${bars.frameLabel}) ${round1(atr / pip)}pips の${set.atrMult}倍 = ${pips}pips` };
     }
     if (out.problem) return out;
@@ -112,7 +118,8 @@ export function resolveStop(set: StopTerms, side: "BUY" | "SELL", quote: FxQuote
   if (set.takeWay === "pips" && set.takePips) out = { ...out, takePips: set.takePips, takeText: `${set.takePips}pips` };
   else if (set.takeWay === "r") {
     if (out.stopPips === undefined) return { ...out, problem: "利確を損切りの幅の倍で決めるには、損切りが要ります。" };
-    const take = round1(out.stopPips * set.takeR);
+    const take = floor1(out.stopPips * set.takeR);
+    if (!(take > 0)) return { ...out, problem: `損切りの幅 ${out.stopPips}pips の${set.takeR}倍が 0.1pips に満たないので、利確を決められません（利確の幅は0.1pipsごとに切り下げます）。送れません。` };
     out = { ...out, takePips: take, takeText: `損切りの幅の${set.takeR}倍 = ${take}pips` };
   }
   if (out.stopPips !== undefined && quote) {

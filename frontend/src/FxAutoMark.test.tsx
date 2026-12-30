@@ -65,6 +65,25 @@ test("the made-up pair's mark offers its made-up account alone and says its fill
   expect(sent.mock.calls[0][2]).toMatchObject({ account: "x1", size: "1000" });
 });
 
+// A field the person emptied is not filled in for them: the mark waits for a value (it used to send 0.3 without saying).
+test("an emptied crossing width is not replaced by 0.3: the reason shows and the mark is not made until a value is typed", async () => {
+  vi.spyOn(setupApi, "snapshot").mockResolvedValue({ fx_synthetic: { on: true, pair: "XTS_JPY", shown_as: "DIG/JPY", account: { account_id: "x1", name: "DIG の模擬の口座", provider: "synth-fx", env: "PAPER", stage: 2 } } } as unknown as Awaited<ReturnType<typeof setupApi.snapshot>>);
+  const sent = vi.spyOn(fxViewApi, "mark").mockResolvedValue({ pairs: {} });
+  render(<AutoCell pair="XTS_JPY" binding={row(null)} name="EMAの交差" busy={false} done={() => {}} failed={() => {}} />);
+  fireEvent.click(screen.getByRole("button", { name: "EMAの交差 を自動にする" }));
+  expect(await screen.findByRole("option", { name: "DIG の模擬の口座（x1）" })).toBeTruthy();
+  fireEvent.change(screen.getByPlaceholderText("例 1000"), { target: { value: "1000" } });
+  fireEvent.change(screen.getByLabelText(/^指値を今の値から越えて置く幅/), { target: { value: "" } });
+  expect(screen.getByRole("alert").textContent).toBe("この欄が空です。値（0.3 など）を入れてください。空のままでは印を付けません。");
+  expect(screen.getByRole("button", { name: /^自動にする|印を付ける/ })).toBeDisabled();
+  expect(sent).not.toHaveBeenCalled();
+  fireEvent.change(screen.getByLabelText(/^指値を今の値から越えて置く幅/), { target: { value: "0.5" } });
+  fireEvent.click(screen.getByRole("button", { name: /^自動にする|印を付ける/ }));
+  await waitFor(() => expect(sent).toHaveBeenCalled());
+  expect(sent.mock.calls[0][2]).toMatchObject({ size: "1000", cross_pips: "0.5" });
+  expect(rawKeysIn(document.body.textContent ?? "")).toEqual([]);
+});
+
 // The mark's cell and its dialog of terms, read in English (旧番号 2141): no Japanese is left and no key shows through.
 test("the mark's cell, its status after taking it off and the dialog of terms read in English", async () => {
   const written = /[\u3040-\u30ff\u3400-\u9fff]/;
@@ -102,6 +121,9 @@ test("the dialog of a new mark reads in English: the terms, the fields, the stop
   expect(within(dialog).getByPlaceholderText("Left empty, none is attached")).toBeTruthy();
   expect(within(dialog).getByRole("button", { name: "Cancel" })).toBeTruthy();
   expect(within(dialog).getByRole("button", { name: "Make automatic" })).toBeDisabled();
+  fireEvent.change(within(dialog).getByLabelText(/^How far beyond the current price/), { target: { value: "" } });
+  expect(within(dialog).getByRole("alert").textContent).toBe("This field is empty. Enter a value (such as 0.3). The mark is not made while it is empty.");
+  fireEvent.change(within(dialog).getByLabelText(/^How far beyond the current price/), { target: { value: "0.3" } });
   expect(text()).toContain("How the safety stop-loss differs from the trial");
   await waitFor(() => expect(text()).toContain("how far 4 trades moved against the entry before they were settled: the largest 40.0 pips; 1 in 10 went 35.5 pips or more; half went 18.5 pips or more."));
   expect(text()).toContain("In the trial of the last year (");
