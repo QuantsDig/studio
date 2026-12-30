@@ -1,4 +1,4 @@
-<!-- i18n: source=README.md sha256=c21087cb37c3 -->
+<!-- i18n: source=README.md sha256=8ae4cb57e2c6 -->
 # Quants Dig Studio
 
 [日本語](README.md) · [User guide (Japanese)](https://quantsdig.com/docs/) · [Windows version](https://quantsdig.com/) · [Build a provider](docs/provider-guide/README.en.md)
@@ -158,6 +158,8 @@ What the connections that you can build from the public source do:
 | [provider-ibkr](examples/provider-ibkr/README.md) (connects to the IB Gateway of Interactive Brokers) | No | Yes (balance, positions, orders, fills) | Only on a paper account and the paper ports. By default it neither connects to nor orders on a live account or a live port |
 
 - The parts of GMO that read an account or place orders are not in the public source. Even with a GMO contract or an API key, the GMO connections built from the public source gain no account or order function.
+- The Windows installer version includes a connection for the account and orders of GMO foreign exchange. To use it you need your own GMO account and API key (market data needs no key). The account connection goes from your own machine straight to the GMO API with your own key.
+- The orders of this connection can also go to an account with real money, by three routes: orders you check and press by hand on the screen, orders an AI sends through a tool on the screen (only for an account where you turned `ai_trading` on and set a budget), and fully automatic orders for a binding you have marked. An account starts, when you register it, at reading only. A manual order is limited to 100 units, but the app puts no limit on the size, number or loss of fully automatic orders (what limits them is the stop left with GMO and the margin). If it is wrong, real money moves.
 - The connections for the accounts of other companies are not in the public source either. If there is no connection for the company you want, write one that follows the specification. Start read-only, and add orders only after you have checked on a real account that the reading is right (2. of the [guide](docs/provider-guide/README.en.md)). A connection that places orders moves real money if it is wrong.
 - Build provider-ibkr yourself with `cargo build --release`, put it in place and approve it by the steps of the guide, and register the account under "Accounts" on the screen (log in to the IB Gateway with the paper account first).
 
