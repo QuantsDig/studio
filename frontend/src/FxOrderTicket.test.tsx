@@ -276,6 +276,56 @@ it("lists the positions with add, half and all, marks one without a stop, and sh
   await waitFor(() => expect(calls.filter(c => c.body?.dry_run).at(-1)?.body).toMatchObject({ action: "close", position: "8812", size: "100", order_type: "MARKET" }));
 });
 
+const closeRefused = (notice?: string | null): FxOrders["plans"][number] => ({ plan_id: "p9", at: Date.now(), pair: "USD_JPY", action: "close", state: "DONE", stopped: null, ...(notice === undefined ? {} : { notice }),
+  steps: [{ n: 1, kind: "CANCEL", state: "CANCELLED", text: "損切り・利確を取り消す" }, { n: 2, kind: "MARKET", side: "SELL", size: "100", state: "REJECTED", text: "成行で 100 通貨を売って閉じる" }] });
+const NOTICE = "外した損切り・利確は付け直していません。建玉が残っていれば、損切りのない状態です。";
+
+it("says a close that was refused after its stop was taken off as loudly as a stopped plan, though the plan is DONE; nothing is said when there are no words", async () => {
+  serve({ orders: ordersAnswer({ plans: [closeRefused(NOTICE)] }) });
+  const first = render(<Desk />);
+  const alert = await screen.findByRole("alert");
+  expect(alert).toHaveClass("fx-order-stopped");
+  expect(alert).toHaveTextContent("USD/JPY の決済は通りませんでした");
+  expect(alert).toHaveTextContent(NOTICE);
+  first.unmount();
+  for (const none of [undefined, null, ""]) {
+    serve({ orders: ordersAnswer({ plans: [closeRefused(none)] }) });
+    const view = render(<Desk />);
+    await screen.findByRole("table", { name: "建玉" });
+    expect(screen.queryByRole("alert")).toBeNull();
+    view.unmount();
+  }
+});
+
+it("shows the words after the press of a close in the window: the day's orders read again carry them while the plan stays DONE", async () => {
+  const answers: NonNullable<Parameters<typeof serve>[0]> = {
+    plan: () => [200, planAnswer({ steps: [{ n: 1, kind: "CANCEL", when: "NOW", text: "損切り・利確を取り消す" }, { n: 2, kind: "MARKET", position_effect: "CLOSE", side: "SELL", size: "100", when: "NOW", text: "成行で 100 通貨を売って閉じる" }] })],
+    send: () => { answers.orders = ordersAnswer({ plans: [closeRefused(NOTICE)] }); return [200, { ...closeRefused(NOTICE), plan_id: "p1" }]; },
+  };
+  serve(answers);
+  render(<Desk />);
+  const table = await screen.findByRole("table", { name: "建玉" });
+  fireEvent.click(within(within(table).getAllByRole("row")[1]).getByRole("button", { name: "100通貨を決済" }));
+  await waitFor(() => expect(screen.getByRole("button", { name: "送る" })).toBeEnabled());
+  expect(screen.queryByText(NOTICE, { exact: false })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "送る" }));
+  const alert = await screen.findByRole("alert");
+  expect(alert).toHaveTextContent("USD/JPY の決済は通りませんでした");
+  expect(alert).toHaveTextContent(NOTICE);
+});
+
+it("says on the press of a close by the button that the close did not go through, with the words, not only that it was sent", async () => {
+  serve({ plan: () => [200, planAnswer({ steps: [{ n: 1, kind: "CANCEL", when: "NOW", text: "損切り・利確を取り消す" }, { n: 2, kind: "MARKET", position_effect: "CLOSE", side: "SELL", size: "100", when: "NOW", text: "成行で 100 通貨を売って閉じる" }] })],
+    send: () => [200, closeRefused(NOTICE)] });
+  render(<Desk />);
+  await screen.findByRole("table", { name: "建玉" });
+  fireEvent.click(screen.getByRole("button", { name: "決済(売り)" }));
+  await screen.findByText(/損切り・利確を取り消す → 成行で 100 通貨を売って閉じる/);
+  await new Promise(r => setTimeout(r, 320));
+  fireEvent.click(screen.getByRole("button", { name: /を実行$/ }));
+  expect(await screen.findByText(`決済は通りませんでした。${NOTICE}`)).toBeTruthy();
+});
+
 it("says the margin ratio only while some margin is held (none is sent with no position)", async () => {
   serve({ positions: positionsAnswer() });
   const { unmount } = render(<Desk />);
