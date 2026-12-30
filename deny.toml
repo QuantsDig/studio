@@ -19,14 +19,6 @@ ignore = [
     # glib 0.18 (VariantStrIter): the GTK side of Tauri, built only for a Linux desktop
     # window. The desktop app is shipped for Windows; Tauri 2 pins this glib.
     { id = "RUSTSEC-2024-0429", reason = "Linux GTK only, through Tauri; the desktop app ships for Windows" },
-    # zbus (RUSTSEC-2026-0724, denial of service on D-Bus: a message with an unknown header field cuts
-    # the program off the bus): the D-Bus side of Tauri's notification and single-instance plugins,
-    # built only for Linux. The desktop app ships for Windows. 5.19.0 has no fix (the fix is 6.9.0 and
-    # later) and the two plugins ask for zbus ^5. Checked 2026-12-27: `cargo tree --locked --target
-    # x86_64-pc-windows-msvc -e normal,build` (and aarch64-apple-darwin, x86_64-apple-darwin) in
-    # desktop/src-tauri shows no zbus; for x86_64-unknown-linux-gnu it shows 5.19.0 and 6.5.0.
-    # Look again when the desktop app is built for Linux, or when the plugins accept zbus 6.9 or later.
-    { id = "RUSTSEC-2026-0724", reason = "Linux D-Bus only, through Tauri's notification and single-instance plugins; the desktop app ships for Windows; no zbus 5.x fix" },
 ]
 
 [licenses]

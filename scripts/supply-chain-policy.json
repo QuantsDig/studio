@@ -17,7 +17,6 @@
   },
   "stale": { "osvDays": 3, "rustsecDays": 7, "runHours": 30, "successHours": 48 },
   "exceptions": [
-    { "id": "X-RUSTSEC-2026-0724", "kind": "rustsec", "subject": "RUSTSEC-2026-0724", "reason": "zbus (D-Bus denial of service) comes only with the Linux side of Tauri's notification and single-instance plugins; `cargo tree --target` for Windows and macOS shows no zbus (checked 2026-12-27); the desktop app ships for Windows; zbus 5.x has no fix and the plugins ask for ^5 (mirrors deny.toml `ignore`)", "owner": "環境側", "expires": "2027-03-31" },
     { "id": "X-RUSTSEC-2024-0429", "kind": "rustsec", "subject": "RUSTSEC-2024-0429", "reason": "glib 0.18 (VariantStrIter) comes only with the GTK side of Tauri, built for a Linux desktop window; the desktop app ships for Windows (mirrors deny.toml `ignore`)", "owner": "環境側", "expires": "2027-06-30" },
     { "id": "X-LICENSE-MPL-RUST", "kind": "rust-license", "subject": "cssparser,cssparser-macros,dtoa-short,option-ext,selectors", "reason": "MPL-2.0 (file-level copyleft) comes only with the desktop window (Tauri's HTML and CSS parsing); the crates are used unchanged and the third-party notice names them (mirrors deny.toml `exceptions`)", "owner": "環境側", "expires": "2027-06-30" },
     { "id": "X-NPM-INSTALL-FSEVENTS", "kind": "npm-install-script", "subject": "fsevents", "reason": "macOS-only optional dependency of a development tool (file watching); built with the screen's tests, not part of what is handed out", "owner": "環境側", "expires": "2027-06-30" },
