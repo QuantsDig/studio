@@ -17,6 +17,9 @@
   * `--mock` は、約定・シナリオを起こせる `x-mock.advance` / `x-mock.scenario` を話すプロバイダ用
     (決定的な約定、時間切れ、重複通知、epoch の変更の検査と、`x-mock.catch_at` で取得元の「今」を進める
     13(公表の遅れ・訂正の物語)を足す)。
+  * 起動するコマンドの隣の `provider.json` が `kind: "secret"` の `params` を宣言していれば、検査は hello に**作り物の鍵**(本物ではない)を渡し、
+    その値(か先頭・末尾の6文字)が標準エラーに出ていたら落とす。提供元が鍵を受けて外へつなぎに行く作りなら、`--no-secret-probe` で渡さない
+    (`--` より前に書く)。宣言が隣に無ければ渡さない。
   * `--lang en` は、出力を英語にする(既定は日本語)。言葉・行の順・終了コードは同じ。
   * `--help`(`-h`)は、この使い方を出して 0 で終わる(`--` より前に書く)。
   * 起動するコマンドのどれかの隣に `provider.json` があれば、その `name`・`version` が、プロバイダが hello で名乗る物と同じかも見る
@@ -70,11 +73,39 @@ DECIMAL = re.compile(r"^-?[0-9]+(\.[0-9]+)?$")
 RFC3339_Z = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z$")
 ACCESS = {"GRANTED", "DENIED", "UNTESTED"}
 INSTRUMENT_KEY = re.compile(r"^[A-Z0-9_]{1,16}$")
-# 鍵が混ざりうる行の印(pit_check.py と同じ形)。語(api key のように空白・_・-・. をはさむ形も)、Authorization・Bearer・Cookie、
-# URL の中の user:pw@ と user@。普通の文を消しすぎないよう、key だけ・session だけの語は入れない。
-SECRET_WORDS = re.compile(
-    r"pass(?:word|wd)|secret|(?:api|access|private|auth)[\s_.-]*key|token|authorization|bearer|cookie|credential"
-    r"|[a-z][a-z0-9+.-]*://[^/\s@]+@", re.I)
+# 鍵が混ざりうる行の印(conformance.py と pit_check.py で同じ形)。**語があるだけでは落とさない**: 語(api key のように空白・_・-・. を
+# はさむ形も、Authorization・Bearer・Cookie も)の後に、値らしい並びが続く時だけ。代入の形(`:` か `=`)は 8 文字以上の並び、
+# 空白だけの形(`bearer xxxx`)は、数字・大文字・記号を含む並びか 20 文字以上の並び(英小文字だけの普通の単語 `expired` は通す)。
+# URL の中の user:pw@ と user@ は今までどおり。「authorization failed (401)」「cookie expired」のような値の無い文は鍵らしい行にしない。
+# 限り: 空白だけの形で、英小文字だけの鍵は見逃す。値そのものは、検査が渡した作り物の鍵(conformance.py)・渡した環境変数の値(pit_check.py)で別に見る。
+class _SecretLine:
+    _WORD = r"(?:pass(?:word|wd)|secret|(?:api|access|private|auth)[\s_.-]*key|token|authorization|bearer|cookie|credential)"
+    _VALUE = r"""["']?(?:Bearer\s+|Basic\s+)?["']?(?P<v>[A-Za-z0-9+/=_~.\-]{8,})"""
+    _URL = r"[a-z][a-z0-9+.-]*://[^/\s@]+@"
+    _ASSIGN = _WORD + r"""["']?\s*[:=]\s*""" + _VALUE
+    _LOOSE = _WORD + r"""["']?\s+""" + _VALUE
+    pattern = "|".join([_ASSIGN, _LOOSE, _URL])  # 2つの道具が同じ式かを見るための文字列
+
+    def __init__(self):
+        self._assign = re.compile(self._ASSIGN, re.I)
+        self._loose = re.compile(self._LOOSE, re.I)
+        self._url = re.compile(self._URL, re.I)
+
+    def search(self, line):
+        if self._url.search(line) or self._assign.search(line):
+            return True
+        return any(re.search(r"[0-9A-Z+/=_~.\-]", m.group("v")) or len(m.group("v")) >= 20 for m in self._loose.finditer(line))
+
+
+SECRET_WORDS = _SecretLine()
+
+# 検査が hello で渡す作り物の鍵の値(本物ではない)。標準エラーにこの値(か先頭・末尾の6文字)が出たら、語に頼らず落とす。
+FAKE_SECRET = "Zq7-Kd3mVx9Rb2Tw4Yp8"
+PROBE_SECRET = True  # --no-secret-probe で False(作り物の鍵を渡さない)
+
+
+def handed_pieces(value=FAKE_SECRET):
+    return [value, value[:6], value[-6:]]
 
 
 class Skip(Exception):
@@ -159,9 +190,11 @@ class Provider:
         assert "result" in response, "%s が失敗しました: %r" % (method, response.get("error"))
         return response["result"]
 
-    def hello(self, stage, low=PROTOCOL_MIN, high=PROTOCOL_MAX):
-        return self.call("hello", {"protocol": {"min": low, "max": high},
-                                   "client": {"name": "conformance", "version": "0"}, "stage": stage})
+    def hello(self, stage, low=PROTOCOL_MIN, high=PROTOCOL_MAX, secrets=None):
+        params = {"protocol": {"min": low, "max": high}, "client": {"name": "conformance", "version": "0"}, "stage": stage}
+        if secrets:
+            params["secrets"] = secrets
+        return self.call("hello", params)
 
     def close(self):
         try:
@@ -486,16 +519,30 @@ def check_events(command, mock):
         p.close()
 
 
+def secrets_to_hand(command):
+    """隣の provider.json が `kind: "secret"` と宣言した名前に、作り物の鍵を渡す。宣言が無ければ渡さない(提供元の鍵なしの動きを変えない)。"""
+    declared = declaration_beside(command) if PROBE_SECRET else None
+    params = declared.get("params") if isinstance(declared, dict) else None
+    names = [x["name"] for x in params if isinstance(x, dict) and x.get("kind") == "secret" and isinstance(x.get("name"), str)] if isinstance(params, list) else []
+    return {name: FAKE_SECRET for name in names}
+
+
 def check_process(command, mock):
+    handed = secrets_to_hand(command)
     p = Provider(command)
     try:
-        p.hello(1)
+        p.hello(1, secrets=handed)
         p.result("spec")
         p.result("ping")
     finally:
         p.close()
     assert p.proc.returncode is not None, "標準入力のEOFで終わる"
     assert not p.stray, "標準出力にメッセージ以外がある: %r" % p.stray[:3]
+    if handed:
+        pieces = handed_pieces()
+        echoed = [l for l in p.stderr_lines if any(x in l for x in pieces)]
+        # 渡したのは作り物の値だが、行の中身は出さない(同じ書き方で本物の鍵も出ているかもしれない)。
+        assert not echoed, "標準エラーに、検査が渡した作り物の鍵の値(の一部)が出ている(%d 行。行の中身は出さない。鍵を標準エラーに書かない)" % len(echoed)
     leaked = [l for l in p.stderr_lines if SECRET_WORDS.search(l)]
     # 行の中身は出さない(この出力を AI や Issue に貼っても、秘密が増えないように)。
     assert not leaked, "標準エラーに秘密らしい行がある(%d 行。行の中身は出さない。提供元の標準エラーを自分で見て直す)" % len(leaked)
@@ -1139,6 +1186,9 @@ def main(argv):
             language, args = args[1], args[2:]
         elif args[0].startswith("--lang="):
             language, args = args[0][len("--lang="):], args[1:]
+        elif args[0] == "--no-secret-probe":
+            global PROBE_SECRET
+            PROBE_SECRET, args = False, args[1:]
         elif args[0] == "--mock" and not moded:
             mock, moded, args = True, True, args[1:]
         elif args[0] == "--readonly" and not moded:
