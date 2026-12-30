@@ -21,6 +21,8 @@ struct Fake {
     calls: RefCell<Vec<(String, Value)>>,
     /// How many of the next protective orders are refused.
     refuse_guards: Cell<u32>,
+    /// The code of the refusals of the protective orders (`BROKER_REJECTED` unless set).
+    refuse_code: RefCell<Option<String>>,
     /// The next protective orders are refused for the company's rate (`RATE_LIMITED`).
     rate_limit_guards: Cell<u32>,
     /// The next order is taken and its answer is lost.
@@ -29,6 +31,9 @@ struct Fake {
     hide_record: Cell<bool>,
     /// The next order never reaches the broker (its answer is lost, and nothing is kept).
     drop_order: Cell<bool>,
+    /// The order placed as the n-th call of `orders.place` (from 1) never reaches the broker, and its answer is
+    /// lost (0: none).
+    drop_place_number: Cell<u32>,
     /// The positions as read are these, whatever has happened since (a reading that is late).
     stale_positions: RefCell<Option<Vec<Value>>>,
     /// The stale reading is given for this many more calls; after them the positions are read as they stand, or
@@ -63,10 +68,12 @@ impl Fake {
             fills: RefCell::default(),
             calls: RefCell::default(),
             refuse_guards: Cell::new(0),
+            refuse_code: RefCell::new(None),
             rate_limit_guards: Cell::new(0),
             lose_answer: Cell::new(false),
             hide_record: Cell::new(false),
             drop_order: Cell::new(false),
+            drop_place_number: Cell::new(0),
             list_hides_filled: Cell::new(false),
             positions_fail: Cell::new(false),
             stale_positions: RefCell::new(None),
@@ -129,6 +136,15 @@ impl Fake {
             return Called::Ok(known.clone());
         }
         if self.drop_order.replace(false) {
+            return Called::Unknown("TIMEOUT".to_owned());
+        }
+        let nth = self
+            .calls
+            .borrow()
+            .iter()
+            .filter(|(method, _)| method == "orders.place")
+            .count();
+        if nth as u32 == self.drop_place_number.get() {
             return Called::Unknown("TIMEOUT".to_owned());
         }
         let pair = params["instrument"]["symbol"].as_str().unwrap().to_owned();
@@ -229,7 +245,12 @@ impl Fake {
             }
             if self.refuse_guards.get() > 0 {
                 self.refuse_guards.set(self.refuse_guards.get() - 1);
-                return Called::Refused("BROKER_REJECTED".to_owned());
+                return Called::Refused(
+                    self.refuse_code
+                        .borrow()
+                        .clone()
+                        .unwrap_or_else(|| "BROKER_REJECTED".to_owned()),
+                );
             }
             record["state"] = json!("PENDING");
         }
@@ -849,6 +870,87 @@ fn a_stop_that_is_not_taken_is_tried_three_times_and_then_said() {
     assert_eq!(desk.fake.placed().len(), 4);
     assert!(desk.held()["positions"][0]["protect"].is_null());
     assert_eq!(desk.fake.positions.borrow().len(), 1);
+}
+
+#[test]
+fn a_stop_refused_by_the_rules_or_a_right_is_not_sent_again_and_is_said_at_once() {
+    for code in [
+        "ORDER_NOT_ALLOWED",
+        "TERMS_ACCEPT_REQUIRED",
+        "READ_ONLY_STAGE",
+        "AUTH_REQUIRED",
+        "ACCOUNT_AMBIGUOUS",
+    ] {
+        let desk = Desk::new();
+        desk.fake.refuse_guards.set(1);
+        *desk.fake.refuse_code.borrow_mut() = Some(code.to_owned());
+        let (_, plan) = desk.arm(buy(Some("20")));
+        let (_, pressed) = desk.press(&plan);
+        assert_eq!(pressed["state"], "STOPPED", "{code}: {pressed}");
+        assert_eq!(pressed["stopped"]["code"], "PROTECT_NOT_ATTACHED", "{code}");
+        // The entry and the one refused stop: nothing more, however long it waits.
+        for _ in 0..4 {
+            desk.later(PROTECT_GAP_MS);
+            desk.tick();
+        }
+        assert_eq!(desk.fake.placed().len(), 2, "{code}: not sent again");
+        assert_eq!(desk.fake.positions.borrow().len(), 1);
+        assert!(desk.held()["positions"][0]["protect"].is_null());
+    }
+}
+
+#[test]
+fn a_stop_the_broker_refused_is_sent_again_with_the_same_price_only_three_times() {
+    let desk = Desk::new();
+    desk.fake.refuse_guards.set(3);
+    let (_, plan) = desk.arm(buy(Some("20")));
+    let (_, pressed) = desk.press(&plan);
+    assert_eq!(pressed["state"], "RUNNING");
+    for _ in 0..4 {
+        desk.later(PROTECT_GAP_MS);
+        desk.tick();
+    }
+    let placed = desk.fake.placed();
+    // The entry, then the stop three times (a name of its own each), the same price each time; then it stops.
+    assert_eq!(placed.len(), 4, "{placed:?}");
+    let prices: Vec<&Value> = placed[1..]
+        .iter()
+        .map(|o| &o["order_type"]["stop_price"])
+        .collect();
+    assert!(
+        prices.iter().all(|p| *p == prices[0] && p.is_string()),
+        "{prices:?}"
+    );
+    assert_eq!(
+        desk.orders()["plans"][0]["stopped"]["code"],
+        "PROTECT_NOT_ATTACHED"
+    );
+    assert!(desk.held()["positions"][0]["protect"].is_null());
+}
+
+#[test]
+fn a_stop_with_no_answer_is_looked_up_and_never_sent_again() {
+    let desk = Desk::new();
+    // The stop is the second order; it never reaches the broker and its answer is lost.
+    desk.fake.drop_place_number.set(2);
+    let (_, plan) = desk.arm(buy(Some("20")));
+    let (_, pressed) = desk.press(&plan);
+    assert_eq!(pressed["state"], "RUNNING", "{pressed}");
+    let before = desk.fake.calls.borrow().len();
+    for _ in 0..4 {
+        desk.later(PROTECT_GAP_MS);
+        desk.tick();
+    }
+    assert_eq!(desk.fake.placed().len(), 2, "the stop is not sent again");
+    let looked = desk.fake.calls.borrow()[before..]
+        .iter()
+        .filter(|(method, _)| method == "orders.list")
+        .count();
+    assert!(looked >= 1, "it is looked up");
+    assert_eq!(
+        desk.orders()["plans"][0]["stopped"]["code"],
+        "ORDER_UNKNOWN"
+    );
 }
 
 #[test]
