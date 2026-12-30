@@ -433,6 +433,10 @@
   /* What the trial lacks is a line above the bar (wrapped, whole); the state and the two buttons keep their row. */
   .strategy-save-guide { position: absolute; left: 0; right: 0; bottom: 100%; padding: .3rem 1rem; white-space: normal; background: var(--surface); border-top: 1px solid var(--border); }
   .strategy-save-state { font-size: .8rem; }
+  /* English words are longer: the state takes a row of its own and the two buttons keep one line each (Japanese keeps the single row). */
+  html:lang(en) .strategy-save-bar { flex-wrap: wrap; row-gap: .4rem; }
+  html:lang(en) .strategy-save-state { flex: 1 0 100%; margin-right: 0; }
+  html:lang(en) .strategy-save-bar button { white-space: nowrap; padding: 0 .9rem; }
 }
 
 /* The asset chart's two lines: the line with the open positions at their prices (blue) and the staircase of what the sales have settled (dark); the space between is blue where the open positions are ahead of their cost, orange where behind. */
