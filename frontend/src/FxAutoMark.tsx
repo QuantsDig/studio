@@ -16,9 +16,9 @@ export function onThisMachine(host = typeof location === "undefined" ? "" : loca
 /** What taking a mark off does and does not do: said while a binding is marked and again once its mark is off. */
 export const unmarkFacts = (): string => t("fxam.unmarkFacts");
 
-/** The mark in a few words for the table: the account and the size of each entry, and the guard stop when set. */
+/** The mark in a few words for the table: the account, the size of each entry and how far the limit crosses (as saved, not changed), and the guard stop when set. */
 export function autoText(a: FxAuto, accountName?: string): string {
-  return t("fxam.auto", { account: accountName ?? a.account, size: num(Number(a.size)), guard: a.guard_stop_pips ? t("fxam.autoGuard", { pips: a.guard_stop_pips }) : "" });
+  return t("fxam.auto", { account: accountName ?? a.account, size: num(Number(a.size)), cross: a.cross_pips ? t("fxam.autoCross", { pips: a.cross_pips }) : "", guard: a.guard_stop_pips ? t("fxam.autoGuard", { pips: a.guard_stop_pips }) : "" });
 }
 
 /** How far the trial's trades went against them from their entry before they closed (fx_trial `worst_pips`, as a positive width). */
