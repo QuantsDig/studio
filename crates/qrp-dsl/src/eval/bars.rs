@@ -1061,6 +1061,10 @@ fn frames(
         {
             return Ok(Some(columns));
         }
+        if let Some(columns) = super::ema_cross::columns(&plan, primary.bars, from, &mut { first })?
+        {
+            return Ok(Some(columns));
+        }
     }
     frames_evaluated(&plan, primary, upper, calendar, from, carried)
 }

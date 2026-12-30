@@ -46,9 +46,11 @@ use qrp_data::decimal::{OFF as DECIMAL_OFF, SCALE as DECIMAL_SCALE, count as dec
 use sha2::{Digest, Sha256};
 
 pub(crate) mod bars;
+mod ema_cross;
 mod fuse;
 mod mean_cross;
 
+pub use ema_cross::{EmaCrossStats, ema_stats, reset_ema_stats, use_ema_cross};
 pub use mean_cross::{
     CrossForm, CrossStats, PackedColumn, PackedSet, reset_stats as reset_cross_stats,
     stats as cross_stats, use_integer_cross,

@@ -109,7 +109,7 @@ fn count(counter: &AtomicU64) {
 /// What a column holds at a bar, from the sign of `mean_a - mean_b` at it (`now`) and at the
 /// bar before (`before`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Form {
+pub(super) enum Form {
     /// `a > b & lag(a, 1) <= lag(b, 1)`
     CrossesUp,
     /// `a < b & lag(a, 1) >= lag(b, 1)`
@@ -122,14 +122,25 @@ enum Form {
 
 /// A rule that is a cross of the means of lengths `a` and `b` of one price of the bars.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-struct Cross {
-    form: Form,
-    a: usize,
-    b: usize,
-    price: FxField,
+pub(super) struct Cross {
+    pub(super) form: Form,
+    pub(super) a: usize,
+    pub(super) b: usize,
+    pub(super) price: FxField,
+    /// The `start` of the exponential means (a cross of simple means has none: `0`). Two crosses of one
+    /// price and spans with another `start` are other crosses: their signs are not shared.
+    pub(super) start: i64,
 }
 
+/// What the signs of a pair of means are held for: the price, the two lengths, the `start`.
+pub(super) type PairKey = (FxField, usize, usize, i64);
+
 impl Cross {
+    /// What the signs of this cross's pair of means are held for.
+    pub(super) fn key(&self) -> PairKey {
+        (self.price, self.a, self.b, self.start)
+    }
+
     /// The cross the node `root` of `plan` is, when it is one.
     fn of(plan: &Plan, root: usize) -> Option<Cross> {
         let node = |id: usize| &plan.nodes[id];
@@ -174,6 +185,7 @@ impl Cross {
                 a: la,
                 b: lb,
                 price,
+                start: 0,
             })
         };
         match op {
@@ -212,10 +224,10 @@ impl Cross {
 
 /// What the integer road works out of `plan` over `bars` from bar `from` on: the rules, one sign for each pair of
 /// means at each bar from `start - 1`, and `start`, the first bar whose cell is told here.
-struct Signed {
-    rules: Vec<Cross>,
-    signs: Vec<((FxField, usize, usize), Vec<i8>)>,
-    start: usize,
+pub(super) struct Signed {
+    pub(super) rules: Vec<Cross>,
+    pub(super) signs: Vec<(PairKey, Vec<i8>)>,
+    pub(super) start: usize,
 }
 
 /// [`Signed`], or `None` when the evaluator is to work the columns out.
@@ -289,9 +301,9 @@ fn signed<E>(plan: &Plan, bars: FxBarsRef<'_>, from: usize) -> Result<Option<Sig
     // One sign for a pair of means (of the same price) at each bar from `start - 1`:
     // `-1`, `0` or `1` for `mean_a - mean_b`. A pair is worked out once for the rules that
     // share it.
-    let mut signs: Vec<((FxField, usize, usize), Vec<i8>)> = Vec::new();
+    let mut signs: Vec<(PairKey, Vec<i8>)> = Vec::new();
     for rule in &rules {
-        let key = (rule.price, rule.a, rule.b);
+        let key = rule.key();
         if signs.iter().any(|(k, _)| *k == key) {
             continue;
         }
@@ -355,14 +367,24 @@ pub(super) fn columns<E>(
     begin: &mut dyn FnMut(usize) -> Result<Vec<BarColumn>, E>,
 ) -> Result<Option<Vec<BarColumn>>, E> {
     let n = bars.open_times.len();
-    let Some(Signed {
+    let Some(signed) = signed(plan, bars, from)? else {
+        return Ok(None);
+    };
+    built(signed, n, from, begin).map(Some)
+}
+
+/// The columns of `signed` (the signs of the pairs from bar `start - 1`) over `n` bars from bar `from` on.
+pub(super) fn built<E>(
+    signed: Signed,
+    n: usize,
+    from: usize,
+    begin: &mut dyn FnMut(usize) -> Result<Vec<BarColumn>, E>,
+) -> Result<Vec<BarColumn>, E> {
+    let Signed {
         rules,
         signs,
         start,
-    }) = signed(plan, bars, from)?
-    else {
-        return Ok(None);
-    };
+    } = signed;
     // The evaluator's cells of the first bars (a column from the series' first bar).
     let mut head = if from < start {
         begin(start)?.into_iter()
@@ -373,7 +395,7 @@ pub(super) fn columns<E>(
     for rule in &rules {
         let sign = &signs
             .iter()
-            .find(|(k, _)| *k == (rule.price, rule.a, rule.b))
+            .find(|(k, _)| *k == rule.key())
             .expect("a pair's signs")
             .1;
         let (now, before) = (&sign[1..], &sign[..sign.len() - 1]);
@@ -408,7 +430,7 @@ pub(super) fn columns<E>(
     }
     count(&TAKEN);
     CELLS.fetch_add((columns.len() * (n - from)) as u64, Ordering::Relaxed);
-    Ok(Some(columns))
+    Ok(columns)
 }
 
 /// The form of a cell of a [`PackedColumn`] (what the column holds at a bar, from the signs of
@@ -562,7 +584,7 @@ pub(super) fn packed<E>(
     for rule in &rules {
         let at = signs
             .iter()
-            .position(|(k, _)| *k == (rule.price, rule.a, rule.b))
+            .position(|(k, _)| *k == rule.key())
             .expect("a pair's signs");
         set.pair.push(at);
         set.forms.push(rule.form.into());
