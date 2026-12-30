@@ -1,6 +1,6 @@
 {
   "name": "ibkr",
-  "version": "0.6.7",
+  "version": "0.6.8",
   "protocol": {"min": "0.1", "max": "0.1"},
   "command": ["qrp-provider-ibkr", "--host", "{host}", "--port", "{port}", "--client-id", "{client_id}"],
   "params": [

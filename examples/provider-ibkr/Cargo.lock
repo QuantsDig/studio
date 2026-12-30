@@ -365,7 +365,7 @@ dependencies = [
 
 [[package]]
 name = "qrp-provider-ibkr"
-version = "0.6.7"
+version = "0.6.8"
 dependencies = [
  "getrandom",
  "ibapi",

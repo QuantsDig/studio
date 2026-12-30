@@ -1,6 +1,6 @@
 {
   "name": "ibkr",
-  "version": "0.6.7",
+  "version": "0.6.8",
   "protocol": {"min": "0.1", "max": "0.1"},
   "transport": {"kind": "uds", "path": "~/.qrp-rs/providers/ibkr.sock"},
   "needs": ["qrp-provider-ibkr --attach を、先に動かしておく(接続先のポート・client id は、そちらの起動引数に持つ)。IB Gateway(ペーパー 4002)がペーパー口座(DU…)でログイン済み"]
