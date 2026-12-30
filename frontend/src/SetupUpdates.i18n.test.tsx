@@ -47,6 +47,9 @@ it("reads the badge, the notice, the update section and its reasons in English",
   const text = texts(section.container);
   expect(text).toContain("Current version 2026.12.5 · Last checked");
   expect(text).toContain("Check for updates (at launch, and once a day)");
+  expect(text).toContain("Open the download page");
+  expect(text).toContain("To install it, download the new installer from that page and run it.");
+  expect(text).not.toMatch(/invit|e-?mail address/i);
   expect(text).toContain("Notices (2, 2 unread)");
   expect(text).toContain("Important");
   expect(text).toContain("Mark as read");

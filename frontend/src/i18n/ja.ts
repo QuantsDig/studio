@@ -521,7 +521,7 @@ export const ja = {
   "upd.current.none": "番号なし（アプリから起動していないため。アプリ版では版の番号が出ます）",
   "upd.current.checked": " ・ 最後に確かめた時刻 {at}",
   "upd.download": "ダウンロードのページを開く",
-  "upd.download.note": "ページは招待のメールアドレスで入ります。入れるときは、新しいインストーラを動かします。",
+  "upd.download.note": "入れるときは、そのページから新しいインストーラを落として、動かします。",
   "upd.notes": "{v} で変わったこと",
   "upd.switch": "更新の確認（起動したときと、1日1回）",
   "upd.checkNow": "今すぐ確かめる",

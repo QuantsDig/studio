@@ -510,7 +510,7 @@ export const en: Partial<Record<MessageKey, string>> = {
   "upd.current.none": "No number (it was not launched from the app; the app version shows a version number)",
   "upd.current.checked": " · Last checked {at}",
   "upd.download": "Open the download page",
-  "upd.download.note": "You enter the page with the email address of your invitation. To install it, run the new installer.",
+  "upd.download.note": "To install it, download the new installer from that page and run it.",
   "upd.notes": "What changed in {v}",
   "upd.switch": "Check for updates (at launch, and once a day)",
   "upd.checkNow": "Check now",
