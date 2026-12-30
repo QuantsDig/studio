@@ -18,7 +18,7 @@ EN = {
     "同じ接続の epoch は同じ": "epoch is the same within one connection",
     "再接続で epoch が変わる": "epoch changes on reconnect",
     "標準出力にメッセージ以外がある: %r": "stdout has something other than messages: %r",
-    "標準エラーに秘密らしい語がある: %r": "stderr has a word that looks like a secret: %r",
+    "標準エラーに秘密らしい行がある(%d 行。行の中身は出さない。提供元の標準エラーを自分で見て直す)": "stderr has %d line(s) that look like they hold a secret (the lines are not shown; look at the provider's own stderr and fix it)",
     "宣言した期間の行を返す": "returns rows for the declared period",
     "max_span_s を超える期間は next_from で続きを知らせる": "a period longer than max_span_s is continued with next_from",
     "from >= to は INVALID_PARAMS": "from >= to is INVALID_PARAMS",

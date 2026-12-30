@@ -33,6 +33,9 @@ def version(text):
 
 def serve(low, high, kind):
     """相手の本体: hello・spec・ping だけに答える。範囲は low〜high、kind は spec の中身を決める。"""
+    if kind.startswith("stderr="):  # 標準エラーに1行書いて始まる相手(偽の値だけを使う)
+        sys.stderr.write(kind[len("stderr="):] + "\n")
+        sys.stderr.flush()
     for line in sys.stdin:
         request = json.loads(line)
         method, params = request["method"], request.get("params") or {}
@@ -105,6 +108,64 @@ class Hello(unittest.TestCase):
         with self.assertRaises(AssertionError) as why:
             conformance.check_hello(broken, False)
         self.assertIn("detail.provider", str(why.exception))
+
+
+class StandardError(unittest.TestCase):
+    """標準エラーに鍵が混ざりうる行(偽の値だけ)を、検査が落とし、落とす文に行の中身を出さないこと。"""
+
+    SECRET_LINES = [
+        "api key = FAKE-API-KEY-VALUE-1",
+        "Authorization: Bearer FAKEBEARER0123456789",
+        "Cookie: sid=FAKECOOKIE-abcdef",
+        "GET https://fakeuser:fakepass-xyz@example.invalid/data",
+        "GET https://fakeuser123@example.invalid/data",
+        "password=FAKEPASSWORD",
+        "x-api-key: FAKEHEADERVALUE",
+    ]
+    PLAIN_LINES = [
+        "FileNotFoundError: [Errno 2] No such file or directory: 'missing.csv'",
+        "the key 'entity' is missing in row 3",
+        "a monkey and a keyboard, key pressed",
+        "GET https://example.invalid/data?mail=someone@example.invalid",
+        "contact someone@example.invalid about the session",
+    ]
+
+    def test_each_form_that_may_hold_a_key_is_caught_without_showing_the_line(self):
+        for line in self.SECRET_LINES:
+            with self.assertRaises(AssertionError, msg=line) as why:
+                conformance.check_process(peer("0.1", "0.2", "stderr=" + line), False)
+            text = str(why.exception)
+            self.assertIn("秘密らしい行がある(1 行", text)
+            self.assertNotIn("fake", text.lower(), "the line is not echoed: " + line)
+
+    def test_an_ordinary_line_is_not_taken_for_a_key(self):
+        for line in self.PLAIN_LINES:
+            conformance.check_process(peer("0.1", "0.2", "stderr=" + line), False)
+
+    def test_pit_check_hides_the_same_lines_and_pieces_of_a_passed_value(self):
+        import importlib.util
+        path = os.path.join(os.path.dirname(HERE), "provider-series", "pit_check.py")
+        spec = importlib.util.spec_from_file_location("pit_check_under_test", path)
+        pit = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(pit)
+        # The two tools hold the same pattern (they are written twice, as each is a single file).
+        self.assertEqual(pit.SECRET_WORDS.pattern, conformance.SECRET_WORDS.pattern)
+        for line in self.SECRET_LINES:
+            self.assertTrue(pit.SECRET_WORDS.search(line), line)
+        for line in self.PLAIN_LINES:
+            self.assertFalse(pit.SECRET_WORDS.search(line), line)
+        # A value passed in the environment: the whole value, and for a key-like long value its first and last 6 characters.
+        env = {"PATH": "/usr/bin", "KEY_A": "fakeKEY-0123456789-end", "SHORT": "abc", "A_PATH": "/home/fake/some/long/path", "TEXT": "fake long text value"}
+        pieces = pit.secret_pieces(env)
+        self.assertIn("fakeKEY-0123456789-end", pieces)
+        self.assertIn("fakeKE", pieces)
+        self.assertIn("89-end", pieces)
+        self.assertIn("abc", pieces)
+        self.assertNotIn("/usr/bin", pieces)
+        # A path or a text with spaces is hidden as a whole only, not by its pieces (they are in ordinary lines).
+        self.assertIn("/home/fake/some/long/path", pieces)
+        self.assertNotIn("/home/", pieces)
+        self.assertNotIn("fake l", pieces)
 
 
 TEMPLATE = os.path.join(os.path.dirname(HERE), "provider-template")

@@ -72,6 +72,18 @@ if MODE == "crash":
     sys.stderr.write("auth failed with token=abc123SECRETWORD\n")
     sys.stderr.write("the value is " + os.environ["PIT_TEST_VALUE"] + " here\n")
     sys.exit(1)
+if MODE == "leaks":
+    sys.stderr.write("the key 'entity' is missing in row 3\n")
+    sys.stderr.write("api key = FAKE-API-KEY-VALUE-1\n")
+    sys.stderr.write("Authorization: Bearer FAKEBEARER0123456789\n")
+    sys.stderr.write("Cookie: sid=FAKECOOKIE-abcdef\n")
+    sys.stderr.write("GET https://fakeuser:fakepass-xyz@example.invalid/data\n")
+    sys.exit(1)
+if MODE == "pieces":
+    sys.stderr.write("the key 'entity' is missing in row 3\n")
+    sys.stderr.write("the start of the value: hunter, and then more\n")
+    sys.stderr.write("the end of the value is -value\n")
+    sys.exit(1)
 if MODE == "silent":
     sys.exit(1)
 SPEC = {"provider": {"name": "fake-pit", "version": "1"}, "protocol": {"min": "0.1", "max": "0.2"},
@@ -210,6 +222,31 @@ fn a_provider_that_does_not_start_shows_the_end_of_its_standard_error_without_wh
     let (code, _, error) = check_fake("silent", "[]");
     assert_eq!(code, 3, "{error}");
     assert!(error.contains("何も書かずに終わりました"), "{error}");
+}
+
+#[test]
+fn the_forms_of_a_key_in_the_standard_error_are_not_shown_and_an_ordinary_line_is() {
+    // A word with a space in it, a header, a cookie, and a user:password put into an address: made-up values only.
+    let (code, _, error) = check_fake("leaks", "[]");
+    assert_eq!(code, 3, "{error}");
+    assert!(
+        error.contains("the key 'entity' is missing in row 3"),
+        "{error}"
+    );
+    for fake in ["FAKE", "fakeuser", "fakepass"] {
+        assert!(!error.contains(fake), "{fake} is shown: {error}");
+    }
+    assert_eq!(error.matches("この行は出さない").count(), 4, "{error}");
+    // A part of a passed value: its first or last six characters alone are enough to hide the line.
+    let (code, _, error) = check_fake("pieces", "[]");
+    assert_eq!(code, 3, "{error}");
+    assert!(
+        error.contains("the key 'entity' is missing in row 3"),
+        "{error}"
+    );
+    assert!(!error.contains("hunter"), "{error}");
+    assert!(!error.contains("-value"), "{error}");
+    assert_eq!(error.matches("この行は出さない").count(), 2, "{error}");
 }
 
 #[test]
