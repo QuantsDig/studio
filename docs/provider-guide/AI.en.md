@@ -1,4 +1,4 @@
-<!-- i18n: source=AI.md sha256=33116640657c -->
+<!-- i18n: source=AI.md sha256=e16b2e395bc3 -->
 # Document to hand to an AI: build a QuantsDig provider
 
 English edition of [AI.md](AI.md). The Japanese text is the original; `node scripts/i18n-sync.mjs check` reports when the Japanese changed after this text was written.
@@ -109,6 +109,8 @@ Without `provider.name`, `protocol`, `kind` (always `"external"` for an outside 
 
 ## 5. The order of work
 
+**If the user only wants to pass data (a series), start from `examples/provider-series/`, not from the template that reads accounts** (replace the `SOURCE` (10 lines) of `provider.py` with code that reads the user's data; for the check, run `pit_check.py` as well as `conformance.py --readonly` in 4. below). **If you know the time at which the source published a row, put it in `published_at` (a UTC RFC 3339 time); if you do not, do not guess one** (leave it out). Past data with no publication time is stored, but does not show up in a read at a given point in time. Tell the user this ([the guide](README.md) section 2, "Passing a file of your own"). Steps 1. and 2. below are for a provider that reads accounts.
+
 1. Start from `examples/provider-template/provider.py` (for another language, copy the same behavior).
 2. Replace `read_accounts`, `read_balance` and `read_positions` with code that calls the company's API. Use only the calls in the official documentation, and keep the company's limits (the number of calls) inside the provider (QuantsDig does not know each company's limits).
 3. Write a test that does not call the company's API. Put a sample of the company's answer (with made-up values) and check only the function that turns it into the shape of the answer.
@@ -132,6 +134,7 @@ Without `provider.name`, `protocol`, `kind` (always `"external"` for an outside 
 - [ ] Even when an exception happens, it returns an `INTERNAL` failure, and does not log the text of the exception (a key or a value can be in it).
 - [ ] `name`, `version` and `protocol` agree between `spec` and `provider.json`.
 - [ ] You told the user, as it is, what you did not know and what you did not check (for example, how it behaves with several accounts).
+- [ ] For a series, you did not guess a `published_at` for a row whose publication time you do not know. You told the user the number of rows with no publication time that `pit_check.py` prints at the end under "can it be used in past trials" ("no failure" does not mean that the rows can be read in a past trial).
 - [ ] If you declared a series (`data.datasets`), you ran `pit_check.py` as well as `conformance.py --readonly` (which reads no rows, so does not see the mistakes of the answers; add `--env-pass` if an environment variable changes the behavior), and check 12 and C0 have no failure. These two fail only what QuantsDig does not use or refuses (`FIELD_TYPE_NOT_USED`, `ENTITY_NOT_USED`, `NAME_NOT_USED`, a value passed as a JSON number, a field that is not declared, and the like; see "When QuantsDig does not use a series, and when it refuses an answer" in the [guide](README.en.md)). Not failing is not proof that QuantsDig will take it in (a disagreement with a declaration taken in before, the confirmation of the terms of storage, and the real values cannot be seen by the kit). You also told the user that a `terms.storable` left at `UNKNOWN` is not taken in.
 
 ## 7. When you add market data or orders

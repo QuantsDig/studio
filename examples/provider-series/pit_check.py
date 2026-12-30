@@ -41,8 +41,9 @@ import re
 import shlex
 import subprocess
 import sys
+import threading
 import time
-from collections import Counter
+from collections import Counter, deque
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 
@@ -355,15 +356,42 @@ class Budget:
         self.last = time.monotonic()
 
 
+SECRET_WORDS = re.compile(r"password|passwd|secret|api[_-]?key|token", re.I)  # conformance.py と同じ語
+TAIL_LINES = 5      # 起動できなかった時に出す、標準エラーの最後の行数
+TAIL_WIDTH = 200    # 1行に出す長さの上限(超えた分は切る)
+ENDED = []          # 答えずに終わったプロバイダー(最後の1つ。標準エラーを出すために覚える)
+
+
 class ProcessClient:
     """プロバイダーを1つ起動して、1行1JSON で頼む。環境は空にして、PATH などと渡すと決めた変数だけを渡す。"""
 
     def __init__(self, command, env, budget):
         self.budget = budget
-        self.proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                     env=env, text=True, encoding="utf-8")
+        self.env_values = [v for k, v in env.items() if len(v) >= 3 and k not in ("PATH", "SystemRoot")]  # 標準エラーに値が混ざっていたら伏せるため(値は出さない)
+        self.proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                     env=env, text=True, encoding="utf-8", errors="replace")
+        self.tail = deque(maxlen=50)
+        self.drain = threading.Thread(target=self._drain, daemon=True)  # 溜めずに読み続ける(詰まって固まらないように)
+        self.drain.start()
         self.next_id = 0
         self.call("hello", {"protocol": {"min": "0.1", "max": "0.4"}}, counted=False)
+
+    def _drain(self):
+        try:
+            for line in self.proc.stderr:
+                self.tail.append(line)
+        except (OSError, ValueError):
+            pass
+
+    def stderr_lines(self):
+        """標準エラーの最後の数行。鍵が混ざりうる行(秘密らしい語、渡した環境変数の値)は中身を出さない。"""
+        shown = []
+        for line in list(self.tail)[-TAIL_LINES:]:
+            text = "".join(c if c.isprintable() or c == "\t" else "?" for c in line.rstrip("\r\n"))
+            if SECRET_WORDS.search(text) or any(v in text for v in self.env_values):
+                text = tr("(秘密らしい語か、渡した環境変数の値を含むので、この行は出さない)")
+            shown.append(text if len(text) <= TAIL_WIDTH else text[:TAIL_WIDTH] + tr("…(長いので切った)"))
+        return shown
 
     def call(self, method, params, counted=True):
         if counted:
@@ -373,6 +401,12 @@ class ProcessClient:
         self.proc.stdin.flush()
         line = self.proc.stdout.readline()
         if not line:
+            try:
+                self.proc.wait(timeout=2)  # 終わった直後の標準エラーまで読めるように、少しだけ待つ
+            except subprocess.TimeoutExpired:
+                pass
+            self.drain.join(timeout=1)
+            ENDED[:] = [self]
             raise Stop(tr("プロバイダーが答えずに終わりました(%s)") % method)
         reply = json.loads(line)
         if "error" in reply:
@@ -389,6 +423,40 @@ class ProcessClient:
             self.proc.wait(timeout=5)
         except (OSError, subprocess.TimeoutExpired):
             self.proc.kill()
+
+
+def show_usability():
+    """「検査の失敗なし」と「過去の試算で使える」は別のこと。公表時刻の無い行の数と、その行がどう読まれるかを言う。
+    合否・終了コードは変えない(事実の表示だけ。公表の遅れの推定はしない)。"""
+    stamped, unstamped = PUB["stamped"], PUB["unstamped"]
+    if stamped is None:
+        return
+    print(tr("\n# 過去の試算で使えるか(上の合否とは別。最後に全期間を読んだ答え %d 行について)") % (stamped + unstamped))
+    print(tr("  公表時刻つき %d 行・公表時刻なし %d 行") % (stamped, unstamped))
+    if unstamped == 0:
+        if stamped:
+            print(tr("  どの行も公表時刻を持つ。過去分として取り込んでも、その公表時刻から、時点を指定した読みに出る"
+                     "(公表時刻が取得元の事実かは、この検査では分からない。C6 の行を見る)"))
+        return
+    if stamped == 0:
+        print(tr("  公表時刻つきの行が1行も無い。"))
+    print(tr("  - 公表時刻の無い行は、過去分として取り込む場合(最初の取り込みが最後まで届く前の行、期間を指定して読み直した行)、"
+             "保存されても、時点を指定した読み(QQL の as_of、Strategy の import alt)には出ない"))
+    print(tr("  - 取り込みが一度最後まで届いた後に、続けて取る行は、取り込んだ時刻から読める(この行まで使えないという意味ではない)"))
+    print(tr("  - 公表時刻が分かるなら published_at に入れる。分からないなら、推し量って入れない(provider.md 4.8)"))
+
+
+def show_stderr_tail():
+    """答えずに終わったプロバイダーの、標準エラーの最後の数行(起動できなかった理由は、ここに出ることが多い)。"""
+    if not ENDED:
+        return
+    lines = ENDED[0].stderr_lines()
+    if lines:
+        print(tr("プロバイダーの標準エラーの最後の %d 行(秘密らしい語・渡した環境変数の値を含む行は出さない):") % len(lines), file=sys.stderr)
+        for line in lines:
+            print("  " + line, file=sys.stderr)
+    else:
+        print(tr("プロバイダーは標準エラーに何も書かずに終わりました(起動コマンド・パス・必要な環境変数(--env-pass)を確かめてください)"), file=sys.stderr)
 
 
 class Mutant:
@@ -467,6 +535,7 @@ def base_env_names():
 # 読み出し
 # ---------------------------------------------------------------------------
 
+PUB = {"stamped": None, "unstamped": None}  # 最後に全期間を読んだ答えの、公表時刻つきの行数と、公表時刻の無い行数
 FORM = {"count": 0, "messages": [], "outside": 0}  # 本体が断る答えの数と最初の数件の理由、頼んだ期間の外の行を返した答えの数
 
 
@@ -567,6 +636,7 @@ def period_value(kind, text):
 
 def run_checks(target, nows, live_wait, report, quiet_untested=False):
     FORM.update(count=0, messages=[], outside=0)
+    PUB.update(stamped=None, unstamped=None)
     # 取得元の今の並び(固定の入口がある時)。無ければ実時計の1回(または時間をあけた2回)。
     fixture = target.now_env is not None
     schedule = list(nows) if fixture else [None] + ([None] if live_wait > 0 else [])
@@ -770,6 +840,7 @@ def run_checks(target, nows, live_wait, report, quiet_untested=False):
 
     # C6(合否にしない)
     stamped = [r for r in last.rows if r.get("published_at")]
+    PUB.update(stamped=len(stamped), unstamped=len(last.rows) - len(stamped))
     if len(stamped) < 3:
         report.add("C6", "UNTESTED", tr("公表時刻つきの行が3行未満(推し量りの疑いを見られない)"))
     else:
@@ -983,6 +1054,7 @@ def main():
         if isinstance(error, OSError) and command:
             what += tr("(起動しようとした物: %s。引用符・パスを確かめてください)") % os.path.basename(command[0])
         print(tr("プロバイダーを起動できません: %s") % tr(what), file=sys.stderr)
+        show_stderr_tail()
         return 3
     if args.dataset:
         datasets = [d for d in datasets if d.get("id") == args.dataset]
@@ -1002,12 +1074,14 @@ def main():
         run_checks(target, nows if fixture else [], args.live_wait, report)
     except Stop as stop:
         print(tr("止めました: %s") % tr(stop), file=sys.stderr)
+        show_stderr_tail()
         return 3
     except ProviderError as error:
         print(tr("プロバイダーが断りました(%s)") % error.code, file=sys.stderr)
         return 3
 
     print(tr("\n# data.read を呼んだ回数: %d") % budget.calls)
+    show_usability()
     passed_n, failed, untested = report.count("PASS"), report.count("FAIL"), report.count("UNTESTED")
     if failed:
         print(tr("結果: 失敗 %d 件(合格 %d・未検査 %d)。落ちた性質は上の「失敗」の行") % (failed, passed_n, untested))
