@@ -2756,6 +2756,29 @@ it("keeps 試算する in its place while a run goes (pressed again, it does not
   expect(calls.filter(c => c.url.includes("/cancel"))).toEqual([]);
 });
 
+it("tells in both languages, in the public demo, that the list is not added to and the example runs as is; the usual wording stays outside the demo", async () => {
+  const { setPublicDemo } = await import("./publicDemo");
+  const refused = () => [403, { error: { code: "PUBLIC_DEMO_NOT_ALLOWED", message: "公開デモでは呼べません" } }] as [number, unknown];
+  serve({ "GET /api/strategies": () => [200, { strategies: [] }], "GET /api/features/help": () => [200, help], "GET /api/features/context": refused, "POST /api/strategies/analyze": () => [200, analysis()] });
+  const said = { ja: ["「新しいStrategy」を開くと、初回はDIG/JPYの例をそのまま試算できます。", "表示中の式は、そのままでも、本数や条件を変えても試算できます。公開デモではStrategyは登録されません。"],
+    en: ["The first time you open “New Strategy”, you can run the DIG/JPY example as is.", "Run the expression shown here as is, or change the number of bars or the conditions first. The demo doesn’t add strategies to the list."] };
+  setPublicDemo(true);
+  try {
+    for (const lang of ["ja", "en"] as const) {
+      setLang(lang); localStorage.clear();
+      const list = render(<Strategies path="/strategies" />);
+      expect(await screen.findByText(new RegExp(said[lang][0].slice(0, 20)))).toHaveTextContent(said[lang][0]);
+      list.unmount();
+      const edit = render(<Strategies path="/strategies/new" />);
+      expect(await screen.findByText(said[lang][1])).toBeInTheDocument();
+      edit.unmount();
+    }
+  } finally { setPublicDemo(false); setLang("ja"); }
+  render(<Strategies path="/strategies/new" />);
+  await screen.findByRole("textbox", { name: "スクリプト" });
+  expect(screen.queryByText(said.ja[1])).toBeNull();
+});
+
 it("starts a new Strategy of the public demo from the made-up pair's example, and offers no save", async () => {
   const { setPublicDemo } = await import("./publicDemo");
   const refused = () => [403, { error: { code: "PUBLIC_DEMO_NOT_ALLOWED", message: "公開デモでは呼べません" } }] as [number, unknown];
@@ -2784,7 +2807,7 @@ it("starts a new Strategy of the public demo from the made-up pair's example, an
       unmount();
     }
     render(<Strategies path="/strategies" />);
-    expect(await screen.findByText(/公開デモでは Strategy を保存しません。/)).toBeInTheDocument();
+    expect(await screen.findByText("「新しいStrategy」を開くと、初回はDIG/JPYの例をそのまま試算できます。公開デモではStrategyは一覧に登録されませんが、このブラウザの下書きが復元されることがあります。")).toBeInTheDocument();
     expect(screen.queryByRole("link", { name: "サンプルを開いて" })).toBeNull();
   } finally { setPublicDemo(false); }
 });

@@ -4,7 +4,7 @@ import App, { publicDemoOpens } from "./App";
 import type { Snapshot } from "./api";
 import { NOT_ADVICE } from "./brand";
 import { forgetShut } from "./shutFeatures";
-import { t } from "./i18n";
+import { setLang, t } from "./i18n";
 
 afterEach(() => {
   forgetShut();
@@ -579,9 +579,11 @@ it("opens the public demo on the usual home and menu, less the screens its table
   const first = render(<App />);
   // オーナー 2026-12-22: no home or menu made for the demo (synthetic data only if possible, the rest left as it is).
   expect(await screen.findByRole("heading", { level: 1 })).toHaveTextContent("Quants Dig Studio");
-  expect(screen.getByText(/^公開デモです。/)).toHaveTextContent("Strategy は保存しません（試算はできます）。");
+  expect(screen.getByText(/^公開デモです。/)).toHaveTextContent("Strategyは登録されません。編集中の式は、このブラウザで下書きとして復元されることがあります（試算はできます）。");
+  expect(screen.getByText(/^公開デモです。/).textContent).not.toContain("保存");
   // The entrances are hidden until the home is ready, and a hidden list is not found by role: wait for it (the heading comes first).
   const entrances = await screen.findByRole("list", { name: "画面の入口" });
+  expect(within(entrances).getAllByRole("listitem")[0]).toHaveTextContent("「新しいStrategy」から、DIG/JPYの例をそのまま試算できます。");
   expect(within(entrances).getAllByRole("link").map(a => a.getAttribute("href"))).toEqual(["/strategies", "/fx", "/rules"]);
   // No setup notice (no key to save here), no /try (made for the demo), and the menu has no data settings, accounts or speed of this PC.
   expect(screen.queryByRole("region", { name: "はじめにデータ設定を" })).toBeNull();
@@ -696,6 +698,28 @@ it("shows the public demo with synthetic stocks (demo and public_demo both on) w
   expect(screen.queryByText(/実データへ切り替/)).toBeNull();
   expect(screen.queryByText(/状態: 合成データで動いています/)).toBeNull();
   expect(screen.queryByRole("link", { name: "データ設定" })).toBeNull();
+});
+
+it("tells on the home, in both languages, that the public demo's Strategy list is not added to and the example runs as is, and leaves the usual home's line as it was", async () => {
+  try {
+    for (const lang of ["ja", "en"] as const) {
+      setLang(lang);
+      serveSetup({ ...setupSnapshot(), demo: true, public_demo: true, fx_synthetic: { on: true, pair: "XTS_JPY", shown_as: "DIG/JPY", account: null } });
+      const demo = render(<App />);
+      const notice = await screen.findByText(lang === "ja" ? /^公開デモです。/ : /^This is the public demo\./);
+      const drafts = lang === "ja" ? "Strategyは登録されません。編集中の式は、このブラウザで下書きとして復元されることがあります。分析指標は保存しません" : "Strategies aren’t added to the list. This browser may restore the expression you were editing as a draft. Indicators are not saved";
+      expect(notice).toHaveTextContent(drafts);
+      const entrances = await screen.findByRole("list", { name: lang === "ja" ? "画面の入口" : /entrances/i });
+      expect(within(entrances).getAllByRole("listitem")[0]).toHaveTextContent(lang === "ja" ? "「新しいStrategy」から、DIG/JPYの例をそのまま試算できます。" : "Open “New Strategy” to run the DIG/JPY example as is.");
+      expect(within(entrances).getAllByRole("listitem")[0].textContent).not.toMatch(/保存|save/i);
+      demo.unmount(); cleanup(); forgetShut();
+      serveSetup({ ...setupSnapshot() });
+      const usual = render(<App />);
+      const first = (await screen.findByRole("list", { name: lang === "ja" ? "画面の入口" : /entrances/i })).querySelector("li")!;
+      expect(first).toHaveTextContent(lang === "ja" ? "定義を書いて、試算して保存する" : "Write a definition, run a backtest and save it");
+      usual.unmount(); cleanup(); forgetShut();
+    }
+  } finally { setLang("ja"); }
 });
 
 it("adds 分析指標 to the public demo's menu and home once it holds the synthetic stocks, and still no 部品", async () => {

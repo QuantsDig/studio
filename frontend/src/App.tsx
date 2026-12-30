@@ -283,7 +283,7 @@ function HomePage({ kinds, publicDemo = false, stocks = false }: { kinds: DataKi
       : <p className="demo-notice" role="note">{t("shell.home.demoFx")}</p>)
       : <SetupNotice settled={settled} />}
     <ul className="home-links" aria-label={t("shell.home.entrances")} style={ready ? undefined : { visibility: "hidden" }}>
-      <li><Link href="/strategies">{t("shell.home.strategies")}</Link><span className="muted">{t("shell.home.strategiesNote")}</span></li>
+      <li><Link href="/strategies">{t("shell.home.strategies")}</Link><span className="muted">{publicDemo ? t("shell.home.strategiesNoteDemo") : t("shell.home.strategiesNote")}</span></li>
       {entry("/features") && <li><Link href="/features">{t("shell.home.features")}</Link><span className="muted">{t("shell.home.featuresNote")}</span></li>}
       {entry("/parts") && <li><Link href="/parts">{t("shell.home.parts")}</Link><span className="muted">{t("shell.home.partsNote")}</span></li>}
       {entry("/operations") && <li><Link href="/operations">{t("shell.home.operations")}</Link><span className="muted">{t("shell.home.operationsNote")}</span></li>}
