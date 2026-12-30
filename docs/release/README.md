@@ -178,6 +178,41 @@ workflow `desktop` が踏む道（配る dist → デモ・同梱の注意書き
 - 接続の部品のソースを渡されたフォルダから作る時は `-ConnectorsDir <フォルダ> [-ConnectorSources <ファイル>]`。make-dist がそのフォルダから部品を作って台帳つきの dist（`connectors.json` 入り）にし、この手順は、その dist に `connectors.json` が無ければインストーラを作る前に止まり、同梱の注意書きも同じフォルダから作り、デモと注意書きを入れた後の dist をもう一度 `dist-check` にかけてから、インストーラにします。渡さない時の作り方は、これまでと同じです（この木だけから作る）。
 - `-Ledger <台帳>` を付けると、インストーラを作る前に、同じ BUILD_ID を別の木から配っていないか、BUILD_ID が commit か、を台帳で確かめて止まります（ビルドに十数分かかるので、先に止めます）。
 
+## インストーラを置く前の確認（`scripts/place-check.mjs`）
+
+配る物は、版ごとのフォルダに**2点だけ**置きます: `<版>/QuantsDig-Setup-<版>.exe` と `<版>/SHA256SUMS.txt`（`<版>` は `YYYY.M.D.N`。タグ `vYYYY.M.D.N` から `v` を除いた形）。版をまたぐ1本の `SHA256SUMS.txt` や、フォルダのない名前は使いません。名前は作る時（`make-installer.ps1`）から同じなので、置く時に変えません。
+
+ダウンロードのページと確認の手順は、**1つの記録 `release.json`** を読みます。サイズと SHA-256 は、手で書かず、インストーラのファイルそのものから取ります。
+
+| 欄 | 中身 | 例 |
+|---|---|---|
+| `schema` | 記録の形の版。今は `1` | `1` |
+| `version` | 版。`YYYY.M.D.N` | `2026.12.30.1` |
+| `app_version` | アプリの版（Windows の一覧と更新の案内の形）。`YYYY.M.D+N` | `2026.12.30+1` |
+| `file` | インストーラのファイル名。`QuantsDig-Setup-<version>.exe` | `QuantsDig-Setup-2026.12.30.1.exe` |
+| `bytes` | インストーラのバイト数（実物の大きさ） | `14512345` |
+| `sha256` | インストーラの SHA-256（小文字16進、64桁） | `e3b0…`(64桁) |
+| `published` | 公開日。`YYYY-MM-DD` | `2026-12-30` |
+| `url` | インストーラの住所。`https://<置き場>/<version>/<file>`（問い合わせの文字列なし） | `https://dl.quantsdig.com/2026.12.30.1/QuantsDig-Setup-2026.12.30.1.exe` |
+| `sums_url` | `SHA256SUMS.txt` の住所。`url` と同じ置き場の `<version>/SHA256SUMS.txt` | `https://dl.quantsdig.com/2026.12.30.1/SHA256SUMS.txt` |
+
+欄はこの9つだけです（足りない欄・知らない欄は止まります）。
+
+```
+node scripts/place-check.mjs record --place <置く物の木> --version <YYYY.M.D.N> --published <YYYY-MM-DD> > release.json
+node scripts/place-check.mjs check  --place <置く物の木> --release release.json \
+     --entry <ledger-entry.json> --latest <latest.json> --previous <前の版 YYYY.M.D.N>
+```
+
+`<置く物の木>` は、上の2点だけが入ったフォルダ（`<版>/` の上）です。`check` は読むだけで、通信しません。終了コード 0 = 合う、1 = 食い違い（置かない）、2 = 読めない。**渡されなかった物は合格にしません**: `--entry`・`--latest`・`--previous` を渡さないと止まります。わざと省く時だけ `--skip-entry`・`--skip-latest`・`--skip-previous`（最初の版には前の版が無い）を付け、省いたことが `[SKIP]` の行に出ます。見る物:
+
+- 記録そのもの（`R0`〜`R4`）: 欄の過不足、版の形、`app_version`・`file` が `version` から決まる形か、公開日が日付か。
+- 置く物（`P1`〜`P5`）: 木に2点以外が無い（トップのファイル・ほかの版のフォルダ・平らな名前があれば止まる）、記録の大きさと SHA-256 が実物と同じ、`SHA256SUMS.txt` がこの版の名前と SHA-256 の1行だけ（別の版の行が混ざれば止まる）、2つの住所が https・同じ置き場・`/<version>/` の下。
+- 台帳の行（`--entry`、`L1`）: インストーラが1つで、名前と SHA-256 が実物と同じ。
+- 更新の案内（`--latest`、`U1`〜`U4`）: `version` がこの版（`YYYY.M.D+N` でも `YYYY.M.D.N` でも同じ版として読む）、`--previous` より新しい、`platforms` の url が記録の `url` と同じ（アプリが今読む形には `platforms` が無く、無ければ `[SKIP]`）、`download_page` が必ずあってサイトの中。
+
+見ないもの: 置き場に**実際にある**ファイル。置いた後は、置いた物を落とし直して同じ確認（SHA-256・名前・サイズ）をし、旧い版の住所が取れないことを確かめます（人の操作）。
+
 ## Web デモ
 
 Web デモは、作り方だけがこのリポジトリにあります(`deploy/web-demo/README.md`)。載せ方・戻し方は運用側の手順です。
