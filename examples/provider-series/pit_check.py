@@ -356,10 +356,29 @@ class Budget:
         self.last = time.monotonic()
 
 
-SECRET_WORDS = re.compile(r"password|passwd|secret|api[_-]?key|token", re.I)  # conformance.py と同じ語
+# 鍵が混ざりうる行の印(conformance.py と同じ形)。語(api key のように空白・_・-・. をはさむ形も)、Authorization・Bearer・Cookie、
+# URL の中の user:pw@ と user@(接続先に鍵を埋めた形)。普通の文を消しすぎないよう、key だけ・session だけの語は入れない。
+SECRET_WORDS = re.compile(
+    r"pass(?:word|wd)|secret|(?:api|access|private|auth)[\s_.-]*key|token|authorization|bearer|cookie|credential"
+    r"|[a-z][a-z0-9+.-]*://[^/\s@]+@", re.I)
+PIECE = 6           # 値が長い時、先頭と末尾のこの文字数だけが混ざっていても伏せる
+PIECE_FROM = 12     # 値がこの長さ以上で、空白・/・:・\ を含まない時(鍵らしい値)だけ。パスや URL の値の一部は、普通の文に出やすい
 TAIL_LINES = 5      # 起動できなかった時に出す、標準エラーの最後の行数
 TAIL_WIDTH = 200    # 1行に出す長さの上限(超えた分は切る)
 ENDED = []          # 答えずに終わったプロバイダー(最後の1つ。標準エラーを出すために覚える)
+
+
+def secret_pieces(env):
+    """標準エラーに混ざったら行を伏せる文字列: 渡した環境変数の値(3文字以上)と、鍵らしい長い値の先頭・末尾の一部。"""
+    pieces = []
+    for name, value in env.items():
+        if name in ("PATH", "SystemRoot"):
+            continue
+        if len(value) >= 3:
+            pieces.append(value)
+        if len(value) >= PIECE_FROM and not re.search(r"[\s/:\\]", value):
+            pieces += [value[:PIECE], value[-PIECE:]]
+    return pieces
 
 
 class ProcessClient:
@@ -367,7 +386,7 @@ class ProcessClient:
 
     def __init__(self, command, env, budget):
         self.budget = budget
-        self.env_values = [v for k, v in env.items() if len(v) >= 3 and k not in ("PATH", "SystemRoot")]  # 標準エラーに値が混ざっていたら伏せるため(値は出さない)
+        self.env_values = secret_pieces(env)  # 標準エラーに値(の一部)が混ざっていたら伏せるため(値は出さない)
         self.proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                      env=env, text=True, encoding="utf-8", errors="replace")
         self.tail = deque(maxlen=50)
@@ -389,7 +408,7 @@ class ProcessClient:
         for line in list(self.tail)[-TAIL_LINES:]:
             text = "".join(c if c.isprintable() or c == "\t" else "?" for c in line.rstrip("\r\n"))
             if SECRET_WORDS.search(text) or any(v in text for v in self.env_values):
-                text = tr("(秘密らしい語か、渡した環境変数の値を含むので、この行は出さない)")
+                text = tr("(秘密らしい語か、渡した環境変数の値(の一部)を含むので、この行は出さない)")
             shown.append(text if len(text) <= TAIL_WIDTH else text[:TAIL_WIDTH] + tr("…(長いので切った)"))
         return shown
 
@@ -462,7 +481,7 @@ def show_stderr_tail():
         return
     lines = ENDED[0].stderr_lines()
     if lines:
-        print(tr("プロバイダーの標準エラーの最後の %d 行(秘密らしい語・渡した環境変数の値を含む行は出さない):") % len(lines), file=sys.stderr)
+        print(tr("プロバイダーの標準エラーの最後の %d 行(秘密らしい語・渡した環境変数の値(の一部)を含む行は出さない。ほかの行も、貼る前に秘密が残っていないか見てください):") % len(lines), file=sys.stderr)
         for line in lines:
             print("  " + line, file=sys.stderr)
     else:

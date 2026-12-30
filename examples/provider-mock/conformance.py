@@ -70,7 +70,11 @@ DECIMAL = re.compile(r"^-?[0-9]+(\.[0-9]+)?$")
 RFC3339_Z = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z$")
 ACCESS = {"GRANTED", "DENIED", "UNTESTED"}
 INSTRUMENT_KEY = re.compile(r"^[A-Z0-9_]{1,16}$")
-SECRET_WORDS = re.compile(r"password|passwd|secret|api[_-]?key|token", re.I)
+# 鍵が混ざりうる行の印(pit_check.py と同じ形)。語(api key のように空白・_・-・. をはさむ形も)、Authorization・Bearer・Cookie、
+# URL の中の user:pw@ と user@。普通の文を消しすぎないよう、key だけ・session だけの語は入れない。
+SECRET_WORDS = re.compile(
+    r"pass(?:word|wd)|secret|(?:api|access|private|auth)[\s_.-]*key|token|authorization|bearer|cookie|credential"
+    r"|[a-z][a-z0-9+.-]*://[^/\s@]+@", re.I)
 
 
 class Skip(Exception):
@@ -493,7 +497,8 @@ def check_process(command, mock):
     assert p.proc.returncode is not None, "標準入力のEOFで終わる"
     assert not p.stray, "標準出力にメッセージ以外がある: %r" % p.stray[:3]
     leaked = [l for l in p.stderr_lines if SECRET_WORDS.search(l)]
-    assert not leaked, "標準エラーに秘密らしい語がある: %r" % leaked[:2]
+    # 行の中身は出さない(この出力を AI や Issue に貼っても、秘密が増えないように)。
+    assert not leaked, "標準エラーに秘密らしい行がある(%d 行。行の中身は出さない。提供元の標準エラーを自分で見て直す)" % len(leaked)
 
 
 def check_history(command, mock):
