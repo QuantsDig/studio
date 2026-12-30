@@ -31,6 +31,14 @@ function serve(first: Updates | number) {
   return calls;
 }
 
+it("tells how to install from the download page without naming an invitation", async () => {
+  serve(base);
+  const { container } = render(<UpdatesSection />);
+  expect(await screen.findByRole("link", { name: "ダウンロードのページを開く" })).toHaveAttribute("href", "https://dl.quantsdig.com/");
+  expect(container).toHaveTextContent("入れるときは、そのページから新しいインストーラを落として、動かします。");
+  expect(container.textContent).not.toMatch(/招待|メールアドレス/);
+});
+
 it("shows a badge in the header only when a newer version is out", async () => {
   serve(base);
   render(<UpdateBadge />);
