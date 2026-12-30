@@ -1,7 +1,10 @@
 //! The orders sent for the signals of a marked binding, against the broker in memory. Every
 //! rate here is made up; no order leaves the test.
 
-use super::super::auto::{Auto, Signal, awake, called, ledger, look, nudge, tick};
+use super::super::auto::{
+    Auto, STOPPED_AUTO_SUBJECT, STOPPED_AUTO_TEXT, Signal, UNSETTLED_AUTO_SUBJECT,
+    UNSETTLED_AUTO_TEXT, awake, called, ledger, look, nudge, tick, told_of,
+};
 use super::*;
 
 const BAR: i64 = 900_000;
@@ -1776,6 +1779,73 @@ fn an_entry_filled_but_not_listed_is_not_let_go_while_its_position_stands() {
     assert_eq!(m.events("fx_auto_unsettled_position"), 1, "said once");
     m.call(&mark(), &signal(true, m.desk.fake.now.get()));
     assert_eq!(entries_sent(&m), 1);
+}
+
+#[test]
+fn a_position_opened_five_minutes_before_the_send_by_the_brokers_clock_still_keeps_the_entry() {
+    let _one = super::super::auto::one_worker();
+    let m = filled_and_unlisted();
+    // The machine's clock is ahead of the broker's by five minutes: the broker opened the position at what is, by the
+    // machine, five minutes before the entry was sent.
+    m.desk.fake.positions.borrow_mut()[0]["opened_at"] =
+        json!(crate::clock::utc_timestamp((T0 - 300_000) / 1000));
+    for _ in 0..40 {
+        m.desk.later(NO_RECORD_FOR_MS / 10);
+        m.look();
+    }
+    assert!(m.lines("gone").is_empty(), "not let go of");
+    assert_eq!(entries_sent(&m), 1);
+    m.call(&mark(), &signal(true, m.desk.fake.now.get()));
+    assert_eq!(entries_sent(&m), 1, "no second entry");
+    assert_eq!(m.events("fx_auto_unsettled_position"), 1, "said once");
+}
+
+#[test]
+fn a_position_opened_an_hour_before_the_send_does_not_keep_the_entry() {
+    let _one = super::super::auto::one_worker();
+    let m = Marked::new();
+    m.desk.fake.drop_order.set(true);
+    m.desk.fake.holds("old", "USD_JPY", "BUY", "100", "150.000");
+    m.desk.fake.positions.borrow_mut()[0]["opened_at"] =
+        json!(crate::clock::utc_timestamp((T0 - 3_600_000) / 1000));
+    m.call(&mark(), &signal(true, T0));
+    m.desk.later(16_000);
+    m.look();
+    m.desk.later(NO_RECORD_FOR_MS);
+    m.look();
+    m.desk.later(31_000);
+    m.look();
+    assert_eq!(m.lines("gone").len(), 1);
+}
+
+/// What the person is told of the lines of the currency log: a stopped plan and a failed exit, and a position that
+/// may be an entry's fill that no plan has. Nothing of the account, the pair, the size or a position goes into it.
+#[test]
+fn the_person_is_told_of_a_position_that_may_be_an_entrys_without_a_plan() {
+    let said = told_of(&json!({"event": "fx_auto_unsettled_position", "pair": "USD_JPY"}));
+    let (subject, text) = said.expect("told");
+    assert_eq!(
+        (subject, text),
+        (UNSETTLED_AUTO_SUBJECT, UNSETTLED_AUTO_TEXT)
+    );
+    assert_ne!(UNSETTLED_AUTO_SUBJECT, STOPPED_AUTO_SUBJECT);
+    for event in ["fx_plan_stopped", "fx_auto_exit_failed"] {
+        assert_eq!(
+            told_of(&json!({"event": event})),
+            Some((STOPPED_AUTO_SUBJECT, STOPPED_AUTO_TEXT))
+        );
+    }
+    for event in ["fx_auto_gone", "fx_auto_skip", "fx_auto_plan"] {
+        assert_eq!(told_of(&json!({"event": event})), None, "{event}");
+    }
+    for text in [UNSETTLED_AUTO_SUBJECT, UNSETTLED_AUTO_TEXT] {
+        assert!(
+            !text.chars().any(|c| c.is_ascii_digit())
+                && !text.contains("USD")
+                && !text.contains("JPY"),
+            "{text}"
+        );
+    }
 }
 
 #[test]
