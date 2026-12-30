@@ -2107,6 +2107,19 @@ export type FxAuto = {
   /** The guard stop (pips from the limit sent) on the entries of a rule without a stop; null or absent: none. */
   guard_stop_pips?: string | null;
 };
+/**
+ * One row of `standing` in `GET /api/fx/auto`: an entry that is sent and waited for (ENTERING), a position held (HELD), or an entry whose result is
+ * not known (UNSETTLED). `held_unlisted` and `checked_at` are given for UNSETTLED rows by a Service that has them (absent from an older one):
+ * true = the broker holds a position of the same pair and side that may be this entry's fill and is in no line of the ledger; false = none was found;
+ * null = not read yet, or the positions could not be read. `checked_at` is the last check (UTC ms; null while `held_unlisted` is null).
+ */
+export type FxStanding = {
+  plan_id: string; pair: string; strategy: { id: string; version: number }; decided?: number;
+  stands: "ENTERING" | "HELD" | "UNSETTLED"; held_unlisted?: boolean | null; checked_at?: number | null;
+  step?: { state?: string; sent_at?: number; side?: string } | null;
+};
+/** `GET /api/fx/auto?account=`: what the signals' orders of the account stand at (the day's signals, plans and reasons are not used by the screen). */
+export type FxAutoBook = { account: string; standing: FxStanding[] };
 /** `GET /api/fx/watch`: the Strategies bound to each pair (4 at most, in the order bound), each judged and written down apart. */
 export type FxWatched = { pairs: Record<string, { bindings: FxWatchRow[] }> };
 
@@ -2215,6 +2228,8 @@ export const fxViewApi = {
   /** Binds that version of the Strategy `id` to the pair beside the others bound, turns its signals on or off, or (`version: null`) unbinds it. */
   bind: (pair: string, id: string, version: number | null, on: boolean) =>
     request<FxWatched>("PUT", `/api/fx/watch/${pair}/${id}`, { human_confirmed: true, version, signal: on }),
+  /** The orders of the signals of one QRP account that stand now (the unsettled entries among them). */
+  auto: (account: string, signal?: AbortSignal) => request<FxAutoBook>("GET", `/api/fx/auto?account=${encodeURIComponent(account)}`, undefined, signal),
   /** Marks a binding as one whose calls are ordered for, changes the mark, or (`auto: null`) takes it off. Taken at this machine's own screen only. */
   mark: (pair: string, id: string, auto: Omit<FxAuto, "marked_at"> | null) =>
     request<FxWatched>("PUT", `/api/fx/watch/${pair}/${id}/auto`, { human_confirmed: true, auto }),
