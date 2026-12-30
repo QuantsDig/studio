@@ -101,7 +101,7 @@ export const VARY_APPLY_KEY = "qrp.varyApply/";
 /** 規則に戻す from a Strategy's page to its edit screen: an FX rule's numbers (and times), or a stock Strategy's `$name` values. */
 export type VaryApply = { from: number; numbers: Change[]; hours?: FxHours; parameters?: Record<string, number> };
 
-export function FxTrialRunner({ strategy, pairless, rules, varyRules, blocked, runAsk, ask, onConditions, onApply, startHours, described, onShown, onBlocked }: {
+export function FxTrialRunner({ strategy, pairless, rules, varyRules, blocked, runAsk, ask, onConditions, onApply, startHours, described, onShown, onBlocked, onGuide }: {
   strategy?: { id: string; version: number }; rules?: FxRules | null; blocked?: string; runAsk?: number;
   /** The saved version's rules as the analysis read them, for 値を振る (a vary writes the rules into the query). */
   varyRules?: FxRules | null;
@@ -122,6 +122,8 @@ export function FxTrialRunner({ strategy, pairless, rules, varyRules, blocked, r
   onShown?: (view: Record<string, unknown> | undefined) => void;
   /** Told why the trial cannot run now (the line beside its button), for the AI's run_trial to answer at once. */
   onBlocked?: (why: string | undefined) => void;
+  /** Told, after 試算する at the bottom bar was pressed while the trial cannot run, why (the line beside its button); undefined once it can. The bar says it beside the button. */
+  onGuide?: (why: string | undefined) => void;
 }) {
   const [from, setFrom] = useState(yearAgo);
   const [to, setTo] = useState(() => isoDay(new Date()));
@@ -196,6 +198,10 @@ export function FxTrialRunner({ strategy, pairless, rules, varyRules, blocked, r
     : crypto && synthetic ? CRYPTO_DEMO_NOTE
     : crypto && cryptoCostsWhy(spread, carry) ? cryptoCostsWhy(spread, carry)
     : !scriptHours && typeof hoursRead === "string" ? hoursRead : undefined);
+  // The field that `why` is about (the first one it names), for the bottom bar's 試算する to take the focus to.
+  const whyField = blocked || (!strategy && !rules) ? undefined : anyPair && pairs?.length === 0 ? undefined : anyPair && !pair ? "pair"
+    : !from || !to || from >= to ? "period" : slippage.trim() === "" || !Number.isFinite(bps) || bps < 0 || bps > 1000 ? "slippage"
+    : crypto && synthetic ? undefined : crypto && cryptoCostsWhy(spread, carry) ? "costs" : !scriptHours && typeof hoursRead === "string" ? "hours" : undefined;
   const queryNow = () => strategy
     ? { kind: "fx_trial", strategy, ...(anyPair ? { asset: assetOfPair(pair) } : {}), from, to, slippage_bps: bps, ...costs, ...(hours && !scriptHours ? { hours } : {}) }
     : { kind: "fx_trial", asset: rules?.asset ?? assetOfPair(pair), frame: rules?.frame, let: rules?.let, long: rules?.long, short: rules?.short, from, to, slippage_bps: bps, ...costs, ...(hours ? { hours } : {}) };
@@ -243,9 +249,28 @@ export function FxTrialRunner({ strategy, pairless, rules, varyRules, blocked, r
   }, [ask]);
   useEffect(() => { if (askRun) void run(); }, [askRun]);
   // The save bar's 試算する asks for a run.
+  // A press while the trial cannot run does not run it (and keeps nothing for later): the field it is about takes the focus, and the
+  // bar says why beside the button (the line in this section can be out of sight, in the strip at the bottom of a narrow screen).
+  const [guided, setGuided] = useState(false);
+  useEffect(() => { if (!why) setGuided(false); }, [why]);
+  useEffect(() => { onGuide?.(guided ? why : undefined); }, [guided, why]);
   useEffect(() => {
     if (runAsk === undefined || runAsk === asked.current) return;
     asked.current = runAsk;
+    if (why && !blocked && (strategy || rules)) {
+      setGuided(true);
+      const field = whyField;
+      // After the bar's own jump to this section (it scrolls the section to the top in the next frame).
+      if (field) requestAnimationFrame(() => {
+        const found = Array.from(document.querySelectorAll<HTMLElement>(`.fx-trial-runner [data-fx-trial-field="${field}"]`));
+        const target = found.find(el => el instanceof HTMLInputElement && el.value.trim() === "") ?? found[0];
+        if (!target) return;
+        target.focus();
+        target.scrollIntoView({ block: "center" });
+      });
+      return;
+    }
+    setGuided(false);
     void run();
   }, [runAsk]);
   // Hours carried from the Strategy's page arrive after the first render of the edit page.
@@ -263,25 +288,25 @@ export function FxTrialRunner({ strategy, pairless, rules, varyRules, blocked, r
   }
   return <section className="fx-trial-runner" aria-label="FXの試算">
     <div className="fx-trial-conditions">
-      {anyPair && <label>試すペア<select aria-label="試すペア" value={pair} onChange={e => setPair(e.target.value)}>
+      {anyPair && <label>試すペア<select aria-label="試すペア" data-fx-trial-field="pair" value={pair} onChange={e => setPair(e.target.value)}>
         {(pairs ?? []).map(p => <option key={p} value={p}>{pairText(p)}</option>)}
       </select></label>}
-      <label>期間の始まり<input type="date" aria-label="期間の始まり" data-period-from="" value={from} onChange={e => { periodWritten.current = true; setFrom(e.target.value); }} /></label>
-      <label>期間の終わり（含まない）<input type="date" aria-label="期間の終わり" value={to} onChange={e => { periodWritten.current = true; setTo(e.target.value); }} /></label>
+      <label>期間の始まり<input type="date" aria-label="期間の始まり" data-fx-trial-field="period" data-period-from="" value={from} onChange={e => { periodWritten.current = true; setFrom(e.target.value); }} /></label>
+      <label>期間の終わり（含まない）<input type="date" aria-label="期間の終わり" data-fx-trial-field="period" value={to} onChange={e => { periodWritten.current = true; setTo(e.target.value); }} /></label>
       {lastDay && <p className="muted fx-trial-end">{t("fxt.periodEnd", { day: lastDay })}</p>}
       {heldDays && heldDays.pair === heldPair && <p className="muted fx-trial-held">{pairText(heldDays.pair)} の足は {heldDays.first} 〜 {heldDays.last} にあります。</p>}
-      <label>slippage<Term name="スリッページ" />（bps）<input type="number" inputMode="decimal" min={0} max={1000} step="0.1" aria-label="slippage（bps）" value={slippage} onChange={e => setSlippage(e.target.value)} /></label>
+      <label>slippage<Term name="スリッページ" />（bps）<input type="number" inputMode="decimal" min={0} max={1000} step="0.1" aria-label="slippage（bps）" data-fx-trial-field="slippage" value={slippage} onChange={e => setSlippage(e.target.value)} /></label>
       {crypto && <>
-        <label>スプレッド（bps、仮定）<input type="number" inputMode="decimal" min={0} max={9999} step="0.1" aria-label="スプレッド（bps）" placeholder="例 10" value={spread} onChange={e => setSpread(e.target.value)} /></label>
+        <label>スプレッド（bps、仮定）<input type="number" inputMode="decimal" min={0} max={9999} step="0.1" aria-label="スプレッド（bps）" data-fx-trial-field="costs" placeholder="例 10" value={spread} onChange={e => setSpread(e.target.value)} /></label>
         <label>持ち越しの費用（bps/日）<input type="number" inputMode="decimal" min={0} max={100} step="0.1" aria-label="持ち越しの費用（bps/日）" placeholder="例 4" value={carry} onChange={e => setCarry(e.target.value)} /></label>
       </>}
-      {scriptHours ? <span className="fx-hours-script">動かす時間帯: script の hours(…) のとおり</span> : <label>動かす時間帯<select aria-label="動かす時間帯" value={hoursKey} onChange={e => setHoursKey(e.target.value)}>
+      {scriptHours ? <span className="fx-hours-script">動かす時間帯: script の hours(…) のとおり</span> : <label>動かす時間帯<select aria-label="動かす時間帯" data-fx-trial-field="hours" value={hoursKey} onChange={e => setHoursKey(e.target.value)}>
         <option value="">いつでも（時間帯なし）</option>
         {HOURS_EXAMPLES.map(x => <option key={x.key} value={x.key}>{x.label}</option>)}
         <option value="own">時刻を入れる</option>
       </select></label>}
       {!scriptHours && hoursKey === "own" && <span className="fx-hours-own">
-        <input type="text" inputMode="numeric" aria-label="入りの始まり（日本時間）" value={own.start} onChange={e => { const value = e.target.value; setOwn(o => ({ ...o, start: value })); }} />〜
+        <input type="text" inputMode="numeric" aria-label="入りの始まり（日本時間）" data-fx-trial-field="hours" value={own.start} onChange={e => { const value = e.target.value; setOwn(o => ({ ...o, start: value })); }} />〜
         <input type="text" inputMode="numeric" aria-label="入りの終わり（日本時間）" value={own.end} onChange={e => { const value = e.target.value; setOwn(o => ({ ...o, end: value })); }} />に建て、
         <input type="text" inputMode="numeric" aria-label="手じまいの時刻（日本時間）" placeholder="なし" value={own.flat} onChange={e => { const value = e.target.value; setOwn(o => ({ ...o, flat: value })); }} />に手じまい
       </span>}

@@ -49,6 +49,31 @@ it("says the last day the trial judges entries on (the end of the period is not 
   } finally { await setLang2(); }
 });
 
+it("does not run when the bar's 試算する is pressed while a condition is unusable: the field takes the focus and the bar is told why, and nothing is kept to run later", async () => {
+  const bodies: unknown[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+    bodies.push(JSON.parse(init!.body as string));
+    return new Response(JSON.stringify({ error: { code: "X", message: "止めました" } }), { status: 400, headers: { "content-type": "application/json" } });
+  }));
+  const guides: Array<string | undefined> = [];
+  const view = (runAsk: number) => <FxTrialRunner strategy={{ id: "s1", version: 1 }} runAsk={runAsk} onGuide={g => guides.push(g)} />;
+  const { rerender } = render(view(0));
+  fireEvent.change(screen.getByLabelText("slippage（bps）"), { target: { value: "" } });
+  rerender(view(1));
+  await waitFor(() => expect(screen.getByLabelText("slippage（bps）")).toHaveFocus());
+  await waitFor(() => expect(guides.at(-1)).toBe("slippage は0以上1000以下の数で入れます"));
+  expect(bodies).toHaveLength(0);
+  // Making it usable takes the line away, and the press is not kept: nothing runs by itself.
+  fireEvent.change(screen.getByLabelText("slippage（bps）"), { target: { value: "0" } });
+  await waitFor(() => expect(guides.at(-1)).toBeUndefined());
+  await new Promise(resolve => setTimeout(resolve, 50));
+  expect(bodies).toHaveLength(0);
+  // The next press runs it.
+  rerender(view(2));
+  await waitFor(() => expect(bodies).toHaveLength(1));
+  expect(bodies[0]).toMatchObject({ query: { kind: "fx_trial", strategy: { id: "s1", version: 1 }, slippage_bps: 0 } });
+});
+
 it("says in plain words that the demo has no FX bars, not the Service's code", async () => {
   vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ error: { code: "DEMO_ACTIVE", message: "合成データの間はQQLを使えません" } }), { status: 409, headers: { "content-type": "application/json" } })));
   render(<FxTrialRunner strategy={{ id: "s1", version: 1 }} />);
