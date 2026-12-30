@@ -16,7 +16,7 @@ import { useLives } from "./fxStream";
 import { holdOverscroll, releaseOverscroll } from "./chartWindow";
 import { LabelRoom } from "./chartLabels";
 import { AutoCell, unmarkFacts } from "./FxAutoMark";
-import { UnsettledBand, UnsettledContext, UnsettledRow, unsettledFor, useUnsettled, useUnsettledList } from "./FxUnsettled";
+import { ExitRow, ExitUnsettledContext, UnsettledBand, UnsettledContext, UnsettledRow, exitsFor, unsettledFor, useExitUnsettledList, useUnsettledFacts, useUnsettledList } from "./FxUnsettled";
 import { useScreenHandle } from "./screenBridge";
 import { offerFxTrading } from "./fxAiSeat";
 import { fxBarsView, jstMinute } from "./screenView";
@@ -255,8 +255,8 @@ export default function FxView() {
   // Under the chart, as the crypto screen's: shown above it, the note would push the chart down by its own height when it appears.
   const lostNote = liveState.lost ? <p role="status" className="muted fx-view-note">{t("fxv.lost")}</p> : null;
   // Entries whose result is not known, for the accounts the bindings order for: said over the screen and in the row of the binding.
-  const unsettled = useUnsettled(watch);
-  return <UnsettledContext.Provider value={unsettled}><section className="fx-view">
+  const unsettled = useUnsettledFacts(watch);
+  return <UnsettledContext.Provider value={unsettled.entries}><ExitUnsettledContext.Provider value={unsettled.exits}><section className="fx-view">
     {/* The title, its line and the layout on one row, so the chart starts higher. */}
     <div className="fx-view-head">
       <h1>{t("fxv.title")}</h1>
@@ -303,7 +303,7 @@ export default function FxView() {
         {lostNote}
       </div>
     </div>}
-  </section></UnsettledContext.Provider>;
+  </section></ExitUnsettledContext.Provider></UnsettledContext.Provider>;
 }
 
 type Timing = { server: number; total: number; bars: number; draw?: number; /** Bars drawn (not read). */ shown?: number; /** Working out the lines laid over (ms). */ calc?: number };
@@ -1767,6 +1767,7 @@ function SignalPanel({ pair, chosen, bindings, names, busy, bind, show, marked, 
   // The public demo refuses the marks that order by themselves (runtime.md 1.6.3).
   const publicDemo = usePublicDemo();
   const unsettled = useUnsettledList();
+  const exits = useExitUnsettledList();
   return <div className="fx-signal">
     {bindings.length > 0 && <p className="muted fx-view-note">{t("fxs.bound.note", { n: bindings.length, max: MAX_BOUND })}</p>}
     {bindings.length > 0 && <div className="table-scroll"><table className="qql-table fx-signal-bound" aria-label={t("fxs.bound.aria")}>
@@ -1780,7 +1781,7 @@ function SignalPanel({ pair, chosen, bindings, names, busy, bind, show, marked, 
           {b !== mine && <button type="button" className="link-button" onClick={() => show(b.strategy.id)}>{t("fxs.show")}</button>}
           <button type="button" className="link-button" aria-label={t("fxs.unbind.aria", { name: nameOf(names, b.strategy.id) })} disabled={busy || Boolean(b.auto)} title={b.auto ? markedNote() : undefined} onClick={() => bind(b.strategy.id, null, false)}>{t("fxs.unbind")}</button>
         </td>
-      </tr>{open && <UnsettledRow unsettled={open} columns={5} />}</Fragment>; })}</tbody>
+      </tr>{open && <UnsettledRow unsettled={open} columns={5} />}<ExitRow exits={exitsFor(exits, pair, b.strategy.id)} columns={5} /></Fragment>; })}</tbody>
     </table></div>}
     {bindings.some(b => b.auto) && <p className="muted fx-view-note">{markedNote()}</p>}
     {both && <p className="muted fx-view-note" role="status">

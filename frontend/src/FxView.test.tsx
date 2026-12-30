@@ -1588,6 +1588,31 @@ it("says an entry with no known result in the row only, for 'none found' and 'no
   expect(screen.queryByRole("alert")).toBeNull();
 });
 
+// A close whose result is not known, or that was stopped (`exit_unsettled`): in the binding's row, and over the screen when no stop is on the position.
+const heldRow = (exit: unknown) => ({ plan_id: "p9", pair: "USD_JPY", strategy: { id: "s50", version: 1 }, stands: "HELD", exit_unsettled: exit });
+
+it("says a close with no known result in the binding's row, and over the screen only when the stop is missing; a Service without the field says nothing", async () => {
+  autoStanding = [heldRow({ kind: "CLOSE_UNKNOWN", since: Date.now() - 4 * 60_000, stop: "RESTING" })];
+  serve({ USD_JPY: markedS50 });
+  const first = render(<FxView />);
+  await waitFor(() => expect(document.querySelector("tr.fx-unsettled-row")?.textContent).toBe("全自動の決済の結果が分かりません。新しい決済は送らず、待っています。送ってから4分。取引先の画面で、建玉と注文を確かめてください。"));
+  expect(screen.queryByRole("alert")).toBeNull();
+  first.unmount();
+  autoStanding = [heldRow({ kind: "CLOSE_UNKNOWN", since: Date.now() - 4 * 60_000, stop: "MISSING" })];
+  serve({ USD_JPY: markedS50 });
+  const second = render(<FxView />);
+  const band = await screen.findByRole("alert");
+  expect(band.textContent).toMatch(/^損切りが付いていない、一部にしか付いていない、または付いているか確かめられない建玉があります: USD\/JPY・.*s50 版1.*。取引先の画面で、建玉と注文を確かめてください。$/);
+  expect(document.querySelector("tr.fx-unsettled-row")?.textContent).toContain("損切りが付いていません（置き直せていません）。");
+  second.unmount();
+  autoStanding = [heldRow(null)];
+  serve({ USD_JPY: markedS50 });
+  render(<FxView />);
+  await screen.findByRole("table", { name: "このペアに結び付けているStrategy" });
+  expect(document.querySelector("tr.fx-unsettled-row")).toBeNull();
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+
 it("says the positions cannot be read in the row at once, and over the screen after 10 minutes", async () => {
   autoStanding = [unsettledRow({ held_unlisted: null, checked_at: null, positions_unread: true, unread_since: Date.now() - 3 * 60_000 })];
   serve({ USD_JPY: markedS50 });
