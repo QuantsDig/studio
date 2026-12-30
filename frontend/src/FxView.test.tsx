@@ -1067,7 +1067,7 @@ it("marks a binding 自動 at this machine, says when the rule has no stop, and 
   fireEvent.change(within(dialog).getByLabelText("保険の損切り（pips、任意）"), { target: { value: "20" } });
   fireEvent.click(within(dialog).getByRole("button", { name: "自動にする" }));
   await waitFor(() => expect(asked).toContain('mark s50 {"human_confirmed":true,"auto":{"account":"a3","size":"1000","cross_pips":"0.3","guard_stop_pips":"20"}}'));
-  expect(await screen.findByText("自動（a3・1回 1,000通貨・保険の損切り 20pips）")).toBeInTheDocument();
+  expect(await screen.findByText("自動（a3・1回 1,000通貨・今の値を越えて指値を置く幅 0.3pips・保険の損切り 20pips）")).toBeInTheDocument();
   // While marked, the signals, unbinding and the version are held (the Service refuses them).
   expect(screen.getByRole("button", { name: "EMAの交差 のシグナル" })).toBeDisabled();
   expect(screen.getByRole("button", { name: "EMAの交差 を外す" })).toBeDisabled();

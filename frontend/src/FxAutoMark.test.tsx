@@ -84,12 +84,17 @@ test("an emptied crossing width is not replaced by 0.3: the reason shows and the
   expect(rawKeysIn(document.body.textContent ?? "")).toEqual([]);
 });
 
+test("the saved width the limit crosses is shown as saved (not rounded, not replaced), and left out only when the Service gives none", () => {
+  for (const cross of ["0.3", "0.30", "1", "2.5"]) expect(autoText({ ...mark, cross_pips: cross } as never, "口座A")).toBe(`自動（口座A・1回 100通貨・今の値を越えて指値を置く幅 ${cross}pips）`);
+  expect(autoText({ ...mark, cross_pips: undefined } as never, "口座A")).toBe("自動（口座A・1回 100通貨）");
+});
+
 // The mark's cell and its dialog of terms, read in English (旧番号 2141): no Japanese is left and no key shows through.
 test("the mark's cell, its status after taking it off and the dialog of terms read in English", async () => {
   const written = /[\u3040-\u30ff\u3400-\u9fff]/;
-  expect(autoText({ ...mark, guard_stop_pips: "20" } as never, "口座A")).toBe("自動（口座A・1回 100通貨・保険の損切り 20pips）");
+  expect(autoText({ ...mark, guard_stop_pips: "20" } as never, "口座A")).toBe("自動（口座A・1回 100通貨・今の値を越えて指値を置く幅 0.3pips・保険の損切り 20pips）");
   setLang("en");
-  expect(autoText({ ...mark, size: "1000", guard_stop_pips: "20" } as never, "Account A")).toBe("Auto (Account A · 1,000 units per entry · safety stop-loss 20 pips)");
+  expect(autoText({ ...mark, size: "1000", guard_stop_pips: "20" } as never, "Account A")).toBe("Auto (Account A · 1,000 units per entry · limit placed 0.3 pips beyond the price · safety stop-loss 20 pips)");
   vi.spyOn(fxViewApi, "mark").mockResolvedValue({ pairs: {} });
   const done = vi.fn();
   const cell = (auto: FxWatchRow["auto"]) => <AutoCell pair="USD_JPY" binding={row(auto)} name="EMA cross" busy={false} done={done} failed={() => {}} />;
