@@ -1144,18 +1144,34 @@ static UNSETTLED_TOLD: Mutex<std::collections::BTreeSet<String>> =
 /// kept) sends an entry at a time after the broker's own for the fill. Ten minutes, the time a "no record" waits.
 const OPENED_BEFORE_SEND_MS: i64 = NO_RECORD_FOR_MS;
 
+/// What the broker's positions show of an entry sent with no known result ([`appeared`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Appeared {
+    /// A position of the entry's pair and side stands that was opened since the entry was sent and is in no plan of
+    /// the ledger: it may be the entry's fill.
+    Yes,
+    /// Positions were read and none is such.
+    No,
+    /// The positions could not be read.
+    Unread,
+}
+
+/// What the last look at each unsettled entry found of the positions (account and plan, the time of the look): the
+/// screen's reading of the entry ([`read`]). Held in memory: it is made again by the first look after a start, so no
+/// more is written down.
+static APPEARED: Mutex<std::collections::BTreeMap<String, (i64, Appeared)>> =
+    Mutex::new(std::collections::BTreeMap::new());
+
+fn appeared_key(account: &str, plan: &PlanState) -> String {
+    format!("{account}/{}", plan.id())
+}
+
 /// Whether a position of the pair and side of the entry `plan` stands that was opened since it was
 /// sent ([`OPENED_BEFORE_SEND_MS`] before it, for the clocks) and is in no plan of the ledger: the broker may
-/// have filled the entry though its list shows no record of it. A reading of the positions that
-/// fails, or a time that cannot be read, is "yes".
-fn appeared_since(
-    venue: &dyn Venue,
-    account: &BoundAccount,
-    book: &Book,
-    plan: &PlanState,
-) -> bool {
+/// have filled the entry though its list shows no record of it.
+fn appeared(venue: &dyn Venue, account: &BoundAccount, book: &Book, plan: &PlanState) -> Appeared {
     let Ok(held) = positions(venue, account) else {
-        return true;
+        return Appeared::Unread;
     };
     let known: std::collections::BTreeSet<&str> = book
         .plans
@@ -1165,14 +1181,16 @@ fn appeared_since(
         .collect();
     let sent = plan.plan["at"].as_i64().unwrap_or(0);
     let side = plan.steps[0]["side"].as_str().unwrap_or_default();
-    held.iter().any(|p| {
+    // A time that cannot be read is counted: it is not shown to be before the send.
+    let any = held.iter().any(|p| {
         p.pair == plan.plan["pair"].as_str().unwrap_or_default()
             && p.side == side
             && !known.contains(p.id.as_str())
             && ms_of(&p.opened_at)
                 .as_i64()
                 .is_none_or(|opened| opened >= sent - OPENED_BEFORE_SEND_MS)
-    })
+    });
+    if any { Appeared::Yes } else { Appeared::No }
 }
 
 /// A person took the mark of a binding off (or moved it to another account) at the screen: the
@@ -1236,34 +1254,47 @@ pub(crate) fn tick(
             let step = plan.steps[0].clone();
             match lookup(venue, account, &step["client_id"]) {
                 Lookup::Found(record) => seen(&ledger, plan, 1, now, of_record(&record))?,
-                // The provider answered and has no record of it, a while after it was sent: it
-                // did not take it (or it is not to be found): let go.
-                Lookup::Absent
-                    if now - plan.plan["at"].as_i64().unwrap_or(now) >= NO_RECORD_FOR_MS =>
-                {
-                    // A list that leaves out the orders that are filled says "no record" of
-                    // one that was: the positions are read too, and one that stands since the
-                    // send and is in no plan of the ledger is not let go of.
-                    if appeared_since(venue, account, &book, plan) {
-                        let told = lock(&UNSETTLED_TOLD).insert(format!(
-                            "{}/{}",
-                            account.account_id,
-                            plan.id()
-                        ));
-                        if told {
-                            log(json!({
-                                "event": "fx_auto_unsettled_position", "pair": plan.plan["pair"],
-                                "strategy": plan.plan["auto"]["strategy"]["id"],
-                            }));
+                // The provider answered and has no record of it. A list that leaves out the orders
+                // that are filled says "no record" of one that was: the positions are read too, at
+                // every look (the screen says what they show), and one that stands since the send
+                // and is in no plan of the ledger keeps the entry. A while after it was sent, an
+                // entry with no such position is let go: the provider did not take it (or it is not
+                // to be found).
+                Lookup::Absent => {
+                    let found = appeared(venue, account, &book, plan);
+                    lock(&APPEARED).insert(appeared_key(&account.account_id, plan), (now, found));
+                    if now - plan.plan["at"].as_i64().unwrap_or(now) >= NO_RECORD_FOR_MS {
+                        match found {
+                            Appeared::Yes => {
+                                let told = lock(&UNSETTLED_TOLD)
+                                    .insert(appeared_key(&account.account_id, plan));
+                                if told {
+                                    log(json!({
+                                        "event": "fx_auto_unsettled_position",
+                                        "pair": plan.plan["pair"],
+                                        "strategy": plan.plan["auto"]["strategy"]["id"],
+                                    }));
+                                }
+                            }
+                            // Not read: not let go of, and nothing is said of a position.
+                            Appeared::Unread => {}
+                            Appeared::No => let_go(&ledger, plan, "NO_RECORD", now, log)?,
                         }
-                    } else {
-                        let_go(&ledger, plan, "NO_RECORD", now, log)?;
                     }
                 }
                 // Not answered: still not known.
-                Lookup::Absent | Lookup::Failed => {}
+                Lookup::Failed => {}
             }
         }
+        // What was found of the entries that no longer stand unsettled is not kept.
+        let book = Book::of(&ledger.lines());
+        let prefix = format!("{}/", account.account_id);
+        let standing: std::collections::BTreeSet<String> = book
+            .role("entry")
+            .filter(|p| book.stands(p) == Stands::Unsettled)
+            .map(|p| appeared_key(&account.account_id, p))
+            .collect();
+        lock(&APPEARED).retain(|key, _| !key.starts_with(&prefix) || standing.contains(key));
         plans = fold(&ledger.lines()).0;
     }
     for plan in plans.iter_mut().filter(|p| p.state() == "RUNNING") {
@@ -1337,6 +1368,7 @@ pub(crate) fn taken() -> Vec<(Auto, Signal)> {
 #[cfg(test)]
 pub(crate) fn restarted() {
     lock(&REREAD).clear();
+    lock(&APPEARED).clear();
     lock(&SIGNALS.0).clear();
     AWAKE.store(true, Ordering::SeqCst);
 }
@@ -1525,6 +1557,18 @@ pub(crate) fn read(
         .filter_map(|p| {
             let stands = book.stands(p);
             (stands != Stands::Over).then(|| {
+                let held_unlisted = (stands == Stands::Unsettled)
+                    .then(|| {
+                        lock(&APPEARED)
+                            .get(&appeared_key(&account.account_id, p))
+                            .copied()
+                    })
+                    .flatten()
+                    .and_then(|(at, found)| match found {
+                        Appeared::Yes => Some((at, true)),
+                        Appeared::No => Some((at, false)),
+                        Appeared::Unread => None,
+                    });
                 json!({"plan_id": p.id(), "pair": p.plan["pair"],
                     "strategy": p.plan["auto"]["strategy"],
                     "decided": p.plan["auto"]["decided"],
@@ -1533,6 +1577,12 @@ pub(crate) fn read(
                         Stands::Unsettled => "UNSETTLED",
                         _ => "ENTERING",
                     },
+                    // What the broker's positions showed at the last look (`checked_at`, ms): whether one
+                    // stands that may be the fill of an entry whose result is not known (true), none
+                    // does (false); null: of an entry that is not unsettled, or not looked at since the
+                    // Service started, or the positions could not be read.
+                    "held_unlisted": held_unlisted.as_ref().map(|(_, found)| *found),
+                    "checked_at": held_unlisted.as_ref().map(|(at, _)| *at),
                     "step": p.steps[0]})
             })
         })
