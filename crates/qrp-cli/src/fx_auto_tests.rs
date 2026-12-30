@@ -1452,3 +1452,368 @@ fn an_exit_of_the_time_of_an_entry_that_follows_it_does_not_close_that_entrys_po
     m.late_call(&mark(), &signal(false, turned + 2 * BAR));
     assert!(m.desk.fake.positions.borrow().is_empty());
 }
+
+// ---------------------------------------------------------------------------------------
+// An entry sent whose result is not known: no new entry until it is (an order the broker took
+// may be filled; a second one for the next call would double the position).
+
+use super::super::auto::NO_RECORD_FOR_MS;
+
+fn entries_sent(m: &Marked) -> usize {
+    m.desk
+        .fake
+        .placed()
+        .iter()
+        .filter(|o| o["position_effect"] == "OPEN")
+        .count()
+}
+
+#[test]
+fn no_new_entry_is_sent_while_an_entry_sent_has_no_known_result() {
+    let _one = super::super::auto::one_worker();
+    let m = Marked::new();
+    m.desk.fake.hide_record.set(true);
+    m.call(&mark(), &signal(true, T0));
+    assert_eq!(entries_sent(&m), 1);
+    // The result is not known in the time one is looked for: the plan stops (as it did).
+    m.desk.later(16_000);
+    m.look();
+    assert_eq!(m.events("fx_plan_stopped"), 1);
+    // The next call comes while it is not known: it waits, and nothing is sent.
+    m.desk.later(44_000);
+    m.call(&mark(), &signal(true, T0 + 60_000));
+    assert_eq!(entries_sent(&m), 1, "no second entry");
+    assert!(m.lines("skip").is_empty(), "it waits");
+    m.desk.later(1_000);
+    m.look();
+    assert_eq!(entries_sent(&m), 1);
+    // The broker's record shows after all (the first was taken and is held): the call that
+    // waited is not sent, for the position is held.
+    m.desk.fake.orders.borrow_mut()[0]["x-hidden"] = Value::Null;
+    m.desk.later(31_000);
+    m.look();
+    assert_eq!(entries_sent(&m), 1, "never doubled");
+    assert_eq!(m.lines("skip")[0]["reason"], "HELD");
+}
+
+#[test]
+fn a_call_that_waited_for_an_unknown_entry_ends_as_not_sent_when_its_time_does() {
+    let _one = super::super::auto::one_worker();
+    let m = Marked::new();
+    m.desk.fake.list_fails.set(true);
+    m.desk.fake.hide_record.set(true);
+    m.call(&mark(), &signal(true, T0));
+    m.desk.later(16_000);
+    m.look();
+    m.desk.later(44_000);
+    m.call(&mark(), &signal(true, T0 + 60_000));
+    // Its time ends (one bar after it was decided): written off, with the reason it waited.
+    m.desk.later(BAR + 1_000);
+    m.look();
+    assert_eq!(entries_sent(&m), 1);
+    let skips = m.lines("skip");
+    assert_eq!(skips.len(), 1, "{skips:#?}");
+    assert_eq!(skips[0]["reason"], "ORDER_UNSETTLED");
+}
+
+#[test]
+fn an_entry_the_broker_shows_no_record_of_is_let_go_after_a_while_and_a_new_one_goes() {
+    let _one = super::super::auto::one_worker();
+    // The order never reached the broker (the Service stopped between the line written and the call).
+    let m = Marked::new();
+    m.desk.fake.drop_order.set(true);
+    m.call(&mark(), &signal(true, T0));
+    m.desk.later(16_000);
+    m.look();
+    assert_eq!(m.events("fx_plan_stopped"), 1);
+    m.desk.later(44_000);
+    m.call(&mark(), &signal(true, T0 + 60_000));
+    assert_eq!(entries_sent(&m), 1, "waits: the broker may not show it yet");
+    m.desk.later(NO_RECORD_FOR_MS - 61_000);
+    m.look();
+    assert_eq!(entries_sent(&m), 1, "not yet");
+    m.desk.later(31_000);
+    m.look();
+    assert_eq!(
+        m.lines("gone").len(),
+        1,
+        "let go: the broker answered, and has none"
+    );
+    assert_eq!(m.events("fx_auto_gone"), 1);
+    // Looked at again and again: let go once.
+    for _ in 0..3 {
+        m.desk.later(31_000);
+        m.look();
+    }
+    assert_eq!(m.lines("gone").len(), 1);
+    assert_eq!(entries_sent(&m), 2, "the call that waited goes now");
+    assert!(m.lines("skip").is_empty());
+}
+
+#[test]
+fn an_entry_whose_look_up_cannot_be_answered_is_not_let_go_by_time_alone() {
+    let _one = super::super::auto::one_worker();
+    let m = Marked::new();
+    m.desk.fake.list_fails.set(true);
+    m.desk.fake.drop_order.set(true);
+    m.call(&mark(), &signal(true, T0));
+    m.desk.later(16_000);
+    m.look();
+    // Two days of look-ups that cannot be answered: still not known, nothing new is sent, and
+    // the look-up is still made.
+    let now = |m: &Marked| m.desk.fake.now.get();
+    for hour in 1..=48 {
+        m.desk.later(3_600_000);
+        m.call(&mark(), &signal(true, now(&m)));
+        assert!(m.look(), "hour {hour}: still looked at");
+        assert_eq!(entries_sent(&m), 1, "hour {hour}");
+    }
+    assert!(m.lines("gone").is_empty(), "time alone lets nothing go");
+    assert!(m.methods("orders.list") > 48);
+    // The broker can be asked, and answers that it has no record of it: let go, once.
+    m.desk.fake.list_fails.set(false);
+    m.desk.later(31_000);
+    m.look();
+    m.desk.later(31_000);
+    m.look();
+    assert_eq!(m.lines("gone").len(), 1);
+    assert_eq!(m.events("fx_auto_gone"), 1);
+    m.call(&mark(), &signal(true, now(&m)));
+    assert_eq!(entries_sent(&m), 2);
+}
+
+#[test]
+fn taking_the_mark_off_at_the_screen_lets_go_of_an_unknown_entry() {
+    let _one = super::super::auto::one_worker();
+    let m = Marked::new();
+    m.desk.fake.list_fails.set(true);
+    m.desk.fake.drop_order.set(true);
+    m.call(&mark(), &signal(true, T0));
+    m.desk.later(16_000);
+    m.look();
+    assert!(m.lines("gone").is_empty());
+    // The person presses the mark off (after looking at the broker).
+    let root = m.desk.dir.path();
+    let off = json!({"human_confirmed": true, "auto": null});
+    crate::fx_watch::mark(root, ("USD_JPY", "s47"), &off, m.desk.fake.now.get())
+        .unwrap_or_else(|_| panic!("mark off"));
+    assert_eq!(m.lines("gone").len(), 1);
+    // Marked again: the binding starts from there.
+    m.desk.later(1_000);
+    m.call(&mark(), &signal(true, m.desk.fake.now.get()));
+    assert_eq!(entries_sent(&m), 2);
+}
+
+#[test]
+fn what_is_not_an_entry_is_not_held_back_by_an_unknown_entry() {
+    let _one = super::super::auto::one_worker();
+    let m = Marked::new();
+    m.desk.fake.hide_record.set(true);
+    m.call(&mark(), &signal(true, T0));
+    m.desk.later(16_000);
+    m.look();
+    // An exit (nothing is held that it could close) and a look are quiet: nothing fails.
+    m.desk.later(1_000);
+    m.call(&mark(), &signal(false, T0 + 17_000));
+    m.look();
+    assert_eq!(m.events("fx_auto_exit_failed"), 0);
+    assert_eq!(m.lines("plan").len(), 1, "no plan but the entry's");
+    // Another Strategy's entry of another pair is another binding: it is sent.
+    assert_eq!(entries_sent(&m), 1);
+}
+
+#[test]
+fn an_entry_taken_with_its_answer_lost_holds_back_the_next_entry_through_a_restart() {
+    let _one = super::super::auto::one_worker();
+    // The broker took the order and its answer was lost; its record is not shown at first.
+    let m = Marked::new();
+    m.desk.fake.hide_record.set(true);
+    m.call(&mark(), &signal(true, T0));
+    // 15 seconds with no result: the plan stops.
+    m.desk.later(16_000);
+    m.look();
+    assert_eq!(m.events("fx_plan_stopped"), 1);
+    // The next call of the same binding: it waits.
+    m.desk.later(4_000);
+    m.call(&mark(), &signal(true, T0 + 20_000));
+    assert_eq!(entries_sent(&m), 1);
+    // The Service is started again: nothing is kept in memory, the ledger is all there is.
+    super::super::auto::restarted();
+    m.desk.later(5_000);
+    m.look();
+    assert_eq!(entries_sent(&m), 1, "after the restart, not known yet");
+    // The provider cannot be asked after the restart: still not known.
+    m.desk.fake.list_fails.set(true);
+    super::super::auto::restarted();
+    m.desk.later(31_000);
+    m.look();
+    assert_eq!(entries_sent(&m), 1);
+    // It can be asked, and the record shows: the first order is taken up, the call that waited
+    // is not sent (the binding has its entry).
+    m.desk.fake.list_fails.set(false);
+    m.desk.fake.orders.borrow_mut()[0]["x-hidden"] = Value::Null;
+    m.desk.later(31_000);
+    m.look();
+    assert_eq!(entries_sent(&m), 1, "never doubled");
+    assert_eq!(m.lines("skip")[0]["reason"], "HELD");
+}
+
+// ---------------------------------------------------------------------------------------
+// The close of a position whose result is not known (the broker took it, the answer was lost,
+// the plan stopped for it) and the plan of the exit that follows after a while.
+
+fn closes_sent(m: &Marked) -> usize {
+    m.desk
+        .fake
+        .placed()
+        .iter()
+        .filter(|o| o["position_effect"] == "CLOSE" && o["order_type"]["kind"] == "MARKET")
+        .count()
+}
+
+#[test]
+fn an_exit_taken_with_its_answer_lost_is_not_closed_again_when_the_position_is_read_gone() {
+    let _one = super::super::auto::one_worker();
+    let m = Marked::new();
+    m.call(&mark(), &signal(true, T0));
+    assert_eq!(m.desk.fake.positions.borrow().len(), 1);
+    m.desk.later(BAR);
+    m.desk.fake.hide_record.set(true);
+    m.call(&mark(), &signal(false, T0 + BAR));
+    // The broker took the close (the position is gone there); its answer and record are lost.
+    assert!(m.desk.fake.positions.borrow().is_empty());
+    assert_eq!(closes_sent(&m), 1);
+    m.desk.later(16_000);
+    m.look();
+    assert_eq!(
+        m.events("fx_plan_stopped"),
+        1,
+        "stopped for want of an answer"
+    );
+    // Long enough for the next plan of the exit: the position is read, and it is not there.
+    m.desk.later(11_000);
+    m.look();
+    m.desk.later(31_000);
+    m.look();
+    assert_eq!(closes_sent(&m), 1, "no second close");
+    assert_eq!(m.lines("gone").len(), 1, "found gone, written once");
+    assert_eq!(entries_sent(&m), 1);
+}
+
+#[test]
+fn a_second_close_read_from_a_late_position_is_refused_and_opens_nothing() {
+    let _one = super::super::auto::one_worker();
+    let m = Marked::new();
+    m.call(&mark(), &signal(true, T0));
+    let held = m.desk.fake.positions.borrow().clone();
+    assert_eq!(held.len(), 1);
+    m.desk.later(BAR);
+    m.desk.fake.hide_record.set(true);
+    m.call(&mark(), &signal(false, T0 + BAR));
+    assert!(m.desk.fake.positions.borrow().is_empty());
+    // The reading of the positions is late: it still shows the position that was closed.
+    *m.desk.fake.stale_positions.borrow_mut() = Some(held);
+    m.desk.later(16_000);
+    m.look();
+    assert_eq!(m.events("fx_plan_stopped"), 1);
+    m.desk.later(11_000);
+    m.look();
+    // A second close is sent, for the one position by its number: the broker refuses it (a close
+    // of a position that is not there, provider.md §4.6), and nothing is opened by it.
+    assert_eq!(closes_sent(&m), 2);
+    assert!(
+        m.desk.fake.positions.borrow().is_empty(),
+        "no opposite position"
+    );
+    assert_eq!(entries_sent(&m), 1, "no order opens anything");
+    let fills = m.desk.fake.fills.borrow().len();
+    assert_eq!(fills, 2, "the entry's and the first close's, no more");
+    // The reading catches up: the position is found gone, and nothing more is sent.
+    *m.desk.fake.stale_positions.borrow_mut() = None;
+    m.desk.later(3_600_000);
+    m.look();
+    assert_eq!(closes_sent(&m), 2);
+    assert_eq!(m.lines("gone").len(), 1);
+}
+
+// ---------------------------------------------------------------------------------------
+// A provider whose list of orders leaves out the orders that are filled: "no record" is then
+// not the same as "not taken". The positions are read too before an entry is let go of.
+
+/// An entry whose limit was filled at once, its answer lost, and the broker's list showing no
+/// record of it (the order is filled; the position stands).
+fn filled_and_unlisted() -> Marked {
+    let m = Marked::new();
+    m.desk.fake.list_hides_filled.set(true);
+    m.desk.fake.lose_answer.set(true);
+    m.call(&mark(), &signal(true, T0));
+    assert_eq!(
+        m.desk.fake.positions.borrow().len(),
+        1,
+        "the entry was filled"
+    );
+    m.desk.later(16_000);
+    m.look();
+    assert_eq!(m.events("fx_plan_stopped"), 1);
+    m
+}
+
+#[test]
+fn an_entry_filled_but_not_listed_is_not_let_go_while_its_position_stands() {
+    let _one = super::super::auto::one_worker();
+    let m = filled_and_unlisted();
+    m.desk.later(44_000);
+    m.call(&mark(), &signal(true, T0 + 60_000));
+    assert_eq!(entries_sent(&m), 1);
+    // "No record" for as long as one likes: the position that stands since the send, which no
+    // plan of the ledger has, keeps the binding from a second entry.
+    for _ in 0..40 {
+        m.desk.later(NO_RECORD_FOR_MS / 10);
+        m.look();
+    }
+    assert!(m.lines("gone").is_empty());
+    assert_eq!(entries_sent(&m), 1, "no second entry");
+    assert_eq!(m.events("fx_auto_unsettled_position"), 1, "said once");
+    m.call(&mark(), &signal(true, m.desk.fake.now.get()));
+    assert_eq!(entries_sent(&m), 1);
+}
+
+#[test]
+fn a_position_older_than_the_entry_does_not_keep_it() {
+    let _one = super::super::auto::one_worker();
+    let m = Marked::new();
+    m.desk.fake.drop_order.set(true);
+    // A position of the same pair and side, opened long before (by hand, say).
+    m.desk.fake.holds("old", "USD_JPY", "BUY", "100", "150.000");
+    m.desk.fake.positions.borrow_mut()[0]["opened_at"] = json!("2026-01-01T00:00:00Z");
+    m.call(&mark(), &signal(true, T0));
+    m.desk.later(16_000);
+    m.look();
+    m.desk.later(NO_RECORD_FOR_MS);
+    m.look();
+    m.desk.later(31_000);
+    m.look();
+    assert_eq!(m.lines("gone").len(), 1);
+    m.call(&mark(), &signal(true, m.desk.fake.now.get()));
+    assert_eq!(entries_sent(&m), 2);
+}
+
+#[test]
+fn an_entry_is_not_let_go_while_the_positions_cannot_be_read() {
+    let _one = super::super::auto::one_worker();
+    let m = Marked::new();
+    m.desk.fake.drop_order.set(true);
+    m.call(&mark(), &signal(true, T0));
+    m.desk.later(16_000);
+    m.look();
+    m.desk.fake.positions_fail.set(true);
+    for _ in 0..30 {
+        m.desk.later(NO_RECORD_FOR_MS / 10);
+        m.look();
+    }
+    assert!(m.lines("gone").is_empty());
+    m.desk.fake.positions_fail.set(false);
+    m.desk.later(31_000);
+    m.look();
+    assert_eq!(m.lines("gone").len(), 1, "read, and nothing stands: let go");
+}

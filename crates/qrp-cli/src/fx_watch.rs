@@ -576,6 +576,16 @@ pub fn mark(data_root: &Path, (pair, id): (&str, &str), body: &Value, now: i64) 
     }
     write_watch(data_root, &watch)?;
     drop(writing);
+    // A mark taken off, or moved to another account, lets go of what the account's ledger holds
+    // as sent with no known result (a person at the screen has been told to look at the broker).
+    // After the file is written and its lock let go: the worker holds the ledger's, and reads
+    // this file.
+    if let Some(before) = before
+        .as_ref()
+        .filter(|b| auto.as_ref().is_none_or(|a| a.account != b.account))
+    {
+        crate::fx_orders::auto::released(data_root, &before.account, (pair, id), now)?;
+    }
     list(data_root)
 }
 

@@ -42,9 +42,9 @@ const AGAIN_MOST_MS: i64 = 3_600_000;
 /// The orders that rest at the broker are read again this often (a stop reached there is
 /// seen then; each is one call of the broker).
 const REREAD_EVERY_MS: i64 = 30_000;
-/// How long the record of an entry sent with no answer is still asked for after its plan
-/// stopped (an order the broker took after all is taken up as it stands).
-const LOST_FOR_MS: i64 = 86_400_000;
+/// An entry sent with no answer, of which the provider answers that it has no record: waited
+/// for this long after it was sent (a record may show late), then let go.
+pub(crate) const NO_RECORD_FOR_MS: i64 = 600_000;
 
 /// The mark of a binding that orders: set and taken off by a person's press only.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -300,7 +300,16 @@ impl Book {
             // Stopped before it was sent, or with no record of it at the broker in the time
             // an answer is looked for (the look of every [`REREAD_EVERY_MS`] still asks for
             // one sent: an order found later is taken up as it stands).
-            Some("PLANNED" | "SENT" | "UNKNOWN") if entry.stopped.is_some() => Stands::Over,
+            // Stopped before it was sent: never at the broker.
+            Some("PLANNED") if entry.stopped.is_some() => Stands::Over,
+            // Sent with no answer, and let go (`gone`: the provider has none, or it could not be
+            // asked for a day).
+            Some("SENT" | "UNKNOWN")
+                if entry.stopped.is_some() && self.gone.contains(entry.id()) =>
+            {
+                Stands::Over
+            }
+            Some("SENT" | "UNKNOWN") if entry.stopped.is_some() => Stands::Unsettled,
             _ => Stands::Entering,
         }
     }
@@ -312,16 +321,14 @@ enum Stands {
     Entering,
     /// Filled, and the position not known to be closed.
     Held,
+    /// Sent, and the result was never known (the plan stopped for want of an answer): it may be
+    /// filled. No entry of its binding is sent while it stands, however long that is: it is
+    /// asked for every [`REREAD_EVERY_MS`], taken up when the provider has its record, let go
+    /// when the provider answers that it has no record ([`NO_RECORD_FOR_MS`] after it was sent),
+    /// or when a person takes the binding's mark off at the screen ([`released`]). Time alone
+    /// does not let it go: an answer that never came is not an answer that there is none.
+    Unsettled,
     Over,
-}
-
-/// An entry sent whose answer never came and whose plan stopped for it, not long ago.
-fn lost(plan: &PlanState, now: i64) -> bool {
-    let step = &plan.steps[0];
-    plan.plan["auto"]["role"] == "entry"
-        && plan.stopped.is_some()
-        && matches!(step["state"].as_str(), Some("SENT" | "UNKNOWN"))
-        && now - plan.plan["at"].as_i64().unwrap_or(0) < LOST_FOR_MS
 }
 
 fn of_binding(plan: &PlanState, strategy: &str, pair: &str) -> bool {
@@ -519,9 +526,14 @@ fn attempt(
     let spread = quote.map(|q| ((q.ask - q.bid) / pip).round_dp(2));
     let age = quote.map(|q| now - q.at);
     let add = signal["call"] == "add";
-    let held = book
+    let held = book.role("entry").any(|p| {
+        of_binding(p, strategy, pair) && matches!(book.stands(p), Stands::Entering | Stands::Held)
+    });
+    // An entry of this binding was sent and its result was never known: it may be filled, so no
+    // entry (nor a lot added) is sent until it is. The call waits for as long as it may.
+    let unsettled = book
         .role("entry")
-        .any(|p| of_binding(p, strategy, pair) && book.stands(p) != Stands::Over);
+        .any(|p| of_binding(p, strategy, pair) && book.stands(p) == Stands::Unsettled);
     // A lot is added to the trade held: the first entry of it filled, and still held. The
     // trade it is of is told by the first entry's moment (`series`).
     let series = book
@@ -544,7 +556,9 @@ fn attempt(
             && book.stands(p) != Stands::Over
     });
     // What keeps it from being sent now and may not later: looked at until its time ends.
-    let waits = if crate::fx_live::pair_closed_for_the_weekend(pair, now) {
+    let waits = if unsettled {
+        Some("ORDER_UNSETTLED")
+    } else if crate::fx_live::pair_closed_for_the_weekend(pair, now) {
         // The source goes on sending the last rate through the weekend: it is not a rate an
         // order can be sent at.
         Some("MARKET_CLOSED")
@@ -797,7 +811,8 @@ fn settle(
     let mut held_now: Option<Vec<Position>> = None;
     for entry in book.role("entry") {
         let stands = book.stands(entry);
-        if stands == Stands::Over {
+        // Nothing is known of an unsettled entry: no position to close, no limit to take off.
+        if matches!(stands, Stands::Over | Stands::Unsettled) {
             continue;
         }
         let pair = entry.plan["pair"].as_str().unwrap_or_default();
@@ -1073,12 +1088,87 @@ const NO_POSITION_TOLD_MOST: usize = 4_096;
 
 /// Whether anything of the ledger still needs a look: a signal neither ordered for nor
 /// written off, a plan on its way, a limit resting, a position held.
-fn open(book: &Book, now: i64) -> bool {
+fn open(book: &Book) -> bool {
     !book.waiting.is_empty()
         || book.plans.iter().any(|p| p.state() == "RUNNING")
-        || book
-            .role("entry")
-            .any(|p| book.stands(p) != Stands::Over || lost(p, now))
+        || book.role("entry").any(|p| book.stands(p) != Stands::Over)
+}
+
+/// An entry sent with no known result is let go: the `gone` line a position found missing at
+/// the broker gets (nothing is read of it again), and a line of the currency log with why.
+fn let_go(
+    ledger: &Ledger,
+    plan: &PlanState,
+    why: &str,
+    now: i64,
+    log: &dyn Fn(Value),
+) -> Result<(), Response> {
+    ledger.append(
+        now,
+        json!({"kind": "gone", "plan_id": plan.id(), "position": plan.steps[0]["position"]}),
+    )?;
+    log(json!({
+        "event": "fx_auto_gone", "pair": plan.plan["pair"],
+        "strategy": plan.plan["auto"]["strategy"]["id"], "reason": why,
+    }));
+    Ok(())
+}
+
+/// The entries whose holding back was told since the Service started (account and plan).
+static UNSETTLED_TOLD: Mutex<std::collections::BTreeSet<String>> =
+    Mutex::new(std::collections::BTreeSet::new());
+
+/// Whether a position of the pair and side of the entry `plan` stands that was opened since it was
+/// sent (a minute before it, for the clocks) and is in no plan of the ledger: the broker may
+/// have filled the entry though its list shows no record of it. A reading of the positions that
+/// fails, or a time that cannot be read, is "yes".
+fn appeared_since(
+    venue: &dyn Venue,
+    account: &BoundAccount,
+    book: &Book,
+    plan: &PlanState,
+) -> bool {
+    let Ok(held) = positions(venue, account) else {
+        return true;
+    };
+    let known: std::collections::BTreeSet<&str> = book
+        .plans
+        .iter()
+        .flat_map(|p| p.steps.iter())
+        .filter_map(|step| step["position"].as_str())
+        .collect();
+    let sent = plan.plan["at"].as_i64().unwrap_or(0);
+    let side = plan.steps[0]["side"].as_str().unwrap_or_default();
+    held.iter().any(|p| {
+        p.pair == plan.plan["pair"].as_str().unwrap_or_default()
+            && p.side == side
+            && !known.contains(p.id.as_str())
+            && ms_of(&p.opened_at)
+                .as_i64()
+                .is_none_or(|opened| opened >= sent - 60_000)
+    })
+}
+
+/// A person took the mark of a binding off (or moved it to another account) at the screen: the
+/// entries of it that were sent with no known result are let go, so that a mark put on again
+/// starts from what the person saw at the broker. The caller holds nothing.
+pub(crate) fn released(
+    data_root: &Path,
+    account_id: &str,
+    (pair, strategy): (&str, &str),
+    now: i64,
+) -> Result<(), Response> {
+    let ledger = ledger(data_root, account_id);
+    let _work = lock(&WORK);
+    let book = Book::of(&ledger.lines());
+    for plan in book.role("entry") {
+        if of_binding(plan, strategy, pair) && book.stands(plan) == Stands::Unsettled {
+            let_go(&ledger, plan, "RELEASED_BY_PERSON", now, &|line| {
+                crate::fx_view::fx_log(data_root, line)
+            })?;
+        }
+    }
+    Ok(())
 }
 
 /// One look at an account's ledger: the next steps of its plans, the orders that rest read
@@ -1095,7 +1185,7 @@ pub(crate) fn tick(
     let ledger = ledger(data_root, &account.account_id);
     let _work = lock(&WORK);
     let now = venue.now();
-    if !open(&Book::of(&ledger.lines()), now) {
+    if !open(&Book::of(&ledger.lines())) {
         return Ok(false);
     }
     let due = {
@@ -1110,13 +1200,42 @@ pub(crate) fn tick(
     let (mut plans, _) = fold(&ledger.lines());
     if due {
         reread(account, &ledger, venue, now)?;
-        // An entry sent with no answer in the time one is looked for: its record may show
-        // later (the broker took it after all), and is taken up then.
+        // An entry sent with no known result: its record may show later (the broker took it
+        // after all), and is taken up then. Asked for as long as it stands.
+        let book = Book::of(&ledger.lines());
         for plan in &mut plans {
+            if plan.plan["auto"]["role"] != "entry" || book.stands(plan) != Stands::Unsettled {
+                continue;
+            }
             let step = plan.steps[0].clone();
-            let lost = lost(plan, now);
-            if lost && let Some(record) = looked_up(venue, account, &step["client_id"]) {
-                seen(&ledger, plan, 1, now, of_record(&record))?;
+            match lookup(venue, account, &step["client_id"]) {
+                Lookup::Found(record) => seen(&ledger, plan, 1, now, of_record(&record))?,
+                // The provider answered and has no record of it, a while after it was sent: it
+                // did not take it (or it is not to be found): let go.
+                Lookup::Absent
+                    if now - plan.plan["at"].as_i64().unwrap_or(now) >= NO_RECORD_FOR_MS =>
+                {
+                    // A list that leaves out the orders that are filled says "no record" of
+                    // one that was: the positions are read too, and one that stands since the
+                    // send and is in no plan of the ledger is not let go of.
+                    if appeared_since(venue, account, &book, plan) {
+                        let told = lock(&UNSETTLED_TOLD).insert(format!(
+                            "{}/{}",
+                            account.account_id,
+                            plan.id()
+                        ));
+                        if told {
+                            log(json!({
+                                "event": "fx_auto_unsettled_position", "pair": plan.plan["pair"],
+                                "strategy": plan.plan["auto"]["strategy"]["id"],
+                            }));
+                        }
+                    } else {
+                        let_go(&ledger, plan, "NO_RECORD", now, log)?;
+                    }
+                }
+                // Not answered: still not known.
+                Lookup::Absent | Lookup::Failed => {}
             }
         }
         plans = fold(&ledger.lines()).0;
@@ -1157,7 +1276,7 @@ pub(crate) fn tick(
         attempt(account, &ledger, venue, &book, (signal, marked), now, log)?;
     }
     settle(account, &ledger, venue, record, venue.now(), log)?;
-    Ok(open(&Book::of(&ledger.lines()), now))
+    Ok(open(&Book::of(&ledger.lines())))
 }
 
 /// When the resting orders of each ledger were last read again, since the Service started.
@@ -1186,6 +1305,14 @@ pub(crate) fn taken() -> Vec<(Auto, Signal)> {
         .into_iter()
         .map(|(_, auto, signal)| (auto, signal))
         .collect()
+}
+
+/// The Service is started again: nothing it kept in memory is left (the tests of a restart).
+#[cfg(test)]
+pub(crate) fn restarted() {
+    lock(&REREAD).clear();
+    lock(&SIGNALS.0).clear();
+    AWAKE.store(true, Ordering::SeqCst);
 }
 
 /// Waits until a call is there to look at, `most` at the longest.
@@ -1355,7 +1482,11 @@ pub(crate) fn read(
                 json!({"plan_id": p.id(), "pair": p.plan["pair"],
                     "strategy": p.plan["auto"]["strategy"],
                     "decided": p.plan["auto"]["decided"],
-                    "stands": if stands == Stands::Held { "HELD" } else { "ENTERING" },
+                    "stands": match stands {
+                        Stands::Held => "HELD",
+                        Stands::Unsettled => "UNSETTLED",
+                        _ => "ENTERING",
+                    },
                     "step": p.steps[0]})
             })
         })

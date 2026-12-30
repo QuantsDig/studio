@@ -1741,17 +1741,39 @@ fn order_of(account: &BoundAccount, pair: &str, step: &Value, now: i64) -> Value
     order
 }
 
-/// The provider's record of the order `client_id`, when it has one.
-fn looked_up(venue: &dyn Venue, account: &BoundAccount, client_id: &Value) -> Option<Value> {
+/// What the provider says of the order `client_id` when asked for it.
+pub(crate) enum Lookup {
+    /// Its record.
+    Found(Value),
+    /// The provider answered, and has no record of it.
+    Absent,
+    /// There was no answer (a time-out, a refusal, a reply that is not a list): nothing is known.
+    Failed,
+}
+
+/// Asks the provider for the order `client_id`; "has no record" and "could not be asked" are
+/// not the same thing.
+pub(crate) fn lookup(venue: &dyn Venue, account: &BoundAccount, client_id: &Value) -> Lookup {
     let mut params = params_of(account);
     params["client_id"] = client_id.clone();
     match venue.call("orders.list", &params) {
-        Called::Ok(answer) => answer["orders"]
-            .as_array()?
-            .iter()
-            .find(|o| o["client_id"] == *client_id)
-            .cloned(),
-        _ => None,
+        Called::Ok(answer) => match answer["orders"].as_array() {
+            Some(orders) => orders
+                .iter()
+                .find(|o| o["client_id"] == *client_id)
+                .cloned()
+                .map_or(Lookup::Absent, Lookup::Found),
+            None => Lookup::Failed,
+        },
+        _ => Lookup::Failed,
+    }
+}
+
+/// The provider's record of the order `client_id`, when it has one.
+fn looked_up(venue: &dyn Venue, account: &BoundAccount, client_id: &Value) -> Option<Value> {
+    match lookup(venue, account, client_id) {
+        Lookup::Found(record) => Some(record),
+        Lookup::Absent | Lookup::Failed => None,
     }
 }
 
