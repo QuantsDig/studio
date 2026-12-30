@@ -165,6 +165,7 @@ if [ "$what" != rust ] && [ "$what" != deps ]; then
     # scripts/make-installer.ps1 in a made-up checkout (it needs PowerShell and a unix shell; without them the test says so and passes).
     step node --test "$root/scripts/make-installer.test.mjs"
     step node --test "$root/scripts/installer-name.test.mjs"
+    step node --test "$root/scripts/place-check.test.mjs"
     step node "$root/scripts/provider-kit.mjs" check
     step node --test "$root/scripts/provider-kit.test.mjs"
     # The English editions of the docs are as new as their Japanese originals (docs/provider-guide/*.en.md and the like).
