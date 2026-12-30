@@ -669,7 +669,7 @@ fn attempt(
             let lot = Decimal::from_str(&qty.to_string())
                 .ok()
                 .map(|qty| size * qty);
-            let unit = venue.spec().ok().map(|spec| terms(&spec).unit);
+            let unit = venue.spec().ok().and_then(|spec| terms(&spec).unit);
             match (lot, unit) {
                 (Some(lot), Some(unit)) if lot > Decimal::ZERO && (lot % unit).is_zero() => lot,
                 _ => return skip("UNIT"),
@@ -1337,7 +1337,7 @@ fn part(
     ) else {
         return skip("INVALID_MARK");
     };
-    let unit = venue.spec().ok().map(|spec| terms(&spec).unit);
+    let unit = venue.spec().ok().and_then(|spec| terms(&spec).unit);
     let mut rest = size * qty;
     if unit.is_none_or(|unit| rest <= Decimal::ZERO || !(rest % unit).is_zero()) {
         return skip("UNIT");
