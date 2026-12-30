@@ -128,9 +128,9 @@ if [ "$what" = all ] || [ "$what" = deps ]; then
     step cargo deny check
     step cargo deny --manifest-path desktop/src-tauri/Cargo.toml check
     # The providers and probes of examples/ (each its own lockfile, outside the workspace; gmo-fx
-    # ships in the dist and the others run on the owner's machines): the advisories only (a known
+    # and gmo-coin ship in the dist and the others run on the owner's machines): the advisories only (a known
     # vulnerability, a withdrawn version), with the same deny.toml. Their licences are not checked
-    # here: only gmo-fx ships, and the dist's notices list its licences (third-party-notices.mjs).
+    # here: only gmo-fx and gmo-coin ship, and the dist's notices list their licences (third-party-notices.mjs).
     for lock in "$root"/examples/*/Cargo.lock; do
         step cargo deny --manifest-path "$(dirname "$lock")/Cargo.toml" --config "$root/deny.toml" check advisories
     done
