@@ -3090,6 +3090,16 @@ mod tests {
             ),
             (400, "INVALID_FX_AUTO".into())
         );
+        // A distance that is not whole tenths of a pip is refused: it would make a price other than the one asked for.
+        for off in [
+            json!({"account": account, "size": "100", "cross_pips": "0.25"}),
+            json!({"account": account, "size": "100", "guard_stop_pips": "12.25"}),
+        ] {
+            assert_eq!(
+                refused(&id, json!({"human_confirmed": true, "auto": off})),
+                (400, "INVALID_FX_AUTO".into())
+            );
+        }
         assert_eq!(
             refused(
                 &id,

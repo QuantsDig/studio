@@ -1974,3 +1974,148 @@ fn an_ai_sends_nothing_for_an_account_with_no_budget() {
     let (status, pressed) = desk.press(&plan);
     assert_eq!((status, &pressed["state"]), (200, &json!("DONE")));
 }
+
+// ---------------------------------------------------------------------------------------
+// What the person puts in is not rounded: a value off the grid (a tenth of a pip, and the price
+// of a tenth of a pip) is refused, and nothing is sent.
+
+/// Whether a check of the name failed in the plan's answer.
+fn failed(plan: &Value, name: &str) -> bool {
+    plan["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["name"] == name && c["ok"] == false)
+}
+
+#[test]
+fn a_distance_off_the_tenth_of_a_pip_is_refused_and_nothing_is_sent() {
+    let desk = Desk::new();
+    let asked = |key: &str, value: &str, mut intent: Value| {
+        intent[key] = json!(value);
+        intent
+    };
+    let cases = [
+        ("stop_pips", asked("stop_pips", "20.05", buy(None))),
+        ("take_pips", asked("take_pips", "30.25", buy(Some("20")))),
+        ("bound_pips", asked("bound_pips", "2.01", buy(Some("20")))),
+        ("limit_pips", asked("limit_pips", "0.15", ifdoco("0"))),
+        ("stop_pips", asked("stop_pips", "10.05", ifdoco("0"))),
+        ("take_pips", asked("take_pips", "20.01", ifdoco("0"))),
+    ];
+    for (key, intent) in cases {
+        let (status, plan) = desk.arm(intent);
+        assert_eq!(status, 409, "{key}: {plan}");
+        assert_eq!(plan["error"]["code"], "FX_ORDER_REFUSED", "{key}: {plan}");
+        assert!(failed(&plan, "pip_step"), "{key}: {plan}");
+        assert!(
+            plan["error"]["message"].as_str().unwrap().contains(key),
+            "the message names the field: {plan}"
+        );
+    }
+    // The same asked to be sent at once (a press with no plan shown) sends nothing either.
+    let (status, _) = desk.post(buy(Some("20.05")));
+    assert_ne!(status, 200);
+    assert!(desk.fake.placed().is_empty());
+    assert!(desk.ledger().is_empty(), "nothing was written");
+    // Whole tenths are taken, as before.
+    let (status, plan) = desk.arm(asked("stop_pips", "20.1", buy(None)));
+    assert_eq!(status, 200, "{plan}");
+}
+
+#[test]
+fn a_price_or_a_distance_off_the_grid_is_refused_when_protecting_a_position() {
+    let desk = Desk::new();
+    desk.fake.holds("p9", "USD_JPY", "SELL", "100", "150.000");
+    let protect = |extra: Value| {
+        let mut intent = json!({"pair": "USD_JPY", "action": "protect", "position": "p9"});
+        for (key, value) in extra.as_object().unwrap() {
+            intent[key] = value.clone();
+        }
+        intent
+    };
+    // A yen pair's price is of three places.
+    for (key, value) in [
+        ("take_price", "149.5004"),
+        ("stop_price", "150.2005"),
+        ("stop_pips", "20.05"),
+        ("take_pips", "30.01"),
+    ] {
+        let (status, plan) = desk.arm(protect(json!({key: value})));
+        assert_eq!(status, 409, "{key}: {plan}");
+        assert_eq!(plan["error"]["code"], "FX_ORDER_REFUSED", "{key}: {plan}");
+        let name = if key.ends_with("price") {
+            "price_step"
+        } else {
+            "pip_step"
+        };
+        assert!(failed(&plan, name), "{key}: {plan}");
+        assert!(
+            plan["error"]["message"].as_str().unwrap().contains(key),
+            "{plan}"
+        );
+    }
+    let (status, plan) = desk.arm(protect(json!({"stop_price": "150.2004"})));
+    assert_eq!(status, 409, "{plan}");
+    assert_eq!(check(&plan, "price_step")["step"], "0.001");
+    assert!(failed(&plan, "price_step"));
+    assert!(desk.fake.placed().is_empty());
+    // On the grid, the price is as it was put in (not moved).
+    let (status, plan) = desk.arm(protect(
+        json!({"stop_price": "150.200", "take_price": "149.5"}),
+    ));
+    assert_eq!(status, 200, "{plan}");
+    let (_, pressed) = desk.press(&plan);
+    assert_eq!(pressed["state"], "DONE");
+    assert_eq!(
+        desk.fake.placed()[0]["order_type"],
+        json!({"kind": "OCO", "stop_price": "150.2", "limit_price": "149.5"})
+    );
+    // A pair of five places.
+    desk.fake.holds("p8", "EUR_USD", "SELL", "100", "1.10000");
+    let (status, plan) = desk.arm(
+        json!({"pair": "EUR_USD", "action": "protect", "position": "p8", "stop_price": "1.100001"}),
+    );
+    assert_eq!(status, 409, "{plan}");
+    assert_eq!(check(&plan, "price_step")["step"], "0.00001");
+}
+
+#[test]
+fn what_is_made_from_the_distances_is_fitted_toward_the_entry_price_and_never_to_the_nearer() {
+    let desk = Desk::new();
+    // The rate is finer than the grid of a yen pair (three places): a buy's bound is 2 pips over the ask, the most it
+    // pays, fitted down (150.0246 -> 150.024, not 150.025); a sell's is fitted up.
+    desk.fake
+        .rate("USD_JPY", "149.9994", "150.0046", desk.fake.now.get());
+    let (status, plan) = desk.arm(buy(None));
+    assert_eq!(status, 200, "{plan}");
+    assert_eq!(plan["steps"][0]["bound"], "150.024");
+    let mut sell = buy(None);
+    sell["side"] = json!("SELL");
+    let (status, plan) = desk.arm(sell);
+    assert_eq!(status, 200, "{plan}");
+    // 149.9994 - 0.02 = 149.9794 -> 149.98, not 149.979.
+    assert_eq!(plan["steps"][0]["bound"], "149.98");
+    // A position whose average price is finer than the grid: the stop and the take, by pips from it, go toward it.
+    desk.fake.holds("p1", "USD_JPY", "BUY", "100", "150.0004");
+    desk.fake.holds("p2", "USD_JPY", "SELL", "100", "150.0004");
+    let protect = |id: &str| {
+        desk.arm(
+            json!({"pair": "USD_JPY", "action": "protect", "position": id,
+            "stop_pips": "20", "take_pips": "30"}),
+        )
+    };
+    // A buy: the stop 149.8004 -> 149.801 (toward 150.0004), the take 150.3004 -> 150.300 (toward it).
+    let (status, plan) = protect("p1");
+    assert_eq!(status, 200, "{plan}");
+    let step = plan["steps"].as_array().unwrap().last().unwrap().clone();
+    assert_eq!(step["stop_price"], "149.801", "{plan}");
+    assert_eq!(step["take_price"], "150.3", "{plan}");
+    // A sell: the stop 150.2004 -> 150.2, the take 149.7004 -> 149.701.
+    let (status, plan) = protect("p2");
+    assert_eq!(status, 200, "{plan}");
+    let step = plan["steps"].as_array().unwrap().last().unwrap().clone();
+    assert_eq!(step["stop_price"], "150.2", "{plan}");
+    assert_eq!(step["take_price"], "149.701", "{plan}");
+    assert!(desk.fake.placed().is_empty());
+}
