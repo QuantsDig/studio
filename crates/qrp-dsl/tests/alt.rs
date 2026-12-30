@@ -903,3 +903,20 @@ fn the_age_of_the_row_can_be_read_through_a_window() {
         ],
     );
 }
+
+/// A provider name may carry `-` (the manifest and the declaration accept it), but the relation
+/// word of `import alt` is letters, digits, `_` and `.` only: a series of such a provider is read
+/// by QQL and cannot be written in a Strategy. The guide tells a provider author to use `_`
+/// (docs/provider-guide); if the notation ever takes a `-`, this test and the guide change together.
+#[test]
+fn a_hyphen_in_the_provider_name_cannot_be_written_in_import_alt() {
+    let source = |relation: &str| {
+        format!(
+            "import primary jquants.equity.daily as c\nimport alt {relation} key XA-PORT max_age none as f\nif(c.close > 0, f.catch_t, 0)"
+        )
+    };
+    assert!(Program::compile(&source("my_daily.mydaily.close.v1"), Mode::Strategy, &[]).is_ok());
+    let refused = Program::compile(&source("my-daily.mydaily.close.v1"), Mode::Strategy, &[])
+        .expect_err("a `-` in the relation is not an import");
+    assert_eq!(refused[0].code, "DSL_MALFORMED_IMPORT");
+}

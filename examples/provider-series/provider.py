@@ -24,7 +24,7 @@ import sys
 import uuid
 from datetime import datetime, timedelta, timezone
 
-NAME = "my-series-provider"   # provider.json の name と同じにする。
+NAME = "my_series_provider"   # provider.json の name と同じにする。
 VERSION = "0.1.0"      # provider.json の version と同じ文字列にする(違うと QRP はつながない)。
 PROTOCOL_MIN = (0, 1)  # このプロバイダーが話せる Provider Spec の版の範囲。
 PROTOCOL_MAX = (0, 2)  # hello で話す版は 0.1〜0.2 のまま。spec.data は版の番号によらず読まれる(provider.md §3.4)

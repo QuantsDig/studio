@@ -89,7 +89,9 @@ QuantsDig（Service）  ⇄  プロバイダー（あなたのプログラム）
 
 ## 3. 作る手順（読み取り）
 
-**データ（系列）だけを渡すなら、`provider-series` から始めてください**（口座を読む雛形から始めません）。`examples/provider-series/` を自分の作業場所へ複写し、`provider.py` の `SOURCE`（10行）を自分のデータを読む処理に替えます。検査は下の 3. の `conformance.py --readonly` に加えて、`pit_check.py` も流します（§2「手元のファイル」）。日足の形・為替レートの形は、§2 の表の見本から始めます。下の 1.〜2. は、口座を読むプロバイダーの手順です。
+**データ（系列）だけを渡すなら、`provider-series` から始めてください**（口座を読む雛形から始めません）。`examples/provider-series/` を自分の作業場所へ複写し、`provider.py` の `SOURCE`（10行）を自分のデータを読む処理に替えます。検査は下の 3. の `conformance.py --readonly` に加えて、`pit_check.py` も流します（§2「手元のファイル」）。
+
+見本の名前は `my_series_provider` です（`-` ではなく `_`。上のとおり、`-` のある名前は `import alt` に書けないため）。複写して自分の名前（例 `my_daily`）にする時は、次の所を同じ名前にそろえます。①`provider.json` の `name`。②`provider.py` の `NAME`（`hello` と `spec` の `provider.name` で名乗る名前。`provider.json` と食い違うと適合検査が指摘します）。③置くフォルダの名前（`…\providers\my_daily\`）。④`provider.json` の `command` の、自分のファイルへのパス（`…/providers/my_daily/provider.py`）。⑤取り込み先の名前 `my_daily.<dataset の id>.v1`（QQL の `"relation"` と、Strategy の `import alt my_daily.<dataset の id>.v1 key <鍵> max_age none as f` で、同じ文字を書く）。`quantsdig provider data my_daily …` と `provider-data-follow` の行も、この名前です。日足の形・為替レートの形は、§2 の表の見本から始めます。下の 1.〜2. は、口座を読むプロバイダーの手順です。
 
 1. `examples/provider-template/` を自分の作業場所へ複写する。
 2. `provider.py` の `★ここを書く` の3つの関数（`read_accounts`・`read_balance`・`read_positions`）を、会社の API を呼ぶ処理に置き換える。`NAME` と `VERSION` を決める。
@@ -110,7 +112,7 @@ QuantsDig（Service）  ⇄  プロバイダー（あなたのプログラム）
 
 ## 4. QuantsDig に置く（QuantsDig 本体が要ります。キットだけでは進めません）
 
-1. 置く場所を作る。配る版（Windows のアプリ）は `%LOCALAPPDATA%\io.github.quantsdig.studio\home\data\providers\<名前>\`（前の名前のころに入れたままなら、`%LOCALAPPDATA%` の中の、`io.github.` で始まり `.quantsdig` か `.qrp` で終わる名前のフォルダの `home\data\providers\<名前>\`）。コマンドで動かす QuantsDig は `~/.qrp-rs/data/providers/<名前>/`（Windows は `%USERPROFILE%\.qrp-rs\data\providers\<名前>\`。環境変数 `QUANTSDIG_HOME` を決めているなら `~/.qrp-rs` の代わりにそこ。アプリはこの変数を見ない）。フォルダの名前は `provider.json` の `name` と同じにする。`name` は半角の小文字・数字・`-`・`_` で1〜32文字。
+1. 置く場所を作る。配る版（Windows のアプリ）は `%LOCALAPPDATA%\io.github.quantsdig.studio\home\data\providers\<名前>\`（前の名前のころに入れたままなら、`%LOCALAPPDATA%` の中の、`io.github.` で始まり `.quantsdig` か `.qrp` で終わる名前のフォルダの `home\data\providers\<名前>\`）。コマンドで動かす QuantsDig は `~/.qrp-rs/data/providers/<名前>/`（Windows は `%USERPROFILE%\.qrp-rs\data\providers\<名前>\`。環境変数 `QUANTSDIG_HOME` を決めているなら `~/.qrp-rs` の代わりにそこ。アプリはこの変数を見ない）。フォルダの名前は `provider.json` の `name` と同じにする。`name` は半角の小文字・数字・`-`・`_` で1〜32文字。**Strategy の `import alt` で読ませる系列を渡すなら、名前に `-` を使わず `_` にします**（取り込み先の名前 `<名前>.<dataset の id>.v<schema_version>` の `-` を、`import alt` の書き方が受けないため。QQL の `series_rows` は `-` のある名前でも読めます。名前を変えると取り込み先の名前も変わります）。
 2. そこへ `provider.json` と自分のプログラムを置く。`provider.json` の `command` は、動かすプログラム（`python3` など）も自分のファイルも**絶対パス**で書く。QuantsDig が起動する子プロセスには `PATH` と（Windows の）`SystemRoot` しか渡らず、作業フォルダも決まっていません。ログイン時に自動で始まった QuantsDig の `PATH` は、ターミナルのものより短いことがあります（Mac で Homebrew から入れた Python は `/opt/homebrew/bin` にあり、そこは入らない。Windows では `python` がストアの案内用の偽物に当たることがある）。プログラムの中でも、ファイルを相対パスで開かない。`version` は、プログラムが `hello` で答えるものと必ず同じ文字列にする（違うとつながりません）。`name` も同じにする。
 3. QuantsDig の画面の「データ設定」→「プロバイダーを見る」を開く。QuantsDig を起動したあとに置いたときは「再読み込み」を押す。一覧には、同梱のプロバイダー（gmo-fx など）も、承認するまでは「未承認」で並びます。自分のものを選び、起動コマンドと指紋を読んで**承認**する。承認は、その `provider.json` のバイト列に対するものです。あとで書き換えると未承認に戻ります。
 4. 接続先や鍵の欄があれば入れて保存する。承認すると「接続確認」のボタンが出るので、押して結果（`hello` が通ったか、`spec` を読めたか）を見る。「状態を調べる」は別の表示で、今の状態の事実の一覧です。コマンドなら `quantsdig provider status <名前>`・`quantsdig provider doctor <名前>`。詳細に「実口座で確かめたか: いいえ（ペーパーのみ）」と出ますが、これは QuantsDig の側にそのプロバイダーを実口座で確かめた記録が無いという表示で、今はどのプロバイダーでもこう出ます。あなたのプロバイダーがどの口座につながっているかは、口座の一覧の `env` に出ます。

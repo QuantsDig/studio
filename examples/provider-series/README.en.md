@@ -1,4 +1,4 @@
-<!-- i18n: source=README.md sha256=755253d9ed16 -->
+<!-- i18n: source=README.md sha256=add6f9c23394 -->
 English edition of [README.md](README.md) (the Japanese text is the original; `node scripts/i18n-sync.mjs check` reports when it changed after this text was written). The checking tools print Japanese by default; add `--lang en` to get English lines (the order of the lines and the exit code are the same). Some files this text points to are in Japanese: `provider.py` (comments), `story.json`, and the documents of the main source tree (`docs/spec/data.md`, `qql.md`, `dsl.md`, `runtime.md`), which are not translated yet.
 
 # A sample of a provider that hands over a series (read-only)
@@ -15,7 +15,7 @@ The values it hands over are the **daily catch of an imaginary port** (not a rea
 ## Files
 
 - `provider.py`: the provider itself. The 10 lines of `SOURCE` are the story on the side of the source; to make your own series, replace them with code that calls the API of your source.
-- `provider.json`: the declaration you put in QuantsDig (the same as the template; change the `<…>` in `command` to absolute paths).
+- `provider.json`: the declaration you put in QuantsDig (the same as the template; change the `<…>` in `command` to absolute paths). Its name is `my_series_provider`: `_` and not `-`, because a `-` in the name of the place the rows are taken into cannot be written in `import alt` of a Strategy. What to make the same when you copy it and give it your own name is in the guide ([README.md](../../docs/provider-guide/README.md) section 3). If the name has a `-`, `pit_check.py` says so at the end of its output (the verdict and the exit code do not change).
 - `story.json`: a hand-written table of expected values. The values that can be seen at each time, and the judgement decided from those values. It is the same story and the same values as the QuantsDig test (`crates/qrp-qql/tests/series_pit_table.rs` in the main source tree; it is not in the kit).
 - `story_check.py`: a small check that takes in `provider.py` day by day, shows how it looks under the rule of the time from which a value can be read ([docs/spec/data.md](../../docs/spec/data.md) 4.23 in the main source tree; it is not in the kit), and compares it with `story.json`. It is a copy of how QuantsDig itself reads, and not a tool for confirming that your provider keeps the rule. It is a thing for reading the rule and comparing it with your own implementation.
 
