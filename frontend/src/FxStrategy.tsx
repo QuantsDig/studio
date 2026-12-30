@@ -51,8 +51,6 @@ const isoDay = (d: Date) => new Date(d.getTime() + 9 * 3_600_000).toISOString().
 const yearAgo = () => { const d = new Date(); d.setFullYear(d.getFullYear() - 1); return isoDay(d); };
 
 /** The trial on the demo (合成データ) has no FX bars to read (the Service's words named QQL and a code). */
-const CRYPTO_DEMO_NOTE = "いまはお試しの合成データのため、暗号資産の試算はできません。GMOコインの暗号資産の足を取り込んだ実データで試算できます。";
-const DEMO_NOTE = "いまはお試しの合成データのため、FXの試算はできません。GMOコインのFXの足を取り込んだ実データで試算できます。";
 /** What a trial on the synthetic data says, when the Service gives no words of its own. */
 const TRIAL_DEMO_NOTE = "合成データ（作った値）での試算です。実在の相場・成績ではなく、記録にも残りません。";
 
@@ -61,8 +59,8 @@ const pairText = (pair: string) => pair === MADE_UP_PAIR ? "DIG/JPY（架空）"
 /** The crypto symbols' trial asks for its two costs (qql.md 2.9a): neither has a default, as the query has none. */
 export function cryptoCostsWhy(spread: string, carry: string): string | undefined {
   const s = Number(spread), c = Number(carry);
-  return spread.trim() === "" || !Number.isFinite(s) || s < 0 || s >= 10000 ? "暗号資産は、スプレッド（bps）を0以上10000未満の数で入れます（BID・ASKの差の仮定）"
-    : carry.trim() === "" || !Number.isFinite(c) || c < 0 || c > 100 ? "暗号資産は、持ち越しの費用（bps/日）を0以上100以下の数で入れます（1日0.04%なら 4、引かないなら 0）"
+  return spread.trim() === "" || !Number.isFinite(s) || s < 0 || s >= 10000 ? t("fxt.why.cryptoSpread")
+    : carry.trim() === "" || !Number.isFinite(c) || c < 0 || c > 100 ? t("fxt.why.cryptoCarry")
     : undefined;
 }
 
@@ -191,11 +189,11 @@ export function FxTrialRunner({ strategy, pairless, rules, varyRules, blocked, r
   // names the saved Strategy (the Service refuses other hours there). Rules sent as they are carry them in the query.
   const scriptHours = (varyRules ?? rules)?.hours ?? undefined;
   const hours = scriptHours ?? (typeof hoursRead === "object" ? hoursRead : undefined);
-  const why = blocked ?? (!strategy && !rules ? "式を確認しています…" : anyPair && pairs?.length === 0 ? "足のある通貨ペアがありません（データ設定で為替の足を取り込みます）"
-    : anyPair && !pair ? "試すペアを選んでください" : !from || !to ? "期間を入れてください" : from >= to ? "期間の終わりは始まりより後にします"
-    : slippage.trim() === "" || !Number.isFinite(bps) || bps < 0 || bps > 1000 ? "slippage は0以上1000以下の数で入れます"
+  const why = blocked ?? (!strategy && !rules ? t("strat.blocked.expr") : anyPair && pairs?.length === 0 ? t("fxt.why.pairs")
+    : anyPair && !pair ? t("fxt.why.pick") : !from || !to ? t("fxt.why.period") : from >= to ? t("fxt.why.order")
+    : slippage.trim() === "" || !Number.isFinite(bps) || bps < 0 || bps > 1000 ? t("fxt.why.slippage")
     // The synthetic data has no crypto bars (the Service would answer that it has none).
-    : crypto && synthetic ? CRYPTO_DEMO_NOTE
+    : crypto && synthetic ? t("fxt.why.demoCrypto")
     : crypto && cryptoCostsWhy(spread, carry) ? cryptoCostsWhy(spread, carry)
     : !scriptHours && typeof hoursRead === "string" ? hoursRead : undefined);
   // The field that `why` is about (the first one it names), for the bottom bar's 試算する to take the focus to.
@@ -219,7 +217,7 @@ export function FxTrialRunner({ strategy, pairless, rules, varyRules, blocked, r
       setResult({ at: new Date().toISOString(), caller: "screen", run_id, query_id, query: written, code, elapsed_ms, result_digest, result: rest, series_runs: 0, run_page });
       setRan({ key, from, to });
     } catch (e) {
-      const message = e instanceof ApiError && e.code === "DEMO_ACTIVE" ? (crypto ? CRYPTO_DEMO_NOTE : DEMO_NOTE) : e instanceof ApiError ? e.message : String(e);
+      const message = e instanceof ApiError && e.code === "DEMO_ACTIVE" ? (crypto ? t("fxt.why.demoCrypto") : t("fxt.why.demoFx")) : e instanceof ApiError ? e.message : String(e);
       setError(message);
       setRan({ key, from, to, failed: message });
     } finally { setBusy(false); }

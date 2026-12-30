@@ -34,9 +34,9 @@ export function readTime(text: string): string | undefined {
 /** The hours typed (start, end and the time to close; the time to close may be empty), or the reason they cannot be used. */
 export function readHours(start: string, end: string, flat: string): FxHours | string {
   const s = readTime(start), e = readTime(end), f = flat.trim() === "" ? undefined : readTime(flat);
-  if (!s || !e) return "入りの時間帯は 9:00 のように時:分で入れます";
-  if (s === e) return "入りの時間帯の始まりと終わりが同じです";
-  if (flat.trim() !== "" && !f) return "手じまいの時刻は 5:30 のように時:分で入れます";
+  if (!s || !e) return t("fxt.why.hoursClock");
+  if (s === e) return t("fxt.why.hoursSame");
+  if (flat.trim() !== "" && !f) return t("fxt.why.hoursFlat");
   return { entry_jst: [[s, e]], ...(f ? { flat_jst: f } : {}) };
 }
 

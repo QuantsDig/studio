@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
-import { FxTrialRunner, hoursAfter } from "./FxStrategy";
+import { FxTrialRunner, cryptoCostsWhy, hoursAfter } from "./FxStrategy";
+import { readHours } from "./fxHours";
 import { SyntheticContext } from "./showcase";
 import { autoOf, holdFromOf } from "./FxVaryRunner";
 
@@ -46,6 +47,27 @@ it("says the last day the trial judges entries on (the end of the period is not 
     expect(screen.getByText("新規に建てる判断は2026-12-31の足まで。建てた取引はその後も決済まで追います。")).toBeInTheDocument();
     await act(async () => { setLang("en"); });
     expect(container.textContent).toContain("New entries are judged on bars up to 2026-12-31. A trade that was entered is followed to its exit after that.");
+  } finally { await setLang2(); }
+});
+
+it("says why the trial cannot run in English too (the line beside the button, the bar's note, the costs and the hours)", async () => {
+  const { setLang } = await import("./i18n");
+  vi.stubGlobal("fetch", vi.fn(async () => new Response("{}", { status: 400, headers: { "content-type": "application/json" } })));
+  const guides: Array<string | undefined> = [];
+  try {
+    const { container } = render(<FxTrialRunner strategy={{ id: "s1", version: 1 }} runAsk={0} onGuide={g => guides.push(g)} />);
+    fireEvent.change(screen.getByLabelText("slippage（bps）"), { target: { value: "" } });
+    expect(container.querySelector(".strategy-blocked")!.textContent).toBe("slippage は0以上1000以下の数で入れます");
+    await act(async () => { setLang("en"); });
+    expect(container.querySelector(".strategy-blocked")!.textContent).toBe("Enter slippage as a number from 0 to 1000");
+    fireEvent.change(screen.getByLabelText("slippage（bps）"), { target: { value: "0" } });
+    fireEvent.change(screen.getByLabelText("期間の終わり"), { target: { value: "2000-01-01" } });
+    expect(container.querySelector(".strategy-blocked")!.textContent).toBe("The end of the period must be after its start");
+    expect(cryptoCostsWhy("", "4")).toBe("For crypto, enter the spread (bps) as a number from 0 up to, but not including, 10000 (an assumed BID/ASK gap)");
+    expect(cryptoCostsWhy("10", "")).toBe("For crypto, enter the carry cost (bps/day) as a number from 0 to 100 (4 for 0.04% a day, 0 for none)");
+    expect(readHours("x", "9:00", "")).toBe("Enter the entry hours as hour:minute, such as 9:00");
+    expect(readHours("9:00", "9:00", "")).toBe("The start and the end of the entry hours are the same");
+    expect(readHours("9:00", "5:30", "x")).toBe("Enter the time to close as hour:minute, such as 5:30");
   } finally { await setLang2(); }
 });
 
