@@ -2,8 +2,8 @@
 //! rate here is made up; no order leaves the test.
 
 use super::super::auto::{
-    Auto, STOPPED_AUTO_SUBJECT, STOPPED_AUTO_TEXT, Signal, UNSETTLED_AUTO_SUBJECT,
-    UNSETTLED_AUTO_TEXT, awake, called, ledger, look, nudge, tick, told_of,
+    Auto, STOPPED_AUTO_SUBJECT, STOPPED_AUTO_TEXT, Signal, UNREAD_AUTO_SUBJECT, UNREAD_AUTO_TEXT,
+    UNSETTLED_AUTO_SUBJECT, UNSETTLED_AUTO_TEXT, awake, called, ledger, look, nudge, tick, told_of,
 };
 use super::*;
 
@@ -1859,6 +1859,45 @@ fn an_entry_filled_but_not_listed_is_not_let_go_while_its_position_stands() {
     assert_eq!(entries_sent(&m), 1);
 }
 
+/// The positions are read before the list of orders is asked: an order filled between the two shows in neither the
+/// list nor that first reading. Before the entry is let go of, they are read once more.
+fn late_fill(fail_the_second: bool) -> Marked {
+    let m = filled_and_unlisted();
+    // The first reading shows nothing (it was before the fill); the next one does, or does not answer.
+    *m.desk.fake.stale_positions.borrow_mut() = Some(Vec::new());
+    m.desk.fake.stale_for.set(Some(1));
+    m.desk.fake.fail_after_stale.set(fail_the_second);
+    m.desk.later(NO_RECORD_FOR_MS);
+    m.look();
+    m
+}
+
+#[test]
+fn a_position_that_shows_only_in_the_reading_before_the_let_go_keeps_the_entry() {
+    let _one = super::super::auto::one_worker();
+    let m = late_fill(false);
+    assert!(m.lines("gone").is_empty(), "not let go of");
+    assert_eq!(m.events("fx_auto_unsettled_position"), 1);
+    m.desk.later(44_000);
+    m.call(&mark(), &signal(true, m.desk.fake.now.get()));
+    assert_eq!(entries_sent(&m), 1, "no second entry");
+}
+
+#[test]
+fn a_reading_before_the_let_go_that_is_not_answered_keeps_the_entry() {
+    let _one = super::super::auto::one_worker();
+    let m = late_fill(true);
+    assert!(m.lines("gone").is_empty(), "not let go of");
+    assert_eq!(
+        m.events("fx_auto_unsettled_position"),
+        0,
+        "nothing is said of a position"
+    );
+    m.desk.later(44_000);
+    m.call(&mark(), &signal(true, m.desk.fake.now.get()));
+    assert_eq!(entries_sent(&m), 1, "no second entry");
+}
+
 #[test]
 fn a_position_opened_five_minutes_before_the_send_by_the_brokers_clock_still_keeps_the_entry() {
     let _one = super::super::auto::one_worker();
@@ -1967,6 +2006,117 @@ fn the_screen_reads_nothing_of_positions_that_cannot_be_read_and_nothing_is_said
 }
 
 #[test]
+fn the_positions_are_read_once_a_look_and_said_unread_when_they_cannot_be() {
+    let _one = super::super::auto::one_worker();
+    let m = Marked::new();
+    m.desk.fake.drop_order.set(true);
+    m.call(&mark(), &signal(true, T0));
+    m.desk.later(16_000);
+    m.look();
+    // Each look at the entry reads the positions once.
+    let before = m.methods("account.positions");
+    m.desk.later(31_000);
+    m.look();
+    assert_eq!(m.methods("account.positions") - before, 1);
+    let row = standing(&m)[0].clone();
+    assert_eq!(row["positions_unread"], false);
+    assert!(row["unread_since"].is_null());
+    assert_eq!(row["held_unlisted"], false);
+    // They cannot be read: said apart from "not looked at yet".
+    m.desk.fake.positions_fail.set(true);
+    m.desk.later(31_000);
+    m.look();
+    let unread_at = m.desk.fake.now.get();
+    let row = standing(&m)[0].clone();
+    assert_eq!(row["positions_unread"], true, "{row}");
+    assert_eq!(row["unread_since"], unread_at);
+    assert!(row["held_unlisted"].is_null() && row["checked_at"].is_null());
+    m.desk.later(31_000);
+    m.look();
+    assert_eq!(
+        standing(&m)[0]["unread_since"],
+        unread_at,
+        "since the first look"
+    );
+    // Read again: the reading comes back.
+    m.desk.fake.positions_fail.set(false);
+    m.desk.later(31_000);
+    m.look();
+    let row = standing(&m)[0].clone();
+    assert_eq!(row["positions_unread"], false);
+    assert!(row["unread_since"].is_null());
+    assert_eq!(row["held_unlisted"], false);
+}
+
+#[test]
+fn the_person_is_told_once_when_the_positions_are_not_read_for_ten_minutes() {
+    let _one = super::super::auto::one_worker();
+    let m = Marked::new();
+    m.desk.fake.drop_order.set(true);
+    m.desk.fake.positions_fail.set(true);
+    m.call(&mark(), &signal(true, T0));
+    m.desk.later(16_000);
+    m.look();
+    // Not read from the send on: told when ten minutes have passed since it, not before, and once.
+    for _ in 0..8 {
+        m.desk.later(60_000);
+        m.look();
+    }
+    assert_eq!(
+        m.events("fx_auto_unsettled_unread"),
+        0,
+        "not yet ten minutes"
+    );
+    for _ in 0..8 {
+        m.desk.later(60_000);
+        m.look();
+    }
+    assert_eq!(m.events("fx_auto_unsettled_unread"), 1, "told, and once");
+    assert!(m.lines("gone").is_empty());
+    assert_eq!(m.events("fx_auto_unsettled_position"), 0);
+    // A start again forgets that it was told (nothing of it is written down): told again at the first look.
+    super::super::auto::restarted();
+    m.desk.later(31_000);
+    m.look();
+    assert_eq!(m.events("fx_auto_unsettled_unread"), 2);
+    // Read at last: from the reading, nothing of the unread is said again, and the entry is let go of (none stands).
+    m.desk.fake.positions_fail.set(false);
+    m.desk.later(31_000);
+    m.look();
+    assert_eq!(m.events("fx_auto_unsettled_unread"), 2);
+    assert_eq!(m.lines("gone").len(), 1);
+}
+
+#[test]
+fn the_time_unread_is_counted_from_the_last_reading() {
+    let _one = super::super::auto::one_worker();
+    // A position stands that may be the entry's: read at every look.
+    let m = filled_and_unlisted();
+    for _ in 0..16 {
+        m.desk.later(30_000);
+        m.look();
+    }
+    assert_eq!(m.events("fx_auto_unsettled_unread"), 0);
+    // Unread from now on (eight minutes after the send): told ten minutes after the last reading, not ten after
+    // the send.
+    m.desk.fake.positions_fail.set(true);
+    for _ in 0..16 {
+        m.desk.later(30_000);
+        m.look();
+    }
+    assert_eq!(
+        m.events("fx_auto_unsettled_unread"),
+        0,
+        "eight minutes unread"
+    );
+    for _ in 0..8 {
+        m.desk.later(30_000);
+        m.look();
+    }
+    assert_eq!(m.events("fx_auto_unsettled_unread"), 1, "told, and once");
+}
+
+#[test]
 fn a_position_opened_an_hour_before_the_send_does_not_keep_the_entry() {
     let _one = super::super::auto::one_worker();
     let m = Marked::new();
@@ -1995,6 +2145,10 @@ fn the_person_is_told_of_a_position_that_may_be_an_entrys_without_a_plan() {
         (UNSETTLED_AUTO_SUBJECT, UNSETTLED_AUTO_TEXT)
     );
     assert_ne!(UNSETTLED_AUTO_SUBJECT, STOPPED_AUTO_SUBJECT);
+    assert_eq!(
+        told_of(&json!({"event": "fx_auto_unsettled_unread"})),
+        Some((UNREAD_AUTO_SUBJECT, UNREAD_AUTO_TEXT))
+    );
     for event in ["fx_plan_stopped", "fx_auto_exit_failed"] {
         assert_eq!(
             told_of(&json!({"event": event})),
@@ -2004,7 +2158,12 @@ fn the_person_is_told_of_a_position_that_may_be_an_entrys_without_a_plan() {
     for event in ["fx_auto_gone", "fx_auto_skip", "fx_auto_plan"] {
         assert_eq!(told_of(&json!({"event": event})), None, "{event}");
     }
-    for text in [UNSETTLED_AUTO_SUBJECT, UNSETTLED_AUTO_TEXT] {
+    for text in [
+        UNSETTLED_AUTO_SUBJECT,
+        UNSETTLED_AUTO_TEXT,
+        UNREAD_AUTO_SUBJECT,
+        UNREAD_AUTO_TEXT,
+    ] {
         assert!(
             !text.chars().any(|c| c.is_ascii_digit())
                 && !text.contains("USD")
