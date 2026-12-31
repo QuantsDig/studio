@@ -1643,3 +1643,22 @@ it("writes the note and the line in English, and reads no account while no bindi
   // The Strategy's own name (written by the person, Japanese here) is not the screen's words; it may or may not have been read yet.
   expect(screen.getByRole("alert").textContent!.replace("EMAの交差", "")).not.toMatch(/[\u3040-\u30fa\u30fc-\u30ff\u3400-\u9fff]/);
 });
+
+/** 本番 2026-12-31 (並べる): the list of pairs failed once (a 500) and answered at its next reading, and the red warning stayed. */
+it("clears the warning of a failed list of pairs when the next reading answers", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  try {
+    serve();
+    const base = globalThis.fetch;
+    let reads = 0;
+    vi.stubGlobal("fetch", ((input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input) === "/api/fx/pairs" && ++reads === 1) return Promise.resolve(new Response(JSON.stringify({ error: { code: "TEMP_DOWN", message: "一時の失敗" } }), { status: 500, headers: { "content-type": "application/json" } }));
+      return base(input, init);
+    }) as typeof fetch);
+    render(<FxView />);
+    expect((await screen.findAllByText(/一時の失敗/)).length).toBeGreaterThan(0);
+    await act(async () => { await vi.advanceTimersByTimeAsync(61_000); });
+    await vi.waitFor(() => expect(reads).toBeGreaterThan(1));
+    await vi.waitFor(() => expect(screen.queryByText(/一時の失敗/)).toBeNull());
+  } finally { vi.unstubAllGlobals(); vi.useRealTimers(); }
+});

@@ -1,3 +1,4 @@
+import { barsGate } from "./barsGate";
 import FxOrderButtons, { FxOrderDesk, useFxTrading, useOrderSettings } from "./FxOrderTicket";
 import { trailOf, type StopBars, type Trail } from "./fxStopWays";
 import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
@@ -137,6 +138,8 @@ export default function FxView() {
         // bars above it, the made-up one last).
         const pairs = isPublicDemo() ? [...r.pairs.filter(x => x.synthetic), ...r.pairs.filter(x => !x.synthetic && x.held)] : r.pairs;
         setRows(pairs);
+        // A list that came after a failed one clears the warning (a one-time 500 left it red for good).
+        setError("");
         setPick(p => p && pairs.some(x => x.pair === p) ? p : (pairs.find(x => x.held)?.pair ?? pairs[0]?.pair));
       }, e => { if (!ask.signal.aborted) setError(messageOf(e)); });
     };
@@ -796,6 +799,8 @@ export const AHEAD_DAYS = 4;
 
 /** The bars of one pair and frame around a span: read once the span has stopped moving (150 ms), only the side that is missing, and kept. */
 export type BarsRead = (pair: string, frame: ChartFrameId, from: number, to: number, signal?: AbortSignal) => Promise<FxBarColumns>;
+/** The small charts follow the large one's view: they come after it in the window, wait longer for the view to stand still and read nothing ahead. */
+export const MINI_BARS: BarsOptions = { priority: 1, settleMs: 500, ahead: false };
 /** The bars of seconds at the right edge left to the rates seen (liveBars) before they are read again, in bars of the frame. */
 const SECONDS_UNREAD = 60;
 /** The quiet between the bars of seconds held and the live ones marked as missing (ms): FX_SECOND_BARS_NOTE's 15秒. */
@@ -825,7 +830,16 @@ export function leadSlots(items: number, slots: number, from: number, start: num
  * `ratesFill`: the bars of seconds after the last read are made from the rates seen meanwhile (FX: liveBars), so they are read again
  * once a minute, not on each width. False where nothing fills them (a crypto symbol's, until the trades seen make them).
  */
-export function useBars<F extends ChartFrameId>(pair: string, frame: F, span: { from: number; to: number }, first: number, end: number, read: BarsRead = fxViewApi.bars, ratesFill = true) {
+export type BarsOptions = {
+  /** Where its reads stand in the window (barsGate): the large chart's 0 (default), a small chart's 1. */
+  priority?: 0 | 1;
+  /** How long the span has to stand still before a read is sent (ms): 150 for the chart looked at, longer for the small ones that follow it. */
+  settleMs?: number;
+  /** Whether bars beside the span are read ahead of the move (the small charts do not: they follow the large one's view). */
+  ahead?: boolean;
+};
+export function useBars<F extends ChartFrameId>(pair: string, frame: F, span: { from: number; to: number }, first: number, end: number, read: BarsRead = fxViewApi.bars, ratesFill = true, options: BarsOptions = {}) {
+  const priority = options.priority ?? 0, settleMs = options.settleMs ?? 150, readAhead = options.ahead !== false;
   const kept = useRef(new Map<string, Kept>());
   const [version, setVersion] = useState(0);
   const [error, setError] = useState("");
@@ -840,6 +854,17 @@ export function useBars<F extends ChartFrameId>(pair: string, frame: F, span: { 
   const readOver = useRef(new Map<string, [number, number]>());
   // When the bars of seconds were last read up to the newest (performance.now()), by frame.
   const liveRead = useRef(new Map<string, number>());
+  // The end (the newest minute known) when each frame was last read up to it: an end that has moved since is read for.
+  const liveEnd = useRef(new Map<string, number>());
+  // The read out for the span now (one at a time) and the span that was wanted when it was sent. A span that moves on while it is out does
+  // not call it off if it still takes in what is wanted, and one that needs more waits like any other move (本番 2026-12-31 14:36: with
+  // nothing kept yet, every step of a drag sent a whole new read at once, 75 of them in 5 seconds, each calling off the one before).
+  const out = useRef<{ pair: string; frame: string; from: number; to: number; need: [number, number]; ask: AbortController } | undefined>(undefined);
+  // The span wanted last; and a count that brings the look at the span again when a read ends after the span moved beyond what it took in.
+  const needNow = useRef<[number, number] | undefined>(undefined);
+  const [again, setAgain] = useState(0);
+  const stopOut = () => { out.current?.ask.abort(); out.current = undefined; };
+  useEffect(() => () => { out.current?.ask.abort(); out.current = undefined; }, [pair, frame]);
 
   // Reads what the span needs, once the span has stopped moving (150 ms): only the side that is missing when one is.
   useEffect(() => {
@@ -847,27 +872,45 @@ export function useBars<F extends ChartFrameId>(pair: string, frame: F, span: { 
     const a = Math.max(a0, first), b = Math.min(b0, end + frameOf(frame).width);
     const have = kept.current.get(frame);
     // (A read stopped by this span's change leaves nothing loading: setLoading(false) here as where a read ends.)
-    if (a >= b || covers(have, a, b)) { pending.current = false; setLoading(false); return; }
+    needNow.current = [a, b];
+    // Nothing to read for this span: a read still out was for a span that was left (it is called off, nothing is left loading).
+    if (a >= b || covers(have, a, b)) { stopOut(); pending.current = false; setLoading(false); return; }
     // The bars of seconds flow on each width: what is missing is only the newest few at the right, and those are made from the
     // rates seen (liveBars). Read again once a minute there, not on each width (89 reads in 90 seconds of 1秒).
-    if (ratesFill && leftToRates(frame, have, a, b, liveRead.current.get(frame), performance.now(), span.from)) { pending.current = false; setLoading(false); return; }
+    if (ratesFill && leftToRates(frame, have, a, b, liveRead.current.get(frame), performance.now(), span.from)) { stopOut(); pending.current = false; setLoading(false); return; }
+    // Only the newest side missing, and the newest was read less than a minute ago: what lies there is the bar still forming (it is made from
+    // the rates seen, and read again a minute after the last read), so a step of a drag does not ask for it again (本番 2026-12-31: the same
+    // read of one bar at each step).
+    const newestAt = liveRead.current.get(frame), newestFresh = newestAt !== undefined && performance.now() - newestAt < SECONDS_REREAD_MS;
+    if (have && have.t.length > 0 && a >= have.from && b > have.to && newestFresh && end <= (liveEnd.current.get(frame) ?? -Infinity)) { stopOut(); pending.current = false; setLoading(false); return; }
+    // A read out for this pair and frame already takes in what is wanted: its answer is waited for (the span is looked at again then).
+    const sent = out.current;
+    if (sent && sent.pair === pair && sent.frame === frame && sent.from <= a && sent.to >= b) { pending.current = true; return; }
     pending.current = true;
-    const [from, to] = have && a < have.from && b <= have.to && b >= have.from ? [a, have.from]
+    // A move to the left reads only what is missing on the left, and a screen more (the next steps of the move then need no read). The right end of what is kept stops at the newest bar read (the newest
+    // minute is read again, below), so with the newest read less than a minute ago it is not asked for again at each step of a drag
+    // (本番 2026-12-31 14:36: 75 reads of the whole span in 5 seconds, each a few bars wider on the left).
+    const [from, to] = have && a < have.from && (b <= have.to || newestFresh) && b >= have.from ? [Math.max(first, a - (span.to - span.from)), have.from]
       : have && b > have.to && a >= have.from && a <= have.to ? [have.to, b] : [a, b];
-    const ask = new AbortController();
     // The first read of a frame goes at once (measured 2026-12-16: the 150 ms wait came after four round trips before the chart); a span
-    // that moves waits for it to stop.
+    // that moves waits for it to stop, also while the first read is still out (nothing is kept yet then).
     const wait = setTimeout(() => {
+      // A read for another span of this frame still out is called off: this one takes in more than it.
+      out.current?.ask.abort();
+      const ask = new AbortController();
+      const mine = { pair, frame: frame as string, from, to, need: [a, b] as [number, number], ask };
+      out.current = mine;
       setLoading(true);
       const started = performance.now();
-      read(pair, frame, from, to, ask.signal).then(r => {
+      barsGate.run(priority, ask.signal, signal => read(pair, frame, from, to, signal)).then(r => {
+        if (out.current === mine) out.current = undefined;
         // Called off while its answer was being read (the frame or the span moved on): the answer may be cut (null), and is not wanted.
         if (ask.signal.aborted || !r) { if (!ask.signal.aborted) { setError(t("fxv.err.bars")); setLoading(false); pending.current = false; } return; }
         // A read that reaches the end (the newest minute) and past the newest bar there is covers only up to that bar's start: the newest bar (maybe still
         // forming) and what comes after it are read again when the span next moves (each minute while the latest is in view),
         // so the bars made later from the live rates (the Service returns them after the last bar taken in) join what is kept.
         const newest = r.t.at(-1);
-        if (to >= end) liveRead.current.set(frame, started);
+        if (to >= end) { liveRead.current.set(frame, started); liveEnd.current.set(frame, end); }
         const reached = newest === undefined ? Math.max(from, kept.current.get(frame)?.to ?? from) : newest;
         kept.current.set(frame, join(kept.current.get(frame), r, from, to >= end && to > reached + frameOf(frame).width ? Math.max(from, reached) : to, (span.from + span.to) / 2));
         const total = Math.round(performance.now() - started);
@@ -879,10 +922,16 @@ export function useBars<F extends ChartFrameId>(pair: string, frame: F, span: { 
         pending.current = false;
         readOver.current.set(frame, [a, b]);
         setVersion(v => v + 1);
-      }, e => { if (!ask.signal.aborted) { setError(messageOf(e)); setLoading(false); pending.current = false; } });
-    }, have ? 150 : 0);
-    return () => { clearTimeout(wait); ask.abort(); pending.current = false; };
-  }, [pair, frame, span.from, span.to]);
+        // The span moved on while it was out, beyond what it took in: look at it again.
+        const now = needNow.current;
+        if (now && (now[0] !== mine.need[0] || now[1] !== mine.need[1]) && !covers(kept.current.get(frame), now[0], now[1])) setAgain(n => n + 1);
+      }, e => {
+        if (out.current === mine) out.current = undefined;
+        if (!ask.signal.aborted) { setError(messageOf(e)); setLoading(false); pending.current = false; }
+      });
+    }, have || out.current ? settleMs : 0);
+    return () => { clearTimeout(wait); };
+  }, [pair, frame, span.from, span.to, again]);
   // Read ahead while a move goes on (2026-11-28, the user: 端まで行く前に先読み): once less than a screen of bars is kept past either
   // edge of the span, the next two screens on that side are read at once, not when the move stops, and a further step of the move
   // does not cancel them, so a swipe into the past reaches bars already read instead of the edge of what is kept.
@@ -895,6 +944,7 @@ export function useBars<F extends ChartFrameId>(pair: string, frame: F, span: { 
   // What each read ahead asks for, to call it off once it is no longer wanted.
   const aheadSpan = useRef(new Map<string, [number, number]>());
   useEffect(() => {
+    if (!readAhead) return;
     // A read ahead of another frame, or one that no longer touches what is kept of its frame (the span moved far away: 1日 picked after
     // 1分 on a span of a month), is called off: its answer would not be joined (below), and it holds the Service meanwhile.
     for (const [key, c] of ahead.current) {
@@ -919,7 +969,7 @@ export function useBars<F extends ChartFrameId>(pair: string, frame: F, span: { 
       ahead.current.set(key, ask);
       aheadEdge.current.set(key, edge);
       aheadSpan.current.set(key, [from, to]);
-      read(pair, frame, from, to, ask.signal).then(r => {
+      barsGate.run(2, ask.signal, signal => read(pair, frame, from, to, signal)).then(r => {
         if (ask.signal.aborted || !r) return;
         // The span may have moved far away meanwhile (a period picked): bars that no longer touch what is kept are not
         // wanted, and joined they would take its place (join keeps the new read alone), leaving the span shown without bars.
@@ -1014,7 +1064,7 @@ function MiniChart({ name, row, view, overlay, charts, pick, report, quote, live
   const held = row.held!;
   const end = endOf(row, quote, live);
   const span = { from: view.from, to: view.to };
-  const { kept, keptFrame, version, error, timing, unlogged } = useBars(row.pair, view.frame, span, held.first_day, end);
+  const { kept, keptFrame, version, error, timing, unlogged } = useBars(row.pair, view.frame, span, held.first_day, end, fxViewApi.bars, true, MINI_BARS);
   // As the list's row (EUR/GBP's card said 0.83675 −2.1 pips, its row 0.83369 −32.7 pips while closed).
   const n = pairNumbers(quote ? { ...row, last: { t: quote.now.t, bid: quote.now.bid, ask: quote.now.ask } } : row, live ?? quote?.live);
   const d = digits(row.pip_size);
@@ -1065,7 +1115,7 @@ function UpperChart({ row, frame, upTo, band, side, quote, overlay, pick }: {
   // that 60 bars are there to count (15分 on a Monday morning read only Monday's bars and stayed at 50, 2026-11-30).
   const byTime = upTo - UPPER_BARS * w;
   const read = { from: byTime - AHEAD_DAYS * DAY, to: upTo + 3 * w };
-  const { kept, keptFrame, version, error } = useBars(row.pair, frame, read, held.first_day, end);
+  const { kept, keptFrame, version, error } = useBars(row.pair, frame, read, held.first_day, end, fxViewApi.bars, true, { priority: 1 });
   const from = keptFrame === frame ? lastBarsFrom(kept, upTo, UPPER_BARS, held.first_day) : undefined;
   const span = { from: from ?? byTime, to: read.to };
   return <section className="fx-upper-card" aria-label={t("fxv.upperCard.aria", { pair: pairText(row.pair), frame: frameOf(frame).label })}>
