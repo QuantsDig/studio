@@ -314,6 +314,68 @@ it("shows the words after the press of a close in the window: the day's orders r
   expect(alert).toHaveTextContent(NOTICE);
 });
 
+const planOf = (action: string, steps: object[], state = "DONE"): FxOrders["plans"][number] => ({ plan_id: `p-${action}-${Math.random()}`, at: Date.now(), pair: "USD_JPY", action: action as never, state: state as never, stopped: null, steps: steps as never });
+
+it("heads a plan of the day's orders by what its main step came to, not by the plan's state alone (DONE is not 'done')", async () => {
+  const entry = (state: string, extra: object = {}) => ({ n: 1, kind: "MARKET", position_effect: "OPEN", side: "BUY", size: "100", state, text: "成行で 100 通貨を買う", ...extra });
+  const closing = (state: string) => [{ n: 1, kind: "CANCEL", state: "CANCELLED", text: "損切り・利確を取り消す" }, { n: 2, kind: "MARKET", position_effect: "CLOSE", side: "SELL", size: "100", state, text: "成行で 100 通貨を決済する" }];
+  const cases: [string, object[], string][] = [
+    ["決済", closing("REJECTED"), "通りませんでした・拒否"],
+    ["決済", closing("EXPIRED"), "通りませんでした・失効"],
+    ["決済", closing("UNKNOWN"), "結果が分かりません"],
+    ["決済", closing("PARTIALLY_FILLED"), "一部だけ約定"],
+    ["決済", closing("SKIPPED"), "送っていません"],
+    ["決済", closing("FILLED"), "済み"],
+    ["新規", [entry("REJECTED")], "通りませんでした・拒否"],
+    ["新規", [entry("CANCELLED")], "通りませんでした・取消"],
+    ["新規", [entry("UNKNOWN")], "結果が分かりません"],
+    ["新規", [entry("PARTIALLY_FILLED")], "一部だけ約定"],
+    ["新規", [entry("PENDING")], "受付済み・約定はまだ"],
+    // The stop put on after the entry was cancelled later by a close: the entry came to its end, "済み".
+    ["新規", [entry("FILLED"), { n: 2, kind: "STOP", position_effect: "CLOSE", state: "CANCELLED", text: "損切りを置く" }], "済み"],
+    ["取消", [{ n: 1, kind: "CANCEL", state: "CANCELLED", text: "注文を取り消す" }], "済み"],
+    ["損切り・利確", [{ n: 1, kind: "STOP", position_effect: "CLOSE", state: "PENDING", text: "損切りを置く" }], "済み"],
+    ["損切り・利確", [{ n: 1, kind: "STOP", position_effect: "CLOSE", state: "REJECTED", text: "損切りを置く" }], "通りませんでした・拒否"],
+    // A limit or stop entry that rests is not filled: not "done".
+    ["新規", [entry("PENDING", { kind: "LIMIT" })], "注文中・約定はまだ"],
+    ["新規", [entry("PENDING", { kind: "STOP" })], "注文中・約定はまだ"],
+    ["買い増し", [entry("PENDING", { kind: "LIMIT" })], "注文中・約定はまだ"],
+    ["買い増し", [entry("FILLED")], "済み"],
+    // A state not known, a plan with no step for its aim, and an aim that is not known are not "done" either.
+    ["新規", [entry("WEIRD")], "結果を確かめてください"],
+    ["新規", [], "結果を確かめてください"],
+    ["決済", [{ n: 1, kind: "CANCEL", state: "CANCELLED", text: "損切り・利確を取り消す" }], "結果を確かめてください"],
+    // A cancel: done only when it cancelled; an order that was gone before, or filled before, is said as that.
+    ["取消", [{ n: 1, kind: "CANCEL", state: "CANCELLED", reason: "ALREADY_GONE", text: "注文を取り消す" }], "取り消す前に注文はもうありませんでした"],
+    ["取消", [{ n: 1, kind: "CANCEL", state: "CANCELLED", filled: "50", text: "注文を取り消す" }], "取り消す前に一部約定"],
+    ["取消", [{ n: 1, kind: "CANCEL", state: "CANCELLED", reason: "FILLED_QUANTITY_UNREADABLE", text: "注文を取り消す" }], "結果を確かめてください"],
+    ["取消", [{ n: 1, kind: "CANCEL", state: "REJECTED", text: "注文を取り消す" }], "通りませんでした・拒否"],
+    // A stop or take-profit that is resting, or that came to its end, is in place; one that was cancelled is said as cancelled.
+    ["損切り・利確", [{ n: 1, kind: "STOP", position_effect: "CLOSE", state: "FILLED", text: "損切りを置く" }], "済み"],
+    ["損切り・利確", [{ n: 1, kind: "STOP", position_effect: "CLOSE", state: "CANCELLED", text: "損切りを置く" }], "取り消されています"],
+    // More than one step for the aim: all must have come to their end; a mix says so.
+    ["決済", [...closing("FILLED"), { n: 3, kind: "MARKET", position_effect: "CLOSE", side: "SELL", size: "100", state: "REJECTED", text: "成行で 100 通貨を決済する" }], "一部だけ通りました・残りは拒否"],
+    ["決済", [...closing("REJECTED"), { n: 3, kind: "MARKET", position_effect: "CLOSE", side: "SELL", size: "100", state: "UNKNOWN", text: "成行で 100 通貨を決済する" }], "通りませんでした・拒否・結果が分かりません"],
+    ["決済", [...closing("FILLED"), { n: 3, kind: "MARKET", position_effect: "CLOSE", side: "SELL", size: "100", state: "FILLED", text: "成行で 100 通貨を決済する" }], "済み"],
+  ];
+  for (const [action, steps, want] of cases) {
+    const kind = action === "決済" ? "close" : action === "新規" ? "open" : action === "買い増し" ? "add" : action === "取消" ? "cancel" : "protect";
+    serve({ orders: ordersAnswer({ plans: [planOf(kind, steps)] }) });
+    const view = render(<Desk />);
+    await screen.findByRole("table", { name: "建玉" });
+    fireEvent.click(screen.getByText(/注文と建玉/));
+    const line = await screen.findByText(new RegExp(`USD/JPY ${action}（`));
+    expect(line.textContent, `${action} ${JSON.stringify(steps.map(x => (x as { state: string }).state))}`).toContain(`（${want}）`);
+    view.unmount();
+  }
+  // The plan's own state still speaks for a stopped or a running one.
+  serve({ orders: ordersAnswer({ plans: [planOf("close", closing("REJECTED"), "STOPPED"), planOf("open", [entry("SENT")], "RUNNING")] }) });
+  render(<Desk />);
+  fireEvent.click(await screen.findByText(/注文と建玉/));
+  expect((await screen.findByText(/USD\/JPY 決済（/)).textContent).toContain("（止まった）");
+  expect(screen.getByText(/USD\/JPY 新規（/).textContent).toContain("（進行中）");
+});
+
 it("says on the press of a close by the button that the close did not go through, with the words, not only that it was sent", async () => {
   serve({ plan: () => [200, planAnswer({ steps: [{ n: 1, kind: "CANCEL", when: "NOW", text: "損切り・利確を取り消す" }, { n: 2, kind: "MARKET", position_effect: "CLOSE", side: "SELL", size: "100", when: "NOW", text: "成行で 100 通貨を売って閉じる" }] })],
     send: () => [200, closeRefused(NOTICE)] });
@@ -323,7 +385,14 @@ it("says on the press of a close by the button that the close did not go through
   await screen.findByText(/損切り・利確を取り消す → 成行で 100 通貨を売って閉じる/);
   await new Promise(r => setTimeout(r, 320));
   fireEvent.click(screen.getByRole("button", { name: /を実行$/ }));
-  expect(await screen.findByText(`決済は通りませんでした。${NOTICE}`)).toBeTruthy();
+  // As strong as the red box of the day's orders: the same box, in the strip under the buttons, with the first sentence in bold.
+  await waitFor(() => expect(document.querySelector(".fx-order-strip .fx-order-stopped")).not.toBeNull());
+  const box = document.querySelector(".fx-order-strip .fx-order-stopped")!;
+  expect(box.getAttribute("role")).toBe("alert");
+  expect(box.querySelector("strong")?.textContent).toBe("決済は通りませんでした。");
+  expect(box.textContent).toBe(`決済は通りませんでした。${NOTICE}`);
+  // A plain send says only that it was sent, in no box.
+  expect(document.querySelectorAll(".fx-order-strip .fx-order-stopped")).toHaveLength(1);
 });
 
 it("says the margin ratio only while some margin is held (none is sent with no position)", async () => {
