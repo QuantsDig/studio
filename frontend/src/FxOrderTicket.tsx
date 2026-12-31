@@ -84,8 +84,10 @@ function planWord(p: FxOrderRun): string {
     const resting = s.kind === "MARKET" ? "受付済み・約定はまだ" : "注文中・約定はまだ";
     if (p.action === "cancel") {
       if (s.state === "CANCELLED") {
-        if (s.reason === "ALREADY_GONE") return { word: "取り消す前に注文はもうありませんでした", short: "注文はもうなかった" };
-        if (s.filled && Number(s.filled) > 0) return { word: "取り消す前に一部約定", short: "一部約定" };
+        // What was filled before is said first and whenever it is known to be more than nothing: a limit that was part filled and then gone says both.
+        const part = typeof s.filled === "string" && Number(s.filled) > 0;
+        if (s.reason === "ALREADY_GONE") return part ? { word: "取り消す前に一部約定・注文はもうありませんでした", short: "一部約定" } : { word: "取り消す前に注文はもうありませんでした", short: "注文はもうなかった" };
+        if (part) return { word: "取り消す前に一部約定", short: "一部約定" };
         return s.reason ? { word: CHECK, short: "要確認" } : undefined;
       }
     } else if (p.action === "protect") {
