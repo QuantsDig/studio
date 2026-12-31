@@ -2556,21 +2556,26 @@ fn trace(data_root: &Path, previews: &Arc<Previews>, body: &Value) -> Answer {
         Value::Bool(on) => *on,
         _ => return Err(bad("INVALID_TRACE", "parts は true か false です")),
     };
-    let mut view = features::open_view(data_root)?;
-    let result = previews.run(Priority::Interactive, Weight::Heavy, |job| {
-        let result = if parts {
-            qrp_qql::instruments::trace_with_parts(&mut view, &instruments, &instrument_id)
-        } else {
-            qrp_qql::instruments::trace(&mut view, &instruments, &instrument_id)
-        };
-        features::log_job(
-            "strategy_trace",
-            started,
-            result.as_ref().map_or_else(|e| e.code, |_| "OK"),
-            job,
-        );
-        result
-    });
+    // Opened in the job's turn, not before it: a request that waits holds no view.
+    let result = previews.run(
+        Priority::Interactive,
+        Weight::Heavy,
+        |job| -> Result<_, Response> {
+            let mut view = features::open_view(data_root)?;
+            let result = if parts {
+                qrp_qql::instruments::trace_with_parts(&mut view, &instruments, &instrument_id)
+            } else {
+                qrp_qql::instruments::trace(&mut view, &instruments, &instrument_id)
+            };
+            features::log_job(
+                "strategy_trace",
+                started,
+                result.as_ref().map_or_else(|e| e.code, |_| "OK"),
+                job,
+            );
+            Ok(result)
+        },
+    )?;
     let mut traced = result.map_err(alone_failed)?;
     if parts {
         name_parts(data_root, body, &mut traced);
@@ -2670,17 +2675,21 @@ fn charts(data_root: &Path, previews: &Arc<Previews>, body: &Value) -> Answer {
     if let Some(fault) = faults.first() {
         return Err(bad(fault.code, &fault.message));
     }
-    let view = features::open_view(data_root)?;
-    let result = previews.run(Priority::Interactive, Weight::Light, |job| {
-        let result = qrp_qql::instruments::charts(&view, &plans, &instrument_id, from, to);
-        features::log_job(
-            "strategy_charts",
-            started,
-            result.as_ref().map_or_else(|e| e.code, |_| "OK"),
-            job,
-        );
-        result
-    });
+    let result = previews.run(
+        Priority::Interactive,
+        Weight::Light,
+        |job| -> Result<_, Response> {
+            let view = features::open_view(data_root)?;
+            let result = qrp_qql::instruments::charts(&view, &plans, &instrument_id, from, to);
+            features::log_job(
+                "strategy_charts",
+                started,
+                result.as_ref().map_or_else(|e| e.code, |_| "OK"),
+                job,
+            );
+            Ok(result)
+        },
+    )?;
     let mut drawn = result.map_err(alone_failed)?;
     // Where each statement is written, for the screen to point at.
     if let Some(list) = drawn["charts"].as_array_mut() {
@@ -2876,17 +2885,21 @@ fn chart_plans(
 fn overview(data_root: &Path, previews: &Arc<Previews>, body: &Value) -> Answer {
     let started = Instant::now();
     let instruments = alone_query(data_root, body, OVERVIEW_CASES)?;
-    let mut view = features::open_view(data_root)?;
-    let result = previews.run(Priority::Interactive, Weight::Heavy, |job| {
-        let result = qrp_qql::instruments::overview(&mut view, &instruments);
-        features::log_job(
-            "strategy_overview",
-            started,
-            result.as_ref().map_or_else(|e| e.code, |_| "OK"),
-            job,
-        );
-        result
-    });
+    let result = previews.run(
+        Priority::Interactive,
+        Weight::Heavy,
+        |job| -> Result<_, Response> {
+            let mut view = features::open_view(data_root)?;
+            let result = qrp_qql::instruments::overview(&mut view, &instruments);
+            features::log_job(
+                "strategy_overview",
+                started,
+                result.as_ref().map_or_else(|e| e.code, |_| "OK"),
+                job,
+            );
+            Ok(result)
+        },
+    )?;
     Ok(Response::json(200, &result.map_err(alone_failed)?))
 }
 
