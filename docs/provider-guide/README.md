@@ -126,6 +126,14 @@ QuantsDig（Service）  ⇄  プロバイダー（あなたのプログラム）
    quantsdig provider data <名前> <dataset の id> --yes
    ```
    1行目は、提供元が宣言した dataset の一覧（取り込み先の名前 `<名前>.<dataset の id>.v<schema_version>` と欄。QuantsDig が使わない宣言なら、その理由）です。2行目は、取り込みの計画だけを出します（提供元には何も頼まず、何も保存しません。保存の条件、取り込み済みの行数など）。3行目が実際の取り込みで、終わると「取り込んだ: 取り込み先 要求 N 回 足した行 N 同じ値で足さなかった行 N 公表時刻が無く読まない行 N」と出ます。最後の数が、上の「手元のファイル」で言う、時点を指定した読みに出ない行です。`--yes` は、計画を見たあとにだけ付けます。`terms.storable` が `CONDITIONAL` の dataset は、条件を読んだあとで `--terms-ok` も付けます。期間を決めて読み直すなら `--period-from`・`--period-to` を付けます。API は `POST /api/providers/<名前>/data` で、同じ検査を通ります。
+   - **Windows のアプリ版は、`quantsdig` とだけ打っても見つかりません**(インストーラは PATH に足しません)。アプリを開いたまま(アプリが Service を動かしています)、PowerShell に次をそのまま貼ります。その窓だけ `QUANTSDIG_HOME` をアプリの home に合わせ、フルパスで呼びます。コマンドは、home の中の Service の記録から接続先の port を探すので、home が違うと「QuantsDig の home が見つかりません」と出ます。最後の1行の `provider data <名前>` を、使うコマンドに替えます。
+     ```
+     $app = "$env:LOCALAPPDATA\io.github.quantsdig.studio"
+     $mark = "$app\home-in-place"
+     $env:QUANTSDIG_HOME = if (Test-Path "$app\home") { "$app\home" } elseif (Test-Path $mark) { "$env:LOCALAPPDATA\$((Get-Content $mark -Raw).Trim())\home" } else { "$app\home" }
+     & "$env:LOCALAPPDATA\Quants Dig Studio\dist\quantsdig.exe" provider data <名前>
+     ```
+     home の場所は 1. と同じで、アプリが選ぶ順と同じに選んでいます。①アプリの場所(`…\io.github.quantsdig.studio\home`)に home があれば必ずそれ、②無くて、前の名前の置き場に home があるときだけ、その置き場の home、③どちらも無ければ①の場所。②のために、アプリは `home-in-place` にその置き場のフォルダ名を書いておき(アプリが起動するたびに書き直すか消します)、3行目がそれを読みます。前の名前を自分で書かずに済みます。②の `home-in-place` の読みは、更新した Windows の実機で確かめました。新しく入れた機械の `…\io.github.quantsdig.studio\home` は、まだ実機で確かめていません。
    - 毎日自動で取り込むなら、QuantsDig のホームの `provider-data-follow` というファイルに、`<名前> <dataset の id>` を1行ずつ書きます。最初の取り込みを手で最後まで流したあとの分だけ、自動で取ります（規格 [data.md](../spec/data.md) 4.23）。
    - **読む先は QQL です**: `{"kind": "series_catalog"}` で名前と欄を見て、`{"kind": "series_rows", "relation": "<取り込み先>", "entity": "<鍵>", "as_of": "<日付>"}` で、その時点で読めた行を見ます（MCP の `qql_run`、HTTP の `POST /api/qql/run`。書き方は取説 `docs/handbook/08-qql.md` の「足したデータの目録と行を見る」）。Strategy の式からは `import alt` で読みます（配る版では塞いであります）。
    - 1回の `data.read` の返事は、30 秒で時間切れになります。大きなファイルや遅い API は、途中で区切って `next_cursor` で続きを返してください（規格 provider.md 4.8）。

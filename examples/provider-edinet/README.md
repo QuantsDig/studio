@@ -46,6 +46,7 @@
 ```
 quantsdig provider data edinet archive_raw.d1 --period-from 2026-12-01 --period-to 2026-12-08 --terms-ok --yes
 ```
+Windows のアプリ版は、`quantsdig` とだけ打っても見つからないので、フルパスで呼びます([手引き](../../docs/provider-guide/README.md)の手順 6)。
 
 - 古い日から順に、1日ごとに「一覧 → 350/360 の type=1 の ZIP」を控えます。控えのある書類は取り直しません。同じ命令をそのまま打ち直せば続きから進みます。
 - **キー**: ほかの提供元と同じく、エンジンが `secrets.json`(本体が機械の鍵で包んで保存)を読み、`hello` でだけ渡します。この提供元はそのファイルを自分で読みません

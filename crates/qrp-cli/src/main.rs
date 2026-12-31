@@ -497,8 +497,9 @@ fn help() -> String {
         };
         text.push_str(&format!("  {name}\n      {}\n", op.description));
     }
+    let provider_synopsis = provider_cli::SYNOPSIS;
     text.push_str(&format!(
-        "\nmaintenance (not MCP tools):\n  {RELAYOUT_ARG}\n      {RELAYOUT_DESCRIPTION}\n  {UPGRADE_ARG}\n      {UPGRADE_DESCRIPTION}\n  {REFETCH_FINS_ARG}\n      {REFETCH_FINS_DESCRIPTION}\n  {SERVE_DEMO_ARG}\n      {SERVE_DEMO_DESCRIPTION}\n  {FETCH_STANDARD_ARG} [--from <date>] [--to <date>]\n      {FETCH_STANDARD_DESCRIPTION}\n  {SEAL_ARG} <on | off | status>\n      {SEAL_DESCRIPTION}\n  {BENCH_ARG} [--json]\n      {BENCH_DESCRIPTION}\n  {MOVE_SERIES_ARG} [--dry-run | --back]\n      {MOVE_SERIES_DESCRIPTION}\n  {QQL_TRIED_ARG} <check | rebuild>\n      {QQL_TRIED_DESCRIPTION}\n  {BUILD_DERIVED_ARG}\n      {BUILD_DERIVED_DESCRIPTION}\n  {BACKFILL_DELISTING_ARG}\n      {BACKFILL_DELISTING_DESCRIPTION}\n  {BACKFILL_SUPERVISION_ARG}\n      {BACKFILL_SUPERVISION_DESCRIPTION}\n  {IMPORT_POLICY_RATES_ARG} <file.csv> [--history]\n      {IMPORT_POLICY_RATES_DESCRIPTION}\n  {IMPORT_FX_REF_ARG} <file.csv> [--history]\n      {IMPORT_FX_REF_DESCRIPTION}\n  {IMPORT_COT_ARG} <file> [--history]\n      {IMPORT_COT_DESCRIPTION}\n  {IMPORT_COT_RELEASED_ARG} <file.csv>\n      {IMPORT_COT_RELEASED_DESCRIPTION}\n  {IMPORT_LOT_SIZES_ARG} <file.csv> | --list\n      {IMPORT_LOT_SIZES_DESCRIPTION}\n  {FETCH_FX_SWAPS_ARG} [--from <date>] [--to <date>] [--history]\n      {FETCH_FX_SWAPS_DESCRIPTION}\n  {EXPORT_LAKE_ARG} [--to <date>] [--instruments <id,id,...>] [--out <dir>]\n      {EXPORT_LAKE_DESCRIPTION}\n  {CALENDAR_CHECK_ARG} [--limit <n>]\n      {CALENDAR_CHECK_DESCRIPTION}\n  {CROSS_CHECK_EMIT_ARG} --runspec <file> [--instruments <id,id,...>] [--out <dir>]\n      {CROSS_CHECK_EMIT_DESCRIPTION}\n  {CROSS_CHECK_DIFF_ARG} <checker-dir> <engine-dir> [--limit <n>]\n      {CROSS_CHECK_DIFF_DESCRIPTION}\n  {UPGRADE_STRATEGIES_ARG} [--check]\n      {UPGRADE_STRATEGIES_DESCRIPTION}\n  {STRIP_STRATEGY_LOTS_ARG} [--check]\n      {STRIP_STRATEGY_LOTS_DESCRIPTION}\n  {STRIP_STRATEGY_SLOTS_ARG} [--check]\n      {STRIP_STRATEGY_SLOTS_DESCRIPTION}\n  {SPLIT_STRATEGY_EXITS_ARG} [--check]\n      {SPLIT_STRATEGY_EXITS_DESCRIPTION}\n  {UNIVERSE_STRATEGY_CLAUSES_ARG} [--check]\n      {UNIVERSE_STRATEGY_CLAUSES_DESCRIPTION}\n  {AUTOSTART_ARG} <on | off | status>\n      {AUTOSTART_DESCRIPTION}\n  {PROVIDER_ARG} status [<name>] | doctor <name> | install <name> --yes | start <name> --yes | stop <name>\n      {PROVIDER_DESCRIPTION}\n  {OPERATION_ARG} status | follow <id,id,...|all> <on | off> [--from <day>] --yes | check <id,id,...|all> | switch <id> [name=value ...] --yes\n      {OPERATION_DESCRIPTION}\n"
+        "\nmaintenance (not MCP tools):\n  {RELAYOUT_ARG}\n      {RELAYOUT_DESCRIPTION}\n  {UPGRADE_ARG}\n      {UPGRADE_DESCRIPTION}\n  {REFETCH_FINS_ARG}\n      {REFETCH_FINS_DESCRIPTION}\n  {SERVE_DEMO_ARG}\n      {SERVE_DEMO_DESCRIPTION}\n  {FETCH_STANDARD_ARG} [--from <date>] [--to <date>]\n      {FETCH_STANDARD_DESCRIPTION}\n  {SEAL_ARG} <on | off | status>\n      {SEAL_DESCRIPTION}\n  {BENCH_ARG} [--json] [--progress]\n      {BENCH_DESCRIPTION}\n  {MOVE_SERIES_ARG} [--dry-run | --back]\n      {MOVE_SERIES_DESCRIPTION}\n  {QQL_TRIED_ARG} <check | rebuild>\n      {QQL_TRIED_DESCRIPTION}\n  {BUILD_DERIVED_ARG}\n      {BUILD_DERIVED_DESCRIPTION}\n  {BACKFILL_DELISTING_ARG}\n      {BACKFILL_DELISTING_DESCRIPTION}\n  {BACKFILL_SUPERVISION_ARG}\n      {BACKFILL_SUPERVISION_DESCRIPTION}\n  {IMPORT_POLICY_RATES_ARG} <file.csv> [--history]\n      {IMPORT_POLICY_RATES_DESCRIPTION}\n  {IMPORT_FX_REF_ARG} <file.csv> [--history]\n      {IMPORT_FX_REF_DESCRIPTION}\n  {IMPORT_COT_ARG} <file> [--history]\n      {IMPORT_COT_DESCRIPTION}\n  {IMPORT_COT_RELEASED_ARG} <file.csv>\n      {IMPORT_COT_RELEASED_DESCRIPTION}\n  {IMPORT_LOT_SIZES_ARG} <file.csv> | --list\n      {IMPORT_LOT_SIZES_DESCRIPTION}\n  {FETCH_FX_SWAPS_ARG} [--from <date>] [--to <date>] [--history]\n      {FETCH_FX_SWAPS_DESCRIPTION}\n  {EXPORT_LAKE_ARG} [--to <date>] [--instruments <id,id,...>] [--out <dir>]\n      {EXPORT_LAKE_DESCRIPTION}\n  {CALENDAR_CHECK_ARG} [--limit <n>]\n      {CALENDAR_CHECK_DESCRIPTION}\n  {CROSS_CHECK_EMIT_ARG} --runspec <file> [--instruments <id,id,...>] [--out <dir>]\n      {CROSS_CHECK_EMIT_DESCRIPTION}\n  {CROSS_CHECK_DIFF_ARG} <checker-dir> <engine-dir> [--limit <n>]\n      {CROSS_CHECK_DIFF_DESCRIPTION}\n  {UPGRADE_STRATEGIES_ARG} [--check]\n      {UPGRADE_STRATEGIES_DESCRIPTION}\n  {STRIP_STRATEGY_LOTS_ARG} [--check]\n      {STRIP_STRATEGY_LOTS_DESCRIPTION}\n  {COPY_SLOTS_TO_RUNS_ARG} [--check]\n      {COPY_SLOTS_TO_RUNS_DESCRIPTION}\n  {STRIP_STRATEGY_SLOTS_ARG} [--check]\n      {STRIP_STRATEGY_SLOTS_DESCRIPTION}\n  {SPLIT_STRATEGY_EXITS_ARG} [--check]\n      {SPLIT_STRATEGY_EXITS_DESCRIPTION}\n  {UNIVERSE_STRATEGY_CLAUSES_ARG} [--check]\n      {UNIVERSE_STRATEGY_CLAUSES_DESCRIPTION}\n  {AUTOSTART_ARG} <on | off | status>\n      {AUTOSTART_DESCRIPTION}\n  {PROVIDER_ARG} {provider_synopsis}\n      {PROVIDER_DESCRIPTION}\n  {OPERATION_ARG} status | follow <id,id,...|all> <on | off> [--from <day>] --yes | check <id,id,...|all> | switch <id> [name=value ...] --yes\n      {OPERATION_DESCRIPTION}\n"
     ));
     text.push_str(
         "\n`quantsdig mcp --read-only` serves only status, doctor and the Strategy tools that do not save.\n`quantsdig mcp` does not serve install and update (they run the binary of the directory they are given); `quantsdig mcp --with-install` does.\nThe home is QUANTSDIG_HOME (default ~/.qrp-rs); the port is QUANTSDIG_PORT (default 8000). QRP_HOME and QRP_PORT, their names before, are still read, and so is the command's old name `qrp`.\n",
@@ -535,10 +536,12 @@ const UPGRADE_STRATEGIES_DESCRIPTION: &str = "Convert the saved Strategy version
 
 const STRIP_STRATEGY_LOTS_DESCRIPTION: &str = "Take `minimum_purchasable_lots` out of the saved Strategy versions (the minimum lots belong to the operation, not the Strategy: docs/spec/strategy.md §2.1). Each value is first appended to strategies/removed_minimum_lots.ndjson (strategy_id, version, minimum_purchasable_lots), then the version file is rewritten without it; a version whose rewrite would differ in anything else is reported and nothing is written. `--check` only checks. Versions without the key are left alone, so it can be run again. Stop the Service first and keep a backup of the data root: the version files are rewritten.";
 
+const COPY_SLOTS_TO_RUNS_DESCRIPTION: &str = "Give each operation and each Paper Trading the holding limit (`max_positions`, `max_position_ratio`) of the Strategy version it ran, before `strip-strategy-slots` takes the limit out of the Strategy versions (the holding limit belongs to the run: docs/spec/strategy.md §2.1). Each written run is first appended to operations/slots_copied.ndjson or tradings/slots_copied.ndjson. A run whose versions held different limits, or that holds another limit already, is reported and nothing is written. `--check` only checks. Running it again changes nothing. Stop the Service first and keep a backup of the data root.";
+
 const STRIP_STRATEGY_SLOTS_DESCRIPTION: &str = "Take `max_positions` and `max_position_ratio` out of the saved Strategy versions (the holding limit belongs to the run, not the Strategy: docs/spec/strategy.md §2.1). Each value is first appended to strategies/removed_slots.ndjson (strategy_id, version, max_positions, max_position_ratio), then the version file is rewritten without them; a version whose rewrite would differ in anything else is reported and nothing is written. `--check` only checks. Versions without the keys are left alone, so it can be run again. Stop the Service first and keep a backup of the data root: the version files are rewritten. The values are not copied into any operation by this command.";
 
 const OPERATION_DESCRIPTION: &str = "Work with the operations of the running Service (docs/spec/operations.md): `status` lists each operation's Strategy, the version in force (and the newer one waiting, when it could not be switched to) and whether it follows the Strategy's latest version; `follow <ids|all> on|off` makes the operations follow it, or keep the version in force, from the next day not yet recorded (or from `--from`, a later day), the same as the operation screen's setting. A recorded day never changes; a version of another structure is not switched to and is shown as waiting, and so is a version that does not declare a parameter the operation uses (its value would stop having any effect). `check` shows, without writing, what a switch to the latest version would do to each parameter value (carried, no longer used, given the declared default); `switch <id> [name=value ...]` then makes that switch from the next day not yet recorded, with the values given to names of the new version. `follow` and `switch` need --yes. The Service must be running.";
-const PROVIDER_DESCRIPTION: &str = "Work with the account/market providers of the running Service (docs/spec/provider.md §10.1), the same as the providers screen: `status` lists each provider's approval, preparation and connection (three separate facts); `doctor` lists one fact per item (found / not found / not known: approval, settings, preparation, socket, connection, spec); `install` runs the `files` and `check` steps the approved declaration lists (placing files under providers/<name>/app/ only; a `venv` step is refused); `start` connects an approved, prepared provider (a declared `launch` starts the provider if it is absent); `stop` closes the connection and does not connect again until `start` (the provider is not killed). `install` and `start` need --yes after you have seen on the approval screen what is placed. The Service must be running.";
+const PROVIDER_DESCRIPTION: &str = "Work with the account/market providers of the running Service (docs/spec/provider.md §10.1), the same as the providers screen: `status` lists each provider's approval, preparation and connection (three separate facts); `doctor` lists one fact per item (found / not found / not known: approval, settings, preparation, socket, connection, spec); `install` runs the `files` and `check` steps the approved declaration lists (placing files under providers/<name>/app/ only; a `venv` step is refused); `start` connects an approved, prepared provider (a declared `launch` starts the provider if it is absent); `stop` closes the connection and does not connect again until `start` (the provider is not killed). `install` and `start` need --yes after you have seen on the approval screen what is placed. `history <name>` lists the market datasets the provider declares; `history <name> <market> <dataset> <symbol> [--from <instant>] [--to <instant>]` prints the plan (nothing is asked of the provider and nothing is stored), and with --yes takes the bars in. `data <name>` lists the datasets of observations (series) the provider declares, with the relation each becomes or why it is not used; `data <name> <dataset>` prints the plan (nothing is asked of the provider and nothing is stored); `data <name> <dataset> --yes` takes the rows in, and prints how many were added, how many had the same value and were not added, and how many had no publication time and are not read; `--period-from` and `--period-to` read a period by hand again (rows are read from their publication time, which can change what past instants show). `history` and `data` need --terms-ok too when the declaration's `terms.storable` is CONDITIONAL and you have read its conditions. The Service must be running; the command finds it through QUANTSDIG_HOME (the desktop app on Windows keeps its home under %LOCALAPPDATA%\\io.github.quantsdig.studio\\home, so set QUANTSDIG_HOME to that folder when you call the command from a shell).";
 
 const AUTOSTART_DESCRIPTION: &str = "Make the Service start when the user logs in to the Mac (macOS only): `on` writes a LaunchAgent for this QUANTSDIG_HOME (~/Library/LaunchAgents/com.quantsdig.service.<home>.plist) that runs `quantsdig start` of the build that is current at that login, with the QUANTSDIG_HOME and QUANTSDIG_PORT it was given, and loads it, which runs `quantsdig start` now (it fails harmlessly when the Service is already running); `off` unloads and removes the agent and leaves a running Service as it is; `status` says whether the agent is loaded. It does not restart a Service that stopped or crashed, and `quantsdig stop` keeps it stopped until the next login. `update` and `rollback` need no change to the agent.";
 
@@ -2248,4 +2251,99 @@ fn doctor(home: &Home, out: &mut dyn Write) -> Result<()> {
         return Err(Error::Op(format!("doctor: {failed} check(s) failed")));
     }
     Ok(())
+}
+
+/// The help and the commands the binary takes cannot drift apart without a test saying so (the provider commands `history` and `data`
+/// were taken but not in the help; Windows users found no way to take a series in).
+#[cfg(test)]
+mod help_matches_commands {
+    use super::*;
+
+    /// Commands the binary takes that the help leaves out on purpose, with why.
+    const HIDDEN: [(&str, &str); 1] = [(
+        "handbook-data",
+        "the handbook build reads it (scripts/build-handbook.mjs); it is not something a person runs",
+    )];
+
+    /// The `…_ARG` constants of this file whose value is a string, and the fetch of the swaps (whose value is in its own module).
+    fn commands() -> Vec<String> {
+        let mut names = vec![fx_swaps::ARG.to_owned()];
+        for line in include_str!("main.rs").lines() {
+            let Some(rest) = line.strip_prefix("const ") else {
+                continue;
+            };
+            let Some((name, value)) = rest.split_once(": &str = ") else {
+                continue;
+            };
+            if name.ends_with("_ARG") && value.starts_with('"') && value.ends_with("\";") {
+                names.push(value[1..value.len() - 2].to_owned());
+            }
+        }
+        names
+    }
+
+    #[test]
+    fn every_command_is_in_the_help_or_hidden_on_purpose() {
+        let help = help();
+        let names = commands();
+        assert!(names.len() > 25, "the constants were not found: {names:?}");
+        for name in &names {
+            let listed =
+                help.contains(&format!("\n  {name}\n")) || help.contains(&format!("\n  {name} "));
+            match HIDDEN.iter().find(|(hidden, _)| hidden == name) {
+                Some((_, why)) => assert!(
+                    !listed,
+                    "{name} is in the help now: take it out of HIDDEN (it was left out because {why})"
+                ),
+                None => assert!(
+                    listed,
+                    "{name} is taken by the binary but not in `quantsdig help`: add it to help(), or to HIDDEN with the reason"
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn the_help_gives_the_provider_usage_whole_and_every_verb_the_command_takes() {
+        let help = help();
+        assert!(
+            help.contains(&format!("\n  {PROVIDER_ARG} {}\n", provider_cli::SYNOPSIS)),
+            "{help}"
+        );
+        // The arms of `provider_cli::run`: `["status"`, `["history", name, …` and `[verb @ ("install" | "start"), …`.
+        let source = include_str!("provider_cli.rs");
+        let source = &source[..source
+            .find("#[cfg(test)]")
+            .expect("the tests start somewhere")];
+        let mut verbs = Vec::new();
+        for line in source.lines() {
+            let pattern = match line.strip_prefix("        [") {
+                Some(rest) if rest.starts_with('"') || rest.starts_with("verb @ (") => {
+                    rest.split(" =>").next().unwrap_or("")
+                }
+                _ => continue,
+            };
+            verbs.extend(pattern.split('"').skip(1).step_by(2).map(str::to_owned));
+        }
+        for verb in [
+            "status", "doctor", "install", "start", "stop", "history", "data",
+        ] {
+            assert!(
+                verbs.iter().any(|v| v == verb),
+                "the arm of {verb} was not found in {verbs:?}"
+            );
+        }
+        for verb in &verbs {
+            assert!(
+                provider_cli::SYNOPSIS
+                    .split(" | ")
+                    .any(|part| part.starts_with(verb.as_str())),
+                "`provider {verb}` is taken but not in the usage {}",
+                provider_cli::SYNOPSIS
+            );
+        }
+        assert!(
+            PROVIDER_DESCRIPTION.contains("`history") && PROVIDER_DESCRIPTION.contains("`data")
+        );
+    }
 }
