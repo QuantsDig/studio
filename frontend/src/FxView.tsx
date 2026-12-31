@@ -799,8 +799,8 @@ export const AHEAD_DAYS = 4;
 
 /** The bars of one pair and frame around a span: read once the span has stopped moving (150 ms), only the side that is missing, and kept. */
 export type BarsRead = (pair: string, frame: ChartFrameId, from: number, to: number, signal?: AbortSignal) => Promise<FxBarColumns>;
-/** The small charts follow the large one's view: they come after it in the window, wait longer for the view to stand still and read nothing ahead. */
-export const MINI_BARS: BarsOptions = { priority: 1, settleMs: 500, ahead: false };
+/** The small charts follow the large one's view: they come after it in the window, wait a little longer for the view to stand still (but not through a whole drag) and read nothing ahead. */
+export const MINI_BARS: BarsOptions = { priority: 2, settleMs: 250, maxWaitMs: 1000, ahead: false };
 /** The bars of seconds at the right edge left to the rates seen (liveBars) before they are read again, in bars of the frame. */
 const SECONDS_UNREAD = 60;
 /** The quiet between the bars of seconds held and the live ones marked as missing (ms): FX_SECOND_BARS_NOTE's 15秒. */
@@ -831,19 +831,23 @@ export function leadSlots(items: number, slots: number, from: number, start: num
  * once a minute, not on each width. False where nothing fills them (a crypto symbol's, until the trades seen make them).
  */
 export type BarsOptions = {
-  /** Where its reads stand in the window (barsGate): the large chart's 0 (default), a small chart's 1. */
-  priority?: 0 | 1;
+  /** Where its reads stand in the window (barsGate): the large chart's 0 (default), its upper frames and reads ahead 1, a small chart of the grid 2. */
+  priority?: 0 | 1 | 2;
   /** How long the span has to stand still before a read is sent (ms): 150 for the chart looked at, longer for the small ones that follow it. */
   settleMs?: number;
+  /** The longest a span that keeps moving (a drag) holds the read back (ms): after it the read goes out, so the chart does not stay empty all through a long move. */
+  maxWaitMs?: number;
   /** Whether bars beside the span are read ahead of the move (the small charts do not: they follow the large one's view). */
   ahead?: boolean;
 };
 export function useBars<F extends ChartFrameId>(pair: string, frame: F, span: { from: number; to: number }, first: number, end: number, read: BarsRead = fxViewApi.bars, ratesFill = true, options: BarsOptions = {}) {
-  const priority = options.priority ?? 0, settleMs = options.settleMs ?? 150, readAhead = options.ahead !== false;
+  const priority = options.priority ?? 0, settleMs = options.settleMs ?? 150, maxWaitMs = options.maxWaitMs ?? Infinity, readAhead = options.ahead !== false;
   const kept = useRef(new Map<string, Kept>());
   const [version, setVersion] = useState(0);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
+  // A read is wanted for the span now shown and not out yet (it waits for the view to stand still): a small chart says it is coming, not that there are no bars.
+  const [waiting, setWaiting] = useState(false);
   const [timing, setTiming] = useState<Timing>();
   const [cut, setCut] = useState(false);
   // A read waiting for its first drawing, to be written to the Service log with it.
@@ -862,8 +866,10 @@ export function useBars<F extends ChartFrameId>(pair: string, frame: F, span: { 
   const out = useRef<{ pair: string; frame: string; from: number; to: number; need: [number, number]; ask: AbortController } | undefined>(undefined);
   // The span wanted last; and a count that brings the look at the span again when a read ends after the span moved beyond what it took in.
   const needNow = useRef<[number, number] | undefined>(undefined);
+  // When the wait of the read to come began (performance.now()), kept while the span moves on before it is over (the wait is cut at maxWaitMs).
+  const waitBegan = useRef<number | undefined>(undefined);
   const [again, setAgain] = useState(0);
-  const stopOut = () => { out.current?.ask.abort(); out.current = undefined; };
+  const stopOut = () => { out.current?.ask.abort(); out.current = undefined; waitBegan.current = undefined; setWaiting(false); };
   useEffect(() => () => { out.current?.ask.abort(); out.current = undefined; }, [pair, frame]);
 
   // Reads what the span needs, once the span has stopped moving (150 ms): only the side that is missing when one is.
@@ -885,7 +891,7 @@ export function useBars<F extends ChartFrameId>(pair: string, frame: F, span: { 
     if (have && have.t.length > 0 && a >= have.from && b > have.to && newestFresh && end <= (liveEnd.current.get(frame) ?? -Infinity)) { stopOut(); pending.current = false; setLoading(false); return; }
     // A read out for this pair and frame already takes in what is wanted: its answer is waited for (the span is looked at again then).
     const sent = out.current;
-    if (sent && sent.pair === pair && sent.frame === frame && sent.from <= a && sent.to >= b) { pending.current = true; return; }
+    if (sent && sent.pair === pair && sent.frame === frame && sent.from <= a && sent.to >= b) { waitBegan.current = undefined; setWaiting(false); pending.current = true; return; }
     pending.current = true;
     // A move to the left reads only what is missing on the left, and a screen more (the next steps of the move then need no read). The right end of what is kept stops at the newest bar read (the newest
     // minute is read again, below), so with the newest read less than a minute ago it is not asked for again at each step of a drag
@@ -894,7 +900,11 @@ export function useBars<F extends ChartFrameId>(pair: string, frame: F, span: { 
       : have && b > have.to && a >= have.from && a <= have.to ? [have.to, b] : [a, b];
     // The first read of a frame goes at once (measured 2026-12-16: the 150 ms wait came after four round trips before the chart); a span
     // that moves waits for it to stop, also while the first read is still out (nothing is kept yet then).
+    const settle = have || out.current ? settleMs : 0, began = waitBegan.current ?? (waitBegan.current = performance.now());
+    setWaiting(true);
     const wait = setTimeout(() => {
+      waitBegan.current = undefined;
+      setWaiting(false);
       // A read for another span of this frame still out is called off: this one takes in more than it.
       out.current?.ask.abort();
       const ask = new AbortController();
@@ -929,7 +939,7 @@ export function useBars<F extends ChartFrameId>(pair: string, frame: F, span: { 
         if (out.current === mine) out.current = undefined;
         if (!ask.signal.aborted) { setError(messageOf(e)); setLoading(false); pending.current = false; }
       });
-    }, have || out.current ? settleMs : 0);
+    }, Math.max(0, Math.min(settle, began + maxWaitMs - performance.now())));
     return () => { clearTimeout(wait); };
   }, [pair, frame, span.from, span.to, again]);
   // Read ahead while a move goes on (2026-11-28, the user: 端まで行く前に先読み): once less than a screen of bars is kept past either
@@ -969,7 +979,7 @@ export function useBars<F extends ChartFrameId>(pair: string, frame: F, span: { 
       ahead.current.set(key, ask);
       aheadEdge.current.set(key, edge);
       aheadSpan.current.set(key, [from, to]);
-      barsGate.run(2, ask.signal, signal => read(pair, frame, from, to, signal)).then(r => {
+      barsGate.run(1, ask.signal, signal => read(pair, frame, from, to, signal)).then(r => {
         if (ask.signal.aborted || !r) return;
         // The span may have moved far away meanwhile (a period picked): bars that no longer touch what is kept are not
         // wanted, and joined they would take its place (join keeps the new read alone), leaving the span shown without bars.
@@ -992,7 +1002,7 @@ export function useBars<F extends ChartFrameId>(pair: string, frame: F, span: { 
   const [wa, wb] = [Math.max(a0, first), Math.min(b0, end + frameOf(frame).width)];
   const readEmpty = !!now && (covers(now, wa, wb) || (!!over && over[0] <= wa && over[1] >= wb));
   if (fits(now) || readEmpty || !fits(kept.current.get(drawn.current))) drawn.current = frame;
-  return { kept: kept.current.get(drawn.current), keptFrame: drawn.current, version, error, setError, loading, timing, setTiming, cut, unlogged, pending };
+  return { kept: kept.current.get(drawn.current), keptFrame: drawn.current, version, error, setError, loading, waiting, timing, setTiming, cut, unlogged, pending };
 }
 
 /** 並べる: the picked pair large, the other pairs with bars small under it, and the load of the whole (each read and drawing, and the time until all are drawn). */
@@ -1064,7 +1074,7 @@ function MiniChart({ name, row, view, overlay, charts, pick, report, quote, live
   const held = row.held!;
   const end = endOf(row, quote, live);
   const span = { from: view.from, to: view.to };
-  const { kept, keptFrame, version, error, timing, unlogged } = useBars(row.pair, view.frame, span, held.first_day, end, fxViewApi.bars, true, MINI_BARS);
+  const { kept, keptFrame, version, error, loading, waiting, timing, unlogged } = useBars(row.pair, view.frame, span, held.first_day, end, fxViewApi.bars, true, MINI_BARS);
   // As the list's row (EUR/GBP's card said 0.83675 −2.1 pips, its row 0.83369 −32.7 pips while closed).
   const n = pairNumbers(quote ? { ...row, last: { t: quote.now.t, bid: quote.now.bid, ask: quote.now.ask } } : row, live ?? quote?.live);
   const d = digits(row.pip_size);
@@ -1078,7 +1088,7 @@ function MiniChart({ name, row, view, overlay, charts, pick, report, quote, live
       <span className={`num ${n.change === null ? "" : n.change > 0 ? "fx-up" : n.change < 0 ? "fx-down" : ""}`}>{n.change === null ? "" : `${n.change > 0 ? "+" : ""}${n.change.toFixed(1)} pips`}</span>
     </button>
     {error ? <p role="alert" className="fx-view-note">{error}</p>
-      : <Candles kept={kept} takenTo={row.last?.t} version={version} side={view.side} span={span} pip={row.pip_size} frame={keptFrame} first={held.first_day} end={end} overlay={overlay} quote={quote} compact label={pairText(row.pair)}
+      : <Candles waiting={waiting || loading} kept={kept} takenTo={row.last?.t} version={version} side={view.side} span={span} pip={row.pip_size} frame={keptFrame} first={held.first_day} end={end} overlay={overlay} quote={quote} compact label={pairText(row.pair)}
         onDraw={(ms, drawn, calc) => {
           report(name, { ...(timing ?? { server: 0, total: 0, bars: 0 }), draw: ms, shown: drawn, calc });
           const read = unlogged.current;
@@ -1115,13 +1125,13 @@ function UpperChart({ row, frame, upTo, band, side, quote, overlay, pick }: {
   // that 60 bars are there to count (15分 on a Monday morning read only Monday's bars and stayed at 50, 2026-11-30).
   const byTime = upTo - UPPER_BARS * w;
   const read = { from: byTime - AHEAD_DAYS * DAY, to: upTo + 3 * w };
-  const { kept, keptFrame, version, error } = useBars(row.pair, frame, read, held.first_day, end, fxViewApi.bars, true, { priority: 1 });
+  const { kept, keptFrame, version, error, loading, waiting } = useBars(row.pair, frame, read, held.first_day, end, fxViewApi.bars, true, { priority: 1 });
   const from = keptFrame === frame ? lastBarsFrom(kept, upTo, UPPER_BARS, held.first_day) : undefined;
   const span = { from: from ?? byTime, to: read.to };
   return <section className="fx-upper-card" aria-label={t("fxv.upperCard.aria", { pair: pairText(row.pair), frame: frameOf(frame).label })}>
     <button type="button" className="link-button fx-grid-name" onClick={pick} title={t("fxv.upperCard.title", { frame: frameOf(frame).label })}><strong>{frameOf(frame).label}</strong></button>
     {error ? <p role="alert" className="fx-view-note">{error}</p>
-      : <Candles kept={kept} takenTo={row.last?.t} band={band} version={version} side={side} span={span} pip={row.pip_size} frame={keptFrame} first={held.first_day} end={end} overlay={overlay} quote={upTo >= end ? quote : undefined} compact short label={`${pairText(row.pair)} ${frameOf(frame).label}`} onDraw={() => {}} />}
+      : <Candles waiting={waiting || loading} kept={kept} takenTo={row.last?.t} band={band} version={version} side={side} span={span} pip={row.pip_size} frame={keptFrame} first={held.first_day} end={end} overlay={overlay} quote={upTo >= end ? quote : undefined} compact short label={`${pairText(row.pair)} ${frameOf(frame).label}`} onDraw={() => {}} />}
   </section>;
 }
 
@@ -1147,7 +1157,7 @@ const TOP = 10;
 const BOTTOM_WIDE = 22;
 
 /** The candles on a canvas, evenly spaced by bar (the hours without bars are closed up), with the last price at the right. */
-export function Candles({ kept, trails, holding, trial, calls, shapes, shapePick, shapeTop, takenTo, band, closed, version, side, span, setSpan, pip, frame, first, end, onDraw, overlay, compact, short, label: name, quote, minSpan = 30 * MINUTE, inside = false, emptyAction }: {
+export function Candles({ kept, trails, holding, trial, calls, shapes, shapePick, shapeTop, takenTo, band, closed, version, side, span, setSpan, pip, frame, first, end, onDraw, overlay, compact, short, label: name, quote, minSpan = 30 * MINUTE, inside = false, emptyAction, waiting = false }: {
   /** The times the market is shut (a crypto symbol's weekly maintenance): no bars there, so a dashed line where the bars step over one. */
   closed?: { from: number; to: number }[];
   /** The swing points (a thin zigzag, with a small ring where each became known) and the candidate picked (its points, the open tip dotted, the band of its next point). */
@@ -1178,6 +1188,8 @@ export function Candles({ kept, trails, holding, trial, calls, shapes, shapePick
   short?: boolean;
   /** The main chart with no bar in its span (the crypto chart past the last minute bar): the chart says so, and this is put beside it (a button to where bars are). */
   emptyAction?: ReactNode;
+  /** A small chart whose bars are being read or about to be: it says so in place of "no bars in this range". */
+  waiting?: boolean;
 }) {
   useLang();
   const canvas = useRef<HTMLCanvasElement>(null);
@@ -1720,7 +1732,7 @@ export function Candles({ kept, trails, holding, trial, calls, shapes, shapePick
     {/* A small chart with no bar in its span says so (a pair not taken in up to the span of the large one, while the market is shut). */}
     {/* Also when nothing was read: a span after the pair's end is not asked for (useBars), so there are no bars held to tell by. */}
     {(emptyAction || (compact && fresh.length === 0)) && (kept || end < span.from) && n === 0 && <p role="status" className="muted fx-view-empty" style={{ top: TOP, width: plot }}>
-      {t("fxv.empty")}{lastHeld !== undefined && lastHeld < span.from && <span className="fx-view-empty-last">{t("fxv.empty.last", { at: jstText(lastHeld) })}</span>}{emptyAction}</p>}
+      {waiting && !emptyAction ? t("fxv.loading") : <>{t("fxv.empty")}{lastHeld !== undefined && lastHeld < span.from && <span className="fx-view-empty-last">{t("fxv.empty.last", { at: jstText(lastHeld) })}</span>}{emptyAction}</>}</p>}
     {!compact && setSpan && <div className="fx-view-yaxis" data-testid="price-axis" style={{ left: plot, top: TOP, width: RIGHT, height: height - BOTTOM - pane - TOP }}
       title={t("fxv.yaxis.title")}
       onPointerDown={priceDown} onPointerMove={priceMove} onPointerUp={priceUp} onPointerCancel={priceUp} onDoubleClick={() => setHeld(undefined)} />}

@@ -599,14 +599,14 @@ function CryptoUpper({ symbol, frame, upTo, lastBar, band, first, end, closed, o
   const w = frameOf(frame).width;
   const byTime = upTo - UPPER_BARS * w;
   const span0 = { from: byTime - AHEAD_DAYS * DAY, to: upTo + 3 * w };
-  const { kept, keptFrame, version, error } = useBars(symbol, frame, span0, first, end, readBars, true, { priority: 1 });
+  const { kept, keptFrame, version, error, loading, waiting } = useBars(symbol, frame, span0, first, end, readBars, true, { priority: 1 });
   const from = keptFrame === frame ? lastBarsFrom(kept, upTo, UPPER_BARS, first) : undefined;
   const span = { from: from ?? byTime, to: span0.to };
   return <section className="fx-upper-card" aria-label={t("fxv.upperCard.aria", { pair: symbolText(symbol), frame: frameOf(frame).label })}>
     <button type="button" className="link-button fx-grid-name" onClick={pick} title={t("fxv.upperCard.title", { frame: frameOf(frame).label })}><strong>{frameOf(frame).label}</strong></button>
     {lastBar !== undefined && <span className="fx-upper-cut muted">{t("cry.upper.until", { at: jstText(lastBar) })}</span>}
     {error ? <p role="alert" className="fx-view-note">{error}</p>
-      : <Candles kept={kept} band={band} closed={closed} version={version} side="mid" span={span} pip={1} frame={keptFrame} first={first} end={end} overlay={overlay} compact short label={`${symbolText(symbol)} ${frameOf(frame).label}`} onDraw={() => {}} />}
+      : <Candles waiting={waiting || loading} kept={kept} band={band} closed={closed} version={version} side="mid" span={span} pip={1} frame={keptFrame} first={first} end={end} overlay={overlay} compact short label={`${symbolText(symbol)} ${frameOf(frame).label}`} onDraw={() => {}} />}
   </section>;
 }
 
@@ -717,7 +717,7 @@ function CryptoMini({ symbol, first, last, close, shown, closed, pick }: {
   useLang();
   const end = last + MINUTE;
   const span = { from: shown.from, to: shown.to };
-  const { kept, keptFrame, version, error } = useBars(symbol, shown.frame, span, first, end, readBars, true, MINI_BARS);
+  const { kept, keptFrame, version, error, loading, waiting } = useBars(symbol, shown.frame, span, first, end, readBars, true, MINI_BARS);
   // The close of the symbol's last minute (as the currency cards show the list's latest middle), not of the span in view: the same
   // number whether the large chart looks at the past or not.
   return <section className="fx-grid-card" aria-label={t("cry.mini.aria", { symbol: symbolText(symbol) })}>
@@ -726,6 +726,6 @@ function CryptoMini({ symbol, first, last, close, shown, closed, pick }: {
       <span className="num" title={t("cry.mini.close")}>{close === undefined ? "—" : Math.round(close).toLocaleString("en-US")}</span>
     </button>
     {error ? <p role="alert" className="fx-view-note">{error}</p>
-      : <Candles kept={kept} closed={closed} version={version} side="mid" span={span} pip={1} frame={keptFrame} first={first} end={end} overlay={shown.overlay} compact label={symbolText(symbol)} onDraw={() => {}} />}
+      : <Candles waiting={waiting || loading} kept={kept} closed={closed} version={version} side="mid" span={span} pip={1} frame={keptFrame} first={first} end={end} overlay={shown.overlay} compact label={symbolText(symbol)} onDraw={() => {}} />}
   </section>;
 }

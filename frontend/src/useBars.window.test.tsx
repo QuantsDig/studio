@@ -1,7 +1,7 @@
 import { act, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { barsGate } from "./barsGate";
-import { useBars, type BarsRead } from "./FxView";
+import { MINI_BARS, useBars, type BarsRead } from "./FxView";
 
 const MINUTE = 60_000, HOUR = 60 * MINUTE;
 const T = Date.UTC(2026, 11, 1, 8, 10);
@@ -34,7 +34,7 @@ function serve(hold = false) {
 it("sends one read for the first look and one more after a drag that went on while it was out, not one for each step", async () => {
   const { asked, read } = serve(true);
   let span = { from: T - 2 * HOUR, to: T };
-  const { rerender } = renderHook(() => useBars("USD_JPY", "m1", span, T - 100 * HOUR, T, read, false));
+  const { rerender } = renderHook(() => useBars("USD_JPY", "m1", span, T - 100 * HOUR, T, read, false, { maxWaitMs: 5000 }));
   await later(10);
   expect(asked.length).toBe(1);
   // Twenty steps to the left, 30 ms apart (each less than the 150 ms wait), the first read still not answered.
@@ -106,24 +106,81 @@ it("does not read the bars beside the span ahead for a small chart, and reads th
   const mini = serve();
   const span = { from: T - 2 * HOUR, to: T - HOUR };
   let seen = span;
-  const small = renderHook(() => useBars("USD_JPY", "m1", seen, T - 100 * HOUR, T, mini.read, false, { priority: 1, settleMs: 500, ahead: false }));
+  const small = renderHook(() => useBars("USD_JPY", "m1", seen, T - 100 * HOUR, T, mini.read, false, MINI_BARS));
   await later(100);
   expect(mini.asked.length).toBe(1);
   seen = { from: span.from - 40 * MINUTE, to: span.to - 40 * MINUTE };
   small.rerender();
-  // It waits 500 ms for the view to stand still, then reads what it needs and nothing beside it.
-  await later(300);
+  // It waits 250 ms for the view to stand still, then reads what it needs and nothing beside it.
+  await later(150);
   expect(mini.asked.length).toBe(1);
-  await later(500);
+  await later(300);
   expect(mini.asked.length).toBe(2);
   const large = serve();
   let view = span;
   const { rerender } = renderHook(() => useBars("EUR_JPY", "m1", view, T - 100 * HOUR, T, large.read, false));
   await later(300);
   expect(large.asked.length).toBe(1);
-  // A move to the left by 40 minutes: the read for what it needs (priority 0) and, besides, the read ahead (priority 2) on its left.
+  // A move to the left by 40 minutes: the read for what it needs (priority 0) and, besides, the read ahead (priority 1) on its left.
   view = { from: span.from - 40 * MINUTE, to: span.to - 40 * MINUTE };
   rerender();
   await later(400);
   expect(large.asked.length).toBe(3);
+});
+
+it("sends the read of a span that keeps moving after maxWaitMs, not only when it stands still", async () => {
+  const { asked, read } = serve();
+  let span = { from: T - 2 * HOUR, to: T };
+  const { rerender } = renderHook(() => useBars("USD_JPY", "m1", span, T - 300 * HOUR, T, read, false, { settleMs: 150, maxWaitMs: 400, ahead: false }));
+  await later(100);
+  const first = asked.length;
+  // A long move to the left (a screen every 100 ms) with a pause shorter than the wait between the steps.
+  for (let i = 1; i <= 12; i++) { span = { from: span.from - 3 * HOUR, to: span.to - 3 * HOUR }; rerender(); await later(100); }
+  // 1.2 s of moving: more than one read went out meanwhile (each a screen further), though the span never stood still for 150 ms.
+  expect(asked.length).toBeGreaterThanOrEqual(first + 2);
+});
+
+it("says it is waiting for a read from the moment the span moves out of what is kept until the read is out, and not when nothing is to be read", async () => {
+  const { read } = serve();
+  let span = { from: T - 2 * HOUR, to: T - HOUR };
+  const { result, rerender } = renderHook(() => useBars("USD_JPY", "m1", span, T - 100 * HOUR, T, read, false, MINI_BARS));
+  await later(100);
+  await later(400);
+  expect(result.current.waiting).toBe(false);
+  span = { from: span.from - 3 * HOUR, to: span.to - 3 * HOUR };
+  rerender();
+  await later(50);
+  expect(result.current.waiting).toBe(true);
+  await later(400);
+  expect(result.current.waiting).toBe(false);
+  // Back to what is kept: nothing to read, nothing to wait for.
+  span = { from: span.from + 3 * HOUR, to: span.to + 3 * HOUR };
+  rerender();
+  await later(50);
+  expect(result.current.waiting).toBe(false);
+});
+
+it("does not go on saying it waits when the span comes back into what a read out takes in before its own read was sent", async () => {
+  const { asked, read } = serve(true);
+  let span = { from: T - 2 * HOUR, to: T };
+  const { result, rerender } = renderHook(() => useBars("USD_JPY", "m1", span, T - 100 * HOUR, T, read, false, MINI_BARS));
+  await later(10);
+  expect(asked.length).toBe(1);
+  // A move far to the left: a read of it is wanted and waits for the view to stand still.
+  span = { from: T - 60 * HOUR, to: T - 58 * HOUR };
+  rerender();
+  await later(50);
+  expect(result.current.waiting).toBe(true);
+  // Back inside the span the read out takes in, before that wait is over: no read of its own is sent, the one out is waited for.
+  span = { from: T - HOUR, to: T - 30 * MINUTE };
+  rerender();
+  await later(400);
+  expect(asked.length).toBe(1);
+  expect(result.current.waiting).toBe(false);
+  expect(result.current.loading).toBe(true);
+  // The answer has no bar in it (the pair has none there): nothing is said to be coming.
+  await act(async () => { asked[0].release(); });
+  await later(100);
+  expect(result.current.waiting).toBe(false);
+  expect(result.current.loading).toBe(false);
 });

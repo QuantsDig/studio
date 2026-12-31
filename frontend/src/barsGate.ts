@@ -1,6 +1,6 @@
 /**
  * The window every read of bars goes through (本番 2026-12-31 14:36, 並べる: 13 pairs laid out, 468 reads in 5 seconds, "Too many open files"):
- * at most `max` reads are out at once, the large chart's first, then the small charts, then the reads ahead; a read that is called off
+ * at most `max` reads are out at once, the large chart's first, then its upper frames and reads ahead, then the small charts; a read that is called off
  * (its signal aborted) while it waits is never sent, and one that is out frees its place at once; after a failure the window waits a
  * little (and longer after each one in a row, a little apart from the others) before it sends the next, and a read that failed for the
  * Service's sake is tried once more.
@@ -9,7 +9,7 @@
  * that are not reads of bars.
  */
 
-/** 0: the large chart (also its upper frames and the screens with one chart); 1: the small charts; 2: reads ahead of the view. */
+/** 0: the large chart and the screens with one chart; 1: its upper frames and its reads ahead of the view; 2: the small charts of the grid (they follow the large chart, so they never take a place from it). */
 export type GatePriority = 0 | 1 | 2;
 
 /** Reads out at once. The large chart's own may take one place more, so that it is not kept waiting by the small ones. */
