@@ -60,7 +60,7 @@ it("says a followed symbol is still catching up, with its last bar, and where it
   serve({ pairs: [{ pair: "BTC_JPY", pip_size: 1, held, last: null, previous_close: null, live_to: null }, { pair: "ETH_JPY", pip_size: 1, held: null }], max_bars: 20000, closed_windows: [], elapsed_ms: 1 });
   render(<CryptoView />);
   const note = await screen.findByText(/取り込みの途中です/);
-  expect(note).toHaveTextContent("BTC/JPY は取り込みの途中です（最後の足 2021-06-01 09:00）。ETH/JPY は取り込みの途中です（まだ足はありません）。GMOコインにある最初の足から古い順に取り込むので");
+  expect(note).toHaveTextContent("BTC/JPY は取り込みの途中です（取り込み済みの最後の足 2021-06-01 09:00）。ETH/JPY は取り込みの途中です（まだ足はありません）。GMOコインにある最初の足から古い順に取り込むので");
   expect(within(note).getByRole("link")).toHaveAttribute("href", "/setup#setup-crypto-follow");
 });
 
@@ -104,7 +104,7 @@ it("goes to bars of seconds over the trades written down, reads them from the ti
   fireEvent.click(screen.getByRole("button", { name: /^30秒足/ }));
   await vi.waitFor(() => expect(asked.some(u => u.startsWith("/api/crypto/ticks/bars/BTC_JPY/30/"))).toBe(true), { timeout: 2000 });
   expect(await screen.findByText(secondBarsNote())).toBeInTheDocument();
-  expect(screen.getByText(/この機械が書き留めた市場の取引履歴は/)).toBeInTheDocument();
+  expect(screen.getByText(/この機械が記録した市場の取引履歴は/)).toBeInTheDocument();
   // A minute frame picked by hand reads the minute bars, and the note goes.
   fireEvent.click(screen.getByRole("button", { name: "1分" }));
   await vi.waitFor(() => expect(asked.some(u => u.startsWith("/api/crypto/bars/BTC_JPY/m1/"))).toBe(true), { timeout: 2000 });
@@ -406,13 +406,13 @@ it("shows the bars that come in while the screen is open, their last bar and the
     stage = 1;
     await vi.advanceTimersByTimeAsync(READ_AGAIN_MS);
     expect(await screen.findByRole("heading", { name: "BTC/JPY" })).toBeInTheDocument();
-    expect(await screen.findByText(/BTC\/JPY は取り込みの途中です（最後の足 2021-06-01 09:00）/)).toBeInTheDocument();
+    expect(await screen.findByText(/BTC\/JPY は取り込みの途中です（取り込み済みの最後の足 2021-06-01 09:00）/)).toBeInTheDocument();
     expect(screen.queryByText(/暗号資産の足はまだ取り込まれていません/)).toBeNull();
     // Caught up: the note goes, and the reading again stops.
     stage = 2;
     await vi.advanceTimersByTimeAsync(READ_AGAIN_MS);
     await vi.waitFor(() => expect(screen.queryByText(/取り込みの途中です/)).toBeNull());
-    expect(screen.getByText(/最後の1分足/)).toHaveTextContent(`最後の1分足 ${jstText(now - 60_000)}`);
+    expect(screen.getByText(/取り込み済みの1分足は/)).toHaveTextContent(`取り込み済みの1分足は ${jstText(now - 60_000)} まで`);
     const reads = asked.filter(u => u === "/api/crypto/symbols").length;
     await vi.advanceTimersByTimeAsync(3 * READ_AGAIN_MS);
     expect(asked.filter(u => u === "/api/crypto/symbols").length).toBe(reads);
