@@ -4,7 +4,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ApiError, cryptoApi, cryptoFollowApi, cryptoTicksApi, providerApi, qqlApi, strategyApi, type StrategyVersion, type CryptoClosedWindow, type CryptoSymbols, type CryptoSymbolRow, type CryptoRecentPlace, type CryptoTrade, type CryptoTickCapture, type FxCall, type FxFollow, type FxQuote } from "./api";
 import CryptoSignals from "./CryptoSignals";
-import { AHEAD_DAYS, Candles, OverlayTools, ShapesPanel, UPPER_BARS, frameLabelOf, priceOnly, UPPER_WIDE, initialSpan, upperFrames, useBars, useNarrow, useShapes, useTicksHeldState, type BarsRead, type Quote } from "./FxView";
+import { AHEAD_DAYS, Candles, MINI_BARS, OverlayTools, ShapesPanel, UPPER_BARS, frameLabelOf, priceOnly, UPPER_WIDE, initialSpan, upperFrames, useBars, useNarrow, useShapes, useTicksHeldState, type BarsRead, type Quote } from "./FxView";
 import { cryptoShapesPath } from "./fxShapes";
 import { overlayOf, type Overlay } from "./indicators";
 import {
@@ -599,7 +599,7 @@ function CryptoUpper({ symbol, frame, upTo, lastBar, band, first, end, closed, o
   const w = frameOf(frame).width;
   const byTime = upTo - UPPER_BARS * w;
   const span0 = { from: byTime - AHEAD_DAYS * DAY, to: upTo + 3 * w };
-  const { kept, keptFrame, version, error } = useBars(symbol, frame, span0, first, end, readBars);
+  const { kept, keptFrame, version, error } = useBars(symbol, frame, span0, first, end, readBars, true, { priority: 1 });
   const from = keptFrame === frame ? lastBarsFrom(kept, upTo, UPPER_BARS, first) : undefined;
   const span = { from: from ?? byTime, to: span0.to };
   return <section className="fx-upper-card" aria-label={t("fxv.upperCard.aria", { pair: symbolText(symbol), frame: frameOf(frame).label })}>
@@ -717,7 +717,7 @@ function CryptoMini({ symbol, first, last, close, shown, closed, pick }: {
   useLang();
   const end = last + MINUTE;
   const span = { from: shown.from, to: shown.to };
-  const { kept, keptFrame, version, error } = useBars(symbol, shown.frame, span, first, end, readBars);
+  const { kept, keptFrame, version, error } = useBars(symbol, shown.frame, span, first, end, readBars, true, MINI_BARS);
   // The close of the symbol's last minute (as the currency cards show the list's latest middle), not of the span in view: the same
   // number whether the large chart looks at the past or not.
   return <section className="fx-grid-card" aria-label={t("cry.mini.aria", { symbol: symbolText(symbol) })}>
