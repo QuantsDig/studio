@@ -1928,6 +1928,15 @@ fn part_filled(record: &Value) -> bool {
         .is_some_and(|n| n > Decimal::ZERO)
 }
 
+/// A cancelled order's step with what was filled of it before it was cancelled, when the record says it (a number,
+/// zero too); nothing is written when the number is not known (no zero is made up).
+fn with_filled(mut changed: Value, record: &Value) -> Value {
+    if let Some(number) = filled_quantity(record) {
+        changed["filled"] = json!(number);
+    }
+    changed
+}
+
 /// Whether a step after `index` is still to be taken.
 fn something_follows(plan: &PlanState, index: usize) -> bool {
     plan.steps[index + 1..]
@@ -2257,7 +2266,13 @@ pub(crate) fn advance(
                 {
                     Some("CANCELLED" | "EXPIRED") => {
                         let part = !legs_gone && raw.as_ref().is_some_and(part_filled);
-                        set(ledger, plan, n, now, json!({"state": "CANCELLED"}))?;
+                        // What was filled before it was cancelled, when the record says it (not for the legs of
+                        // a filled order: its own fill is not what was filled before they were cancelled).
+                        let changed = match raw.as_ref().filter(|_| !legs_gone) {
+                            Some(record) => with_filled(json!({"state": "CANCELLED"}), record),
+                            None => json!({"state": "CANCELLED"}),
+                        };
+                        set(ledger, plan, n, now, changed)?;
                         if part && something_follows(plan, index) {
                             return stop_for_part_filled(ledger, plan, now);
                         }
@@ -2391,7 +2406,9 @@ pub(crate) fn advance(
             // it is taken off only when its record says it still waits (fail closed: a record
             // that cannot be read is asked for again, and the plan stops when it never is).
             if step["entry_only"] == true {
-                let state = looked_up(venue, account, &step["cancel"])
+                let record = looked_up(venue, account, &step["cancel"]);
+                let state = record
+                    .as_ref()
                     .and_then(|r| r["state"].as_str().map(str::to_owned));
                 match state.as_deref() {
                     Some("PENDING") => {}
@@ -2402,7 +2419,10 @@ pub(crate) fn advance(
                             plan,
                             n,
                             now,
-                            json!({"state": "CANCELLED", "reason": "ALREADY_GONE"}),
+                            with_filled(
+                                json!({"state": "CANCELLED", "reason": "ALREADY_GONE"}),
+                                record.as_ref().unwrap_or(&Value::Null),
+                            ),
                         )?;
                         continue;
                     }
@@ -2441,7 +2461,7 @@ pub(crate) fn advance(
                             plan,
                             n,
                             now,
-                            json!({"state": "CANCELLED", "sent_at": now}),
+                            with_filled(json!({"state": "CANCELLED", "sent_at": now}), &answer),
                         )?;
                         if part_filled(&answer) && something_follows(plan, index) {
                             return stop_for_part_filled(ledger, plan, now);
