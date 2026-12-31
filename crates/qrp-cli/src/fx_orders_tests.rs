@@ -3436,3 +3436,180 @@ fn the_words_about_the_stop_are_joined_with_a_full_stop() {
         "{message}"
     );
 }
+
+// ---------------------------------------------------------------------------------------
+// The cancel step says how much of the order was filled before it was cancelled.
+
+/// A resting order of QRP's (an OCO put on a position), partly filled to `filled` at the broker, and a plan that
+/// only cancels it.
+fn cancel_only_of_a_part_filled_order(desk: &Desk, filled: Option<&str>) -> (Value, Value) {
+    desk.fake.holds("p9", "USD_JPY", "SELL", "100", "150.000");
+    let (_, plan) = desk.arm(
+        json!({"pair": "USD_JPY", "action": "protect", "position": "p9",
+        "stop_pips": "20", "take_price": "149.5"}),
+    );
+    desk.press(&plan);
+    let id = desk.fake.placed()[0]["client_id"].clone();
+    for order in desk.fake.orders.borrow_mut().iter_mut() {
+        if order["client_id"] == id {
+            match filled {
+                Some(n) => order["filled_quantity"] = json!(n),
+                None => {
+                    order.as_object_mut().unwrap().remove("filled_quantity");
+                }
+            }
+        }
+    }
+    let (status, cancel) =
+        desk.arm(json!({"pair": "USD_JPY", "action": "cancel", "client_ids": [id]}));
+    assert_eq!(status, 200, "{cancel}");
+    (cancel, id)
+}
+
+#[test]
+fn a_cancel_step_says_what_was_filled_before_it_was_cancelled() {
+    // The answer of the cancel says it (the cancelled record with its quantity).
+    let desk = Desk::new();
+    let (cancel, _) = cancel_only_of_a_part_filled_order(&desk, Some("30"));
+    let (_, pressed) = desk.press(&cancel);
+    assert_eq!(pressed["state"], "DONE", "{pressed}");
+    assert_eq!(pressed["steps"][0]["state"], "CANCELLED", "{pressed}");
+    assert_eq!(pressed["steps"][0]["filled"], "30", "{pressed}");
+    // The answer was lost: the order's record on the list says it.
+    let desk = Desk::new();
+    let (cancel, _) = cancel_only_of_a_part_filled_order(&desk, Some("30"));
+    *desk.fake.cancel_as.borrow_mut() =
+        Some((true, Err(qrp_provider::session::CallError::Timeout)));
+    desk.press(&cancel);
+    desk.later(1_000);
+    desk.tick();
+    let seen = desk.orders();
+    let ours = seen["plans"].as_array().unwrap().last().unwrap().clone();
+    assert_eq!(ours["steps"][0]["state"], "CANCELLED", "{ours}");
+    assert_eq!(ours["steps"][0]["filled"], "30", "{ours}");
+    // Nothing filled: a known zero is written as zero.
+    let desk = Desk::new();
+    let (cancel, _) = cancel_only_of_a_part_filled_order(&desk, Some("0"));
+    let (_, pressed) = desk.press(&cancel);
+    assert_eq!(pressed["steps"][0]["filled"], "0", "{pressed}");
+}
+
+/// A quantity that is not known is not written as zero: the step has none, and the plan stops as before.
+#[test]
+fn a_cancel_step_with_no_known_quantity_has_no_filled() {
+    let desk = Desk::new();
+    let (cancel, _) = cancel_only_of_a_part_filled_order(&desk, None);
+    let (_, pressed) = desk.press(&cancel);
+    assert_eq!(
+        pressed["stopped"]["code"], "CANCEL_FILLED_UNKNOWN",
+        "{pressed}"
+    );
+    assert!(pressed["steps"][0].get("filled").is_none(), "{pressed}");
+}
+
+/// The legs of a filled IFD・IFDOCO that were cancelled: the order's own fill is not "what was filled before it was
+/// cancelled", so the cancel step has no `filled`, and the close that follows goes as before.
+#[test]
+fn a_cancel_step_of_the_legs_of_a_filled_order_has_no_filled() {
+    let desk = Desk::new();
+    let plan = closing_all(&desk);
+    let id = plan["steps"][0]["cancel"].clone();
+    for order in desk.fake.orders.borrow_mut().iter_mut() {
+        if order["client_id"] == id {
+            order["state"] = json!("FILLED");
+            order["filled_quantity"] = json!("100");
+            order["x-legs"] = json!([{"role": "entry", "status": "EXECUTED"},
+                {"role": "stop_loss", "status": "CANCELED"}]);
+        }
+    }
+    *desk.fake.cancel_as.borrow_mut() =
+        Some((false, Err(qrp_provider::session::CallError::Timeout)));
+    let (_, pressed) = desk.press(&plan);
+    assert_eq!(pressed["steps"][0]["state"], "CANCELLED", "{pressed}");
+    assert!(pressed["steps"][0].get("filled").is_none(), "{pressed}");
+    assert_eq!(pressed["state"], "DONE", "{pressed}");
+    assert_eq!(closes_placed(&desk), 1);
+}
+
+/// A full fill before the cancel is not a new rule for the plan: the close is stopped as for any part (nothing was
+/// cancelled that rested), and the step says what was filled.
+#[test]
+fn a_cancel_step_that_says_what_was_filled_changes_nothing_else_of_the_plan() {
+    let desk = Desk::new();
+    let plan = closing_all(&desk);
+    let (_, pressed) = desk.press(&plan);
+    assert_eq!(pressed["state"], "DONE", "{pressed}");
+    assert_eq!(pressed["steps"][0]["filled"], "0", "{pressed}");
+    assert_eq!(closes_placed(&desk), 1);
+}
+
+/// The take-profit alone (a limit that closes, no stop) partly filled, then cancelled by a plan of its own: the
+/// position that is left has no stop, and the cancel step says how much was filled before it was cancelled. This is
+/// the way to this case from QuantsDig: only an order QuantsDig put (that rests, or is partly filled) can be
+/// cancelled from here; an order made at the broker's screen is refused (`order` check).
+#[test]
+fn a_take_profit_alone_that_was_partly_filled_and_is_cancelled_says_what_was_filled() {
+    let desk = Desk::new();
+    desk.fake.holds("p9", "USD_JPY", "SELL", "100", "150.000");
+    let (status, plan) = desk.arm(
+        json!({"pair": "USD_JPY", "action": "protect", "position": "p9",
+        "take_price": "149.5"}),
+    );
+    assert_eq!(status, 200, "{plan}");
+    assert_eq!(plan["steps"][0]["kind"], "LIMIT", "{plan}");
+    desk.press(&plan);
+    let id = desk.fake.placed()[0]["client_id"].clone();
+    assert_eq!(desk.fake.placed()[0]["order_type"]["kind"], "LIMIT");
+    for order in desk.fake.orders.borrow_mut().iter_mut() {
+        if order["client_id"] == id {
+            // The synthetic broker cancels what rests: 40 of it were taken before the cancel.
+            order["filled_quantity"] = json!("40");
+        }
+    }
+    let (status, cancel) =
+        desk.arm(json!({"pair": "USD_JPY", "action": "cancel", "client_ids": [id.clone()]}));
+    assert_eq!(status, 200, "{cancel}");
+    let (_, pressed) = desk.press(&cancel);
+    assert_eq!(pressed["steps"][0]["state"], "CANCELLED", "{pressed}");
+    assert_eq!(pressed["steps"][0]["filled"], "40", "{pressed}");
+    // An order of the broker's own screen is not cancelled from here.
+    let (status, refused) = desk.arm(
+        json!({"pair": "USD_JPY", "action": "cancel", "client_ids": ["made-at-the-brokers-screen"]}),
+    );
+    assert_eq!(status, 409, "{refused}");
+}
+
+/// An IFD・IFDOCO whose limit is found gone before the cancel is sent (cancelled elsewhere, or expired): the step
+/// says what was filled when the record has the number, and nothing when it has none.
+#[test]
+fn an_entry_found_gone_before_the_cancel_says_what_was_filled_or_nothing() {
+    for (quantity, wanted) in [(Some("40"), Some("40")), (None, None)] {
+        let desk = Desk::new();
+        let (_, plan) = desk.arm(ifdoco("5"));
+        desk.press(&plan);
+        desk.later(ENTRY_LOOK_MS + 1);
+        desk.tick();
+        let id = desk.fake.placed()[0]["client_id"].clone();
+        let (_, cancel) =
+            desk.arm(json!({"pair": "USD_JPY", "action": "cancel", "client_ids": [id.clone()]}));
+        for order in desk.fake.orders.borrow_mut().iter_mut() {
+            if order["client_id"] == id {
+                order["state"] = json!("CANCELLED");
+                match quantity {
+                    Some(n) => order["filled_quantity"] = json!(n),
+                    None => {
+                        order.as_object_mut().unwrap().remove("filled_quantity");
+                    }
+                }
+            }
+        }
+        let (_, pressed) = desk.press(&cancel);
+        let step = &pressed["steps"][0];
+        assert_eq!(step["state"], "CANCELLED", "{pressed}");
+        assert_eq!(step["reason"], "ALREADY_GONE", "{pressed}");
+        match wanted {
+            Some(n) => assert_eq!(step["filled"], n, "{pressed}"),
+            None => assert!(step.get("filled").is_none(), "{pressed}"),
+        }
+    }
+}
