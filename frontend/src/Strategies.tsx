@@ -529,7 +529,7 @@ function changedParts(start: { fields: Fields; name: string; description: string
 }
 
 /** `base.version` omitted: edit from the Strategy's latest content. */
-/** The public demo's new Strategy: the example of the made-up pair, as on 移動平均を試す (demoScript.ts). */
+/** The public demo's new Strategy: the example of the made-up pair (demoScript.ts). */
 const demoName = () => t("strat.demo.name");
 const demoDescription = () => t("strat.demo.description");
 const demoLead = () => t("strat.demo.lead");

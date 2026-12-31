@@ -533,14 +533,3 @@ header .update-badge-short { display: none; }
    keeps it, and the middle 合成 stays in the picture's middle). */
 .chart-box { min-width: 0; }
 .chart-box:has(> .fx-vary-svg) { max-width: 720px; }
-
-/* 移動平均を試す: two settings side by side (stacked on a phone), then a chart each. */
-.demo-try-settings { display: flex; flex-wrap: wrap; gap: .75rem; align-items: flex-end; margin: 1rem 0; }
-.demo-try-settings fieldset { display: flex; flex-direction: column; gap: .35rem; min-width: 0; margin: 0; }
-.demo-try-settings label { margin: 0; display: flex; align-items: center; gap: .4rem; }
-.demo-try-settings input[type="number"] { width: 5.5rem; }
-.demo-try-settings > small { flex-basis: 100%; }
-@media (max-width: 600px) { .demo-try-settings > button { flex-basis: 100%; } }
-.demo-try-chart { margin: 1rem 0; min-width: 0; }
-.demo-try-chart h2 { font-size: 1rem; margin: 0 0 .25rem; }
-.demo-try-script pre { overflow-x: auto; font-size: .8rem; }
