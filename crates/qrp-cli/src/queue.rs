@@ -212,6 +212,12 @@ impl Queue {
         self.dir.join("queue.json")
     }
 
+    /// The file the queue is locked by (tests).
+    #[cfg(test)]
+    pub(crate) fn lock_path(&self) -> PathBuf {
+        self.dir.join("queue.lock")
+    }
+
     fn load(&self) -> Result<QueueFile> {
         let path = self.path();
         match qrp_data::fsys::read_replaced(&path) {
