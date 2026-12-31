@@ -2075,6 +2075,10 @@ pub(crate) const PART_UNSETTLED_AUTO_SUBJECT: &str =
 pub(crate) const PART_UNSETTLED_AUTO_TEXT: &str = "為替の自動の一部決済の注文を送りましたが、結果が分かりません。結果が分かるまで、新しい決済は送りません（時間が経っても、送りません）。外した損切り・利確は、残るはずの数量だけ付け直します。建玉が残っていると、損切りのない状態かもしれません。QuantsDig を動かしている機械の画面で、建玉と注文を確かめてください。";
 pub(crate) const PART_OVER_AUTO_SUBJECT: &str = "QuantsDig 為替の自動の一部決済を送りませんでした";
 pub(crate) const PART_OVER_AUTO_TEXT: &str = "規則の一部決済の数量が、QuantsDig が建てて持っている建玉の合計より多いので、送りませんでした（持っている分だけ閉じる、という扱いはしません）。損切り・利確はそのままです。取引先の建玉が、QuantsDig の記録と合っているか、取引先の画面で確かめてください。";
+/// Told once when a ledger of orders has not been readable for [`super::LEDGER_UNREAD_TELLS_MS`] (manual or for signals): what
+/// is decided from it, new orders and the looks at plans, is stopped meanwhile.
+pub(crate) const LEDGER_UNREAD_SUBJECT: &str = "QuantsDig 為替の注文の記録を読めていません";
+pub(crate) const LEDGER_UNREAD_TEXT: &str = "為替の注文の記録を、しばらく読めていません。読めるまで、新しい注文も、決済や送った注文の見回りも止めています。読めない間、QuantsDig は、取引先に置いた損切り・利確の注文を取り消しも付け直しもしません。損切りの無い建玉があるかもしれないので、取引先の画面で、建玉と注文を確かめてください。";
 pub(crate) const UNREAD_AUTO_SUBJECT: &str =
     "QuantsDig 為替の自動の注文で、建玉を確認できていません";
 pub(crate) const UNREAD_AUTO_TEXT: &str = "為替の自動の新規の注文の結果が分からないまま、取引先の建玉を、しばらく確認できていません。その新規が建っていると、規則の損切りや手じまいは出ません。同じ結び付けの新しい新規は送りません。QuantsDig を動かしている機械の画面で、建玉と注文を確かめてください。";
@@ -2088,6 +2092,7 @@ pub(crate) fn told_of(line: &Value) -> Option<(&'static str, &'static str)> {
         }
         Some("fx_auto_unsettled_position") => Some((UNSETTLED_AUTO_SUBJECT, UNSETTLED_AUTO_TEXT)),
         Some("fx_auto_unsettled_unread") => Some((UNREAD_AUTO_SUBJECT, UNREAD_AUTO_TEXT)),
+        Some("fx_ledger_unreadable_long") => Some((LEDGER_UNREAD_SUBJECT, LEDGER_UNREAD_TEXT)),
         Some("fx_auto_exit_unsettled") => {
             Some((CLOSE_UNSETTLED_AUTO_SUBJECT, CLOSE_UNSETTLED_AUTO_TEXT))
         }
@@ -2178,8 +2183,13 @@ fn look_at(
                     "strategy": signal.strategy.0, "code": code_of(&error)}));
             }
         }
-        // A look that failed (the ledger not written, the broker not reached) is made again.
-        still |= tick(data_root, &account, &venue, &record, &log).unwrap_or(true);
+        // A look that failed (the ledger not written or not read, the broker not reached) is made again.
+        let looked = tick(data_root, &account, &venue, &record, &log);
+        let key = format!("auto/{}/{}", data_root.display(), account.account_id);
+        for line in super::ledger_look(&key, &looked, crate::clock::now_millis() as i64) {
+            log(line);
+        }
+        still |= looked.unwrap_or(true);
         // No pair, price or size goes out with it.
         if let Some((subject, text)) = told.get() {
             tell(subject, text);

@@ -3136,6 +3136,54 @@ fn nothing_is_sent_for_a_signal_while_the_ledger_cannot_be_read() {
     assert_eq!(m.lines("skip").last().unwrap()["reason"], "ORDER_UNSETTLED");
 }
 
+/// The ledger can be read again: until a look has asked after the entry whose result is not known, no entry of its binding
+/// is sent, however many calls come first (the first moment it is readable is no moment to send on a guess).
+#[test]
+fn no_entry_is_sent_right_after_the_ledger_can_be_read_again_until_the_look_has_settled_the_unknown_one()
+ {
+    use super::super::tests::unread::{readable, unreadable};
+    let _one = super::super::auto::one_worker();
+    let m = Marked::new();
+    m.desk.fake.list_fails.set(true);
+    m.desk.fake.hide_record.set(true);
+    m.call(&mark(), &signal(true, T0));
+    assert_eq!(entries_sent(&m), 1);
+    m.desk.later(16_000);
+    m.look();
+    let ledger = ledger(m.desk.dir.path(), "a9");
+    let aside = unreadable(&ledger);
+    m.desk.later(1_000);
+    super::super::auto::restarted();
+    super::super::forgotten(&ledger.dir);
+    readable(&aside);
+    // Readable, and no look has been made since: three calls, none is sent.
+    for n in 1..=3 {
+        m.desk.later(1_000);
+        m.bind(Some(&mark()));
+        let decided = m.desk.fake.now.get();
+        let _ = called(
+            m.desk.dir.path(),
+            &m.desk.account,
+            &m.desk.fake,
+            &mark(),
+            &signal(true, decided),
+            &|_, _| m.record.get(),
+            &|line| m.log.borrow_mut().push(line),
+        );
+        assert_eq!(entries_sent(&m), 1, "call {n}: not doubled");
+    }
+    // A look that still cannot ask the broker settles nothing: still none.
+    m.desk.later(1_000);
+    m.look();
+    assert_eq!(entries_sent(&m), 1);
+    // The broker can be asked and shows the order: its result is known, and what was asked for is not sent a second time.
+    m.desk.fake.list_fails.set(false);
+    m.desk.fake.hide_record.set(false);
+    m.desk.later(1_000);
+    m.look();
+    assert_eq!(entries_sent(&m), 1, "the one entry, once");
+}
+
 /// The marks cannot be read: an entry that waited is not written off as UNMARKED for good (a file not read is not a mark taken off).
 #[test]
 fn an_entry_that_waited_is_not_written_off_as_unmarked_while_the_marks_cannot_be_read() {
@@ -3241,4 +3289,72 @@ fn an_exit_that_waited_for_the_ledger_is_sent_once_when_it_can_be_read_again() {
         m.look();
         assert_eq!(closes_sent(&m), 1, "{name}: never closed twice");
     }
+}
+
+/// The worker's look at a ledger that cannot be read says so in the currency log, once when it begins and once when it ends,
+/// and keeps looking (a look that failed is made again).
+#[test]
+fn the_worker_says_in_the_log_when_a_ledger_cannot_be_read_and_when_it_can_again() {
+    use super::super::tests::unread::{readable, unreadable};
+    use qrp_strategy::live::{AccountStore, BoundDraft};
+    let _one = super::super::auto::one_worker();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("open");
+    let draft = BoundDraft {
+        name: "an account".into(),
+        provider: "nowhere".into(),
+        account: "1".into(),
+        currency: "JPY".into(),
+        label: None,
+        env: Some("PAPER".into()),
+        stage: 2,
+        budget: None,
+        hedging: false,
+        ai_trading: false,
+        consent_at: "2026-12-19T00:00:00Z".into(),
+    };
+    let account = AccountStore::new(&root)
+        .save(None, &draft, "2026-12-19T00:00:00Z")
+        .unwrap();
+    let line = json!({"kind": "plan", "id": "p1", "at": T0, "pair": "USD_JPY",
+        "auto": {"role": "entry", "strategy": {"id": "s1", "version": 1}, "decided": T0,
+            "until": T0 + 60_000},
+        "steps": [{"kind": "MARKET", "side": "BUY", "size": "1"}]});
+    let ledger = ledger(&root, account.account_id());
+    assert!(ledger.append(T0, line).is_ok());
+    let hub = crate::provider_hub::Hub::open(&root, &root.join("plugins"), "test");
+    let live = crate::fx_live::FxLive::new(&root);
+    let told = std::cell::RefCell::new(Vec::<String>::new());
+    let tell = |subject: &str, _: &str| told.borrow_mut().push(subject.to_owned());
+    let desk: Looked<'_> = (&root, &hub, &tell);
+    let events = || -> Vec<String> {
+        let mut lines = Vec::new();
+        for file in std::fs::read_dir(root.join("fx").join("log"))
+            .into_iter()
+            .flatten()
+        {
+            let text = std::fs::read_to_string(file.unwrap().path()).unwrap();
+            for line in text.lines() {
+                let line: Value = serde_json::from_str(line).unwrap();
+                if line["event"] == "fx_ledger_unreadable" {
+                    lines.push(line["state"].as_str().unwrap().to_owned());
+                }
+            }
+        }
+        lines
+    };
+    let aside = unreadable(&ledger);
+    for _ in 0..3 {
+        nudge();
+        look(&[desk], &live);
+        assert!(awake(), "a look that failed is made again");
+    }
+    assert_eq!(events(), ["begin"], "once, not at every look");
+    readable(&aside);
+    nudge();
+    look(&[desk], &live);
+    nudge();
+    look(&[desk], &live);
+    assert_eq!(events(), ["begin", "end"]);
+    assert!(told.borrow().is_empty(), "not told for a short time");
 }

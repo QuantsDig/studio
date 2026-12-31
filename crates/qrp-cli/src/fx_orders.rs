@@ -673,6 +673,42 @@ pub(crate) fn forgotten(dir: &Path) {
     keep.known.remove(dir);
 }
 
+/// How long an account's ledger may stay unread, as the looks of the worker find it, before the person is told (once).
+pub(crate) const LEDGER_UNREAD_TELLS_MS: i64 = 300_000;
+
+/// Since when each ledger the worker looks at has been found unreadable (by its key), and whether the person was told.
+static UNREAD_LOOKS: Mutex<BTreeMap<String, (i64, bool)>> = Mutex::new(BTreeMap::new());
+
+fn is_unread(response: &Response) -> bool {
+    serde_json::from_slice::<Value>(&response.body)
+        .is_ok_and(|body| body["error"]["code"] == "FX_LEDGER_UNREADABLE")
+}
+
+/// What a look at a ledger says of its being readable, as lines of the currency log: one when it begins to be unreadable
+/// (`fx_ledger_unreadable`, state `begin`), one when it is read again (state `end`, with how long), and once, when it stays
+/// unreadable for [`LEDGER_UNREAD_TELLS_MS`], `fx_ledger_unreadable_long`, which the person is told of. Not one line at every
+/// look, and no account, pair or path in any: `key` tells the ledgers apart in the memory only. What orders and looks wait for
+/// while it is unread is in [`Ledger::lines`].
+pub(crate) fn ledger_look<T>(key: &str, looked: &Result<T, Response>, now: i64) -> Vec<Value> {
+    let unreadable = looked.as_ref().err().is_some_and(is_unread);
+    let mut all = lock(&UNREAD_LOOKS);
+    match (unreadable, all.get_mut(key)) {
+        (true, None) => {
+            all.insert(key.to_owned(), (now, false));
+            vec![json!({"event": "fx_ledger_unreadable", "state": "begin"})]
+        }
+        (true, Some((since, told))) if !*told && now - *since >= LEDGER_UNREAD_TELLS_MS => {
+            *told = true;
+            vec![json!({"event": "fx_ledger_unreadable_long"})]
+        }
+        (true, Some(_)) | (false, None) => Vec::new(),
+        (false, Some(_)) => {
+            let (since, _) = all.remove(key).unwrap_or((now, false));
+            vec![json!({"event": "fx_ledger_unreadable", "state": "end", "for_ms": now - since})]
+        }
+    }
+}
+
 /// The ledger cannot be read: nothing is decided from it (no order is sent, no plan is judged) until it can.
 pub(crate) fn unread(error: std::io::Error) -> Response {
     refuse(
@@ -753,6 +789,9 @@ impl PlanState {
             && let Some(words) = protect_not_put(plans, self)
         {
             plan["notice"] = json!(words);
+            if words == PROTECT_UNREAD_WORDS {
+                plan["words_code"] = json!(LEDGER_UNREAD_WORDS_CODE);
+            }
         }
         plan
     }
@@ -763,6 +802,13 @@ impl PlanState {
             "action": self.plan["action"], "state": self.state(), "stopped": self.stopped,
             "steps": self.steps,
         });
+        if self.stopped.as_ref().is_some_and(|stopped| {
+            stopped["message"]
+                .as_str()
+                .is_some_and(|message| message.ends_with(PROTECT_UNREAD_WORDS))
+        }) {
+            plan["words_code"] = json!(LEDGER_UNREAD_WORDS_CODE);
+        }
         // Who sent it, when not the person (an AI by a tool of the screen).
         if self.plan["by"].is_string() {
             plan["by"] = self.plan["by"].clone();
@@ -1799,6 +1845,12 @@ fn set(
 ///
 /// `plans` are the plans of the ledger, or `None` when the ledger cannot be read: whether another stop still rests on the
 /// position is then not known, and the words say so (not that none was put, and not that one rests).
+/// What is said of the stop when the ledger could not be read ([`protect_not_put`]); the plan's JSON carries `words_code`
+/// [`LEDGER_UNREAD_WORDS_CODE`] beside it, for a screen that says it in another language (read off the words, so nothing is
+/// stored for it).
+const PROTECT_UNREAD_WORDS: &str = "台帳を読めないので、ほかの損切り・利確が建玉に残っているかは分かりません。外した損切り・利確は付け直していません。";
+const LEDGER_UNREAD_WORDS_CODE: &str = "LEDGER_UNREAD";
+
 fn protect_not_put(plans: Option<&[PlanState]>, plan: &PlanState) -> Option<&'static str> {
     if !plan.plan["auto"].is_null() {
         return None;
@@ -1828,9 +1880,7 @@ fn protect_not_put(plans: Option<&[PlanState]>, plan: &PlanState) -> Option<&'st
         return None;
     }
     let Some(plans) = plans else {
-        return Some(
-            "台帳を読めないので、ほかの損切り・利確が建玉に残っているかは分かりません。外した損切り・利確は付け直していません。",
-        );
+        return Some(PROTECT_UNREAD_WORDS);
     };
     // What is cancelled by any plan of the ledger (and by this one, as it stands) is not resting any more.
     let gone: Vec<&Value> = plans
@@ -3651,20 +3701,43 @@ fn look_at(
             data_root,
         };
         let now = crate::clock::now_millis() as i64;
-        let stopped = std::cell::Cell::new(false);
-        let log = |line: Value| {
-            stopped.set(stopped.get() || line["event"] == "fx_plan_stopped");
-            crate::fx_view::fx_log(data_root, line);
-        };
-        // A look that failed (the ledger not written, the provider not reached) is made again.
-        still |= tick(data_root, &account, &venue, now, &log).unwrap_or(true);
-        // Once for a plan: its stop is written in the ledger, and a stopped plan is not
-        // looked at again. No pair, price or size goes out with it.
-        if stopped.get() {
-            tell(STOPPED_SUBJECT, STOPPED_TEXT);
-        }
+        still |= look_account(data_root, &account, &venue, now, tell, &|line| {
+            crate::fx_view::fx_log(data_root, line)
+        });
     }
     still
+}
+
+/// The look at one account: its plans are taken on, a look that failed is made again, and the person is told of a plan that
+/// stopped and (once) of a ledger that has not been readable for minutes. Whether it is to be looked at again.
+fn look_account(
+    data_root: &Path,
+    account: &BoundAccount,
+    venue: &dyn Venue,
+    now: i64,
+    tell: &dyn Fn(&str, &str),
+    write: &dyn Fn(Value),
+) -> bool {
+    let stopped = std::cell::Cell::new(false);
+    let log = |line: Value| {
+        stopped.set(stopped.get() || line["event"] == "fx_plan_stopped");
+        write(line);
+    };
+    // A look that failed (the ledger not written or not read, the provider not reached) is made again.
+    let looked = tick(data_root, account, venue, now, &log);
+    let key = format!("manual/{}/{}", data_root.display(), account.account_id);
+    for line in ledger_look(&key, &looked, now) {
+        if line["event"] == "fx_ledger_unreadable_long" {
+            tell(auto::LEDGER_UNREAD_SUBJECT, auto::LEDGER_UNREAD_TEXT);
+        }
+        log(line);
+    }
+    // Once for a plan: its stop is written in the ledger, and a stopped plan is not
+    // looked at again. No pair, price or size goes out with it.
+    if stopped.get() {
+        tell(STOPPED_SUBJECT, STOPPED_TEXT);
+    }
+    looked.unwrap_or(true)
 }
 
 /// When the guards' terms are next looked at (UTC ms), and what the person was told since the

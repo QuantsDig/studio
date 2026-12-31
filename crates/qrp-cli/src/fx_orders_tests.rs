@@ -3690,6 +3690,70 @@ mod unread {
         assert!(ledger.lines().ok().unwrap().is_empty());
     }
 
+    /// The manual look of one account (the tick, the log and the person told): a ledger that cannot be read for minutes is
+    /// said in the log (once when it begins, once when it ends) and told to the person once, with the words about the
+    /// orders left at the broker; and the look is made again.
+    #[test]
+    fn the_manual_look_of_an_account_tells_a_ledger_that_cannot_be_read_once_and_in_the_log() {
+        let desk = Desk::new();
+        let (_, id) = desk.arm(buy(None));
+        desk.press(&id);
+        let told = std::cell::RefCell::new(Vec::<(String, String)>::new());
+        let tell = |subject: &str, text: &str| {
+            told.borrow_mut()
+                .push((subject.to_owned(), text.to_owned()))
+        };
+        let lines = std::cell::RefCell::new(Vec::<Value>::new());
+        let write = |line: Value| lines.borrow_mut().push(line);
+        let look = |now: i64| {
+            look_account(
+                desk.dir.path(),
+                &desk.account,
+                &desk.fake,
+                now,
+                &tell,
+                &write,
+            )
+        };
+        let states = || -> Vec<String> {
+            lines
+                .borrow()
+                .iter()
+                .filter(|l| l["event"] == "fx_ledger_unreadable")
+                .map(|l| l["state"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        let ledger = Ledger::new(desk.dir.path(), &desk.account.account_id);
+        let aside = unreadable(&ledger);
+        let t = T0 + 10_000_000;
+        assert!(look(t), "a look that failed is made again");
+        assert_eq!(states(), ["begin"]);
+        assert!(look(t + 5_000));
+        assert_eq!(states(), ["begin"], "not at every look");
+        assert!(told.borrow().is_empty(), "not told in the first minutes");
+        let sent = desk.fake.placed().len();
+        // Minutes later: told once, with no pair, price, size or account in it, and with what is left alone at the broker.
+        assert!(look(t + LEDGER_UNREAD_TELLS_MS));
+        assert!(look(t + LEDGER_UNREAD_TELLS_MS + 60_000));
+        let told_now = told.borrow().clone();
+        assert_eq!(told_now.len(), 1, "told once: {told_now:?}");
+        assert_eq!(told_now[0].0, super::super::auto::LEDGER_UNREAD_SUBJECT);
+        assert!(told_now[0].1.contains("取り消しも付け直しもしません"));
+        assert!(
+            lines
+                .borrow()
+                .iter()
+                .any(|l| l["event"] == "fx_ledger_unreadable_long")
+        );
+        // Nothing was sent or taken back while it could not be read.
+        assert_eq!(desk.fake.placed().len(), sent);
+        // Readable again: it ends, once.
+        readable(&aside);
+        look(t + LEDGER_UNREAD_TELLS_MS + 120_000);
+        assert_eq!(states(), ["begin", "end"]);
+        assert_eq!(told.borrow().len(), 1);
+    }
+
     #[test]
     fn no_order_is_sent_or_planned_while_the_ledger_cannot_be_read() {
         let desk = Desk::new();
@@ -3807,5 +3871,78 @@ fn the_words_about_the_stop_say_when_the_ledger_could_not_be_read() {
         ledger.lines().ok().unwrap().len(),
         1,
         "the note is in the ledger"
+    );
+    // The plan's JSON carries the code of those words (a screen in another language says them); nothing is stored for it.
+    assert_eq!(plan.json()["words_code"], "LEDGER_UNREAD");
+}
+
+/// What the looks say of a ledger that cannot be read: a line when it begins, a line when it ends (how long), and once, after the
+/// time that is told, a line that the person is told of. Not at every look; no account in any.
+#[test]
+fn the_looks_say_once_when_a_ledger_cannot_be_read_and_once_when_it_can_again() {
+    let unread = || -> Result<(), Response> { Err(unread(std::io::Error::other("no"))) };
+    let key = "manual/x/a-test-of-the-looks";
+    let kinds = |lines: Vec<Value>| -> Vec<String> {
+        lines
+            .iter()
+            .map(|l| {
+                format!(
+                    "{}:{}",
+                    l["event"].as_str().unwrap(),
+                    l["state"].as_str().unwrap_or("")
+                )
+            })
+            .collect()
+    };
+    assert!(
+        ledger_look(key, &Ok(()), T0).is_empty(),
+        "nothing to say of a ledger that is read"
+    );
+    assert_eq!(
+        kinds(ledger_look(key, &unread(), T0)),
+        ["fx_ledger_unreadable:begin"]
+    );
+    assert!(
+        ledger_look(key, &unread(), T0 + 5_000).is_empty(),
+        "not at every look"
+    );
+    assert!(ledger_look(key, &unread(), T0 + LEDGER_UNREAD_TELLS_MS - 1).is_empty());
+    assert_eq!(
+        kinds(ledger_look(key, &unread(), T0 + LEDGER_UNREAD_TELLS_MS)),
+        ["fx_ledger_unreadable_long:"]
+    );
+    assert!(
+        ledger_look(key, &unread(), T0 + LEDGER_UNREAD_TELLS_MS + 60_000).is_empty(),
+        "told once"
+    );
+    let end = ledger_look(key, &Ok(()), T0 + 400_000);
+    assert_eq!(kinds(end.clone()), ["fx_ledger_unreadable:end"]);
+    assert_eq!(end[0]["for_ms"], 400_000);
+    assert!(ledger_look(key, &Ok(()), T0 + 460_000).is_empty());
+    // A new time of it begins again, and a look that failed for another reason is not an unread ledger.
+    assert_eq!(
+        kinds(ledger_look(key, &unread(), T0 + 500_000)),
+        ["fx_ledger_unreadable:begin"]
+    );
+    let other: Result<(), Response> = Err(Response::error(500, "FX_LEDGER_NOT_WRITTEN", "x"));
+    assert_eq!(
+        kinds(ledger_look(key, &other, T0 + 510_000)),
+        ["fx_ledger_unreadable:end"]
+    );
+    // No account, pair or path in the lines, and the long one is what the person is told of.
+    for line in ledger_look(key, &unread(), T0 + 600_000)
+        .into_iter()
+        .chain(ledger_look(
+            key,
+            &unread(),
+            T0 + 600_000 + LEDGER_UNREAD_TELLS_MS,
+        ))
+    {
+        assert!(!line.to_string().contains("a-test"), "{line}");
+    }
+    assert!(
+        super::auto::told_of(&json!({"event": "fx_ledger_unreadable_long"})).is_some()
+            && super::auto::told_of(&json!({"event": "fx_ledger_unreadable", "state": "begin"}))
+                .is_none()
     );
 }

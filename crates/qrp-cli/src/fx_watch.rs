@@ -4746,6 +4746,147 @@ mod tests {
         assert!(line.get("price").is_none(), "{line}");
     }
 
+    /// The binding file cannot be read when the rate reaches the level: the early exit is dropped (and said so in the log). The judgement
+    /// of the bars writes the same exit at the end of the bar, once (it is not written twice by a second judgement), and the
+    /// early one is not written after it.
+    #[test]
+    fn a_rate_exit_dropped_for_an_unread_binding_file_is_written_by_the_judgement_of_the_bar_once()
+    {
+        let _alone = serial();
+        let (dir, _, first) = world_of(180);
+        let root = dir.path();
+        let store = qrp_strategy::StrategyStore::new(root);
+        // The bars rise 0.001 a minute: entered at each rise, out 0.1 % above the entry.
+        let script = "market(fx, asset = gmo.fx.usdjpy.m1, frame = m15)\nentry(m.close > lag(m.close, 1))\ntake_profit(0.001)\nstop_loss(0.01)";
+        let id = store
+            .save(None, "上げのあと(利確つき)", script, "2024-03-01T00:00:00Z")
+            .unwrap()
+            .strategy_id;
+        let previews = queue();
+        let on = json!({"human_confirmed": true, "version": 1, "signal": true});
+        let (status, _) = body(ok(put(root, &previews, ("USD_JPY", &id), &on, first)));
+        assert_eq!(status, 200);
+        // The live bars of the next minutes: the judgement of them arms the pair.
+        let file_of_bars = root.join("fx/live/USD_JPY/2024-03-18.ndjson");
+        std::fs::create_dir_all(file_of_bars.parent().unwrap()).unwrap();
+        let lines: String = (180..200)
+            .map(|m| {
+                let bar = minute_bar(m);
+                let live = crate::fx_live::Bar {
+                    t: bar.open_time / MICROS_PER_MS,
+                    bid: bar.bid,
+                    ask: bar.ask,
+                    ticks: 3,
+                    first: 0,
+                    last: 0,
+                    gap: false,
+                    hl_ms: None,
+                };
+                format!("{}\n", serde_json::to_string(&live).unwrap())
+            })
+            .collect();
+        std::fs::write(&file_of_bars, lines).unwrap();
+        let clock = first + 201 * 60_000;
+        let live = crate::fx_live::FxLive::with_clock(root, Box::new(move || clock));
+        live_bar(root, &previews, &live, "USD_JPY", None);
+        let key = bound(root, "USD_JPY", &id);
+        let armed = |key: &Bound| {
+            let all = ARMED.lock().unwrap();
+            all.get(key).map(|a| (a.held, a.strategy.clone(), a.since))
+        };
+        let (held, strategy, since) = armed(&key).expect("a position is held");
+        assert_eq!(held.side, "long");
+        let take = held.take.unwrap();
+        let recorded = || read_calls(root, "USD_JPY", &id).ok().unwrap().calls;
+        let before = recorded();
+        assert!(before.last().unwrap().entry, "{before:?}");
+
+        // Short of the level: nothing. At it: the exit, of the bar the rate is in.
+        let at = clock + 20_000;
+        assert_eq!(
+            held.reached(take - 0.001, take + 0.001, at * MICROS_PER_MS),
+            None
+        );
+        let call = held
+            .reached(take, take + 0.002, at * MICROS_PER_MS)
+            .unwrap();
+        let bar = (at * MICROS_PER_MS).div_euclid(held.bar_micros) * held.bar_micros;
+        assert_eq!(
+            (
+                call.entry,
+                call.reason,
+                call.price,
+                call.filled,
+                call.decided
+            ),
+            (
+                false,
+                Some("TAKE"),
+                Some(take),
+                Some(bar),
+                bar + held.bar_micros
+            )
+        );
+        let reached = Armed {
+            strategy,
+            since,
+            held,
+        };
+        let now = || at + 3;
+        let exits = |calls: &[Recorded]| calls.iter().filter(|c| !c.entry).count();
+        let exits_before = exits(&before);
+        // The binding file is put aside and a directory stands in its place: it cannot be read.
+        let file = root.join("fx").join("watch.json");
+        let aside = file.with_extension("aside");
+        std::fs::rename(&file, &aside).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        reached_by_rate(root, "USD_JPY", &reached, &call, at, &now);
+        assert_eq!(
+            exits(&recorded()),
+            exits_before,
+            "dropped: nothing is written early"
+        );
+        let log = || -> String {
+            std::fs::read_dir(root.join("fx").join("log"))
+                .unwrap()
+                .map(|f| std::fs::read_to_string(f.unwrap().path()).unwrap())
+                .collect()
+        };
+        assert!(log().contains("fx_rate_exit_dropped"), "said in the log");
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::rename(&aside, &file).unwrap();
+        // The bars go on: the minute the rate was in and those after it reach the level; the bar ends. The judgement writes the exit.
+        let lines: String = (180..235)
+            .map(|m| {
+                let bar = minute_bar(m);
+                let up = m >= 201;
+                let live = crate::fx_live::Bar {
+                    t: bar.open_time / MICROS_PER_MS,
+                    bid: if up { [take; 4] } else { bar.bid },
+                    ask: if up { [take + 0.002; 4] } else { bar.ask },
+                    ticks: 3,
+                    first: 0,
+                    last: 0,
+                    gap: false,
+                    hl_ms: None,
+                };
+                format!("{}\n", serde_json::to_string(&live).unwrap())
+            })
+            .collect();
+        std::fs::write(&file_of_bars, lines).unwrap();
+        let later = first + 236 * 60_000;
+        let live = crate::fx_live::FxLive::with_clock(root, Box::new(move || later));
+        live_bar(root, &previews, &live, "USD_JPY", None);
+        let written = recorded();
+        assert_eq!(exits(&written), exits_before + 1, "{written:?}");
+        let exit = written.iter().rfind(|c| !c.entry).unwrap();
+        assert_eq!(exit.reason.as_deref(), Some("TAKE"));
+        // Judged again, and the early one tried again: not written twice.
+        live_bar(root, &previews, &live, "USD_JPY", None);
+        reached_by_rate(root, "USD_JPY", &reached, &call, at + 100, &now);
+        assert_eq!(exits(&recorded()), exits_before + 1);
+    }
+
     /// A finished live bar: the calls are those of a view that holds the live bars' minutes
     /// too. The source's own bars are the ones that count where both are there, and bars too
     /// old to join are refused.
