@@ -348,6 +348,10 @@ it("heads a plan of the day's orders by what its main step came to, not by the p
     // A cancel: done only when it cancelled; an order that was gone before, or filled before, is said as that.
     ["取消", [{ n: 1, kind: "CANCEL", state: "CANCELLED", reason: "ALREADY_GONE", text: "注文を取り消す" }], "取り消す前に注文はもうありませんでした"],
     ["取消", [{ n: 1, kind: "CANCEL", state: "CANCELLED", filled: "50", text: "注文を取り消す" }], "取り消す前に一部約定"],
+    // Part filled and then gone (an expired limit): both are said. No quantity, or a zero, says nothing of a fill.
+    ["取消", [{ n: 1, kind: "CANCEL", state: "CANCELLED", reason: "ALREADY_GONE", filled: "30", text: "注文を取り消す" }], "取り消す前に一部約定・注文はもうありませんでした"],
+    ["取消", [{ n: 1, kind: "CANCEL", state: "CANCELLED", reason: "ALREADY_GONE", filled: "0", text: "注文を取り消す" }], "取り消す前に注文はもうありませんでした"],
+    ["取消", [{ n: 1, kind: "CANCEL", state: "CANCELLED", reason: "ALREADY_GONE", filled: null, text: "注文を取り消す" }], "取り消す前に注文はもうありませんでした"],
     ["取消", [{ n: 1, kind: "CANCEL", state: "CANCELLED", reason: "FILLED_QUANTITY_UNREADABLE", text: "注文を取り消す" }], "結果を確かめてください"],
     ["取消", [{ n: 1, kind: "CANCEL", state: "REJECTED", text: "注文を取り消す" }], "通りませんでした・拒否"],
     // A stop or take-profit that is resting, or that came to its end, is in place; one that was cancelled is said as cancelled.
@@ -368,6 +372,15 @@ it("heads a plan of the day's orders by what its main step came to, not by the p
     expect(line.textContent, `${action} ${JSON.stringify(steps.map(x => (x as { state: string }).state))}`).toContain(`（${want}）`);
     view.unmount();
   }
+  // The heading does not depend on the language of the screen (the desk's words are Japanese).
+  setLang("en");
+  try {
+    serve({ orders: ordersAnswer({ plans: [planOf("cancel", [{ n: 1, kind: "CANCEL", state: "CANCELLED", reason: "ALREADY_GONE", filled: "30", text: "注文を取り消す" }])] }) });
+    const en = render(<Desk />);
+    fireEvent.click(await screen.findByText(/注文と建玉/));
+    expect((await screen.findByText(/USD\/JPY 取消（/)).textContent).toContain("（取り消す前に一部約定・注文はもうありませんでした）");
+    en.unmount();
+  } finally { setLang("ja"); }
   // The plan's own state still speaks for a stopped or a running one.
   serve({ orders: ordersAnswer({ plans: [planOf("close", closing("REJECTED"), "STOPPED"), planOf("open", [entry("SENT")], "RUNNING")] }) });
   render(<Desk />);
