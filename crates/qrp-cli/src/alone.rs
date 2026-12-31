@@ -1,7 +1,7 @@
-//! A test that changes what the whole process has (the open-file limit, the umask) runs in a
-//! process of its own: the tests of one binary run as threads of one process under `cargo test`,
-//! and another test that opens a file meanwhile fails (旧Issue 1902). Under `cargo nextest`
-//! every test has a process of its own and this only starts one more.
+//! A test that changes what the whole process has (the open-file limit, the umask, the key store
+//! of the secrets) runs in a process of its own: the tests of one binary run as threads of one
+//! process under `cargo test`, and another test that opens a file meanwhile fails (旧Issue 1902).
+//! Under `cargo nextest` every test has a process of its own and this only starts one more.
 
 use std::process::Command;
 
