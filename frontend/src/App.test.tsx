@@ -568,10 +568,32 @@ it("says why the data could not be moved, and where to fetch it again", async ()
   expect(within(said).getByRole("link", { name: "データ設定" })).toHaveAttribute("href", "/setup");
 });
 
-it("offers 移動平均を試す on the home while the made-up pair DIG/JPY is on", async () => {
+it("offers no 移動平均を試す on the home while the made-up pair DIG/JPY is on, and the old address /try says where the trial is now", async () => {
   serveSetup({ ...setupSnapshot(), fx_synthetic: { on: true, pair: "XTS_JPY", shown_as: "DIG/JPY", account: null } });
+  const first = render(<App />);
+  const entrances = await screen.findByRole("list", { name: "画面の入口" });
+  expect(within(entrances).queryByRole("link", { name: "移動平均を試す" })).toBeNull();
+  expect(Array.from(entrances.querySelectorAll("a")).map(a => a.getAttribute("href"))).not.toContain("/try");
+  first.unmount();
+  window.history.pushState({}, "", "/try");
   render(<App />);
-  expect(await screen.findByRole("link", { name: "移動平均を試す" })).toHaveAttribute("href", "/try");
+  expect(await screen.findByRole("heading", { level: 1 })).toHaveTextContent("「移動平均を試す」は廃止しました");
+  expect(screen.getByRole("link", { name: "新しいStrategy" })).toHaveAttribute("href", "/strategies/new");
+});
+
+it("says at the old address /try, in both languages and in the public demo too, that 移動平均を試す is removed and links to the new Strategy", async () => {
+  try {
+    for (const [lang, demo] of [["ja", false], ["en", false], ["ja", true], ["en", true]] as const) {
+      setLang(lang);
+      serveSetup({ ...setupSnapshot(), ...(demo ? { demo: true, public_demo: true } : {}), fx_synthetic: { on: true, pair: "XTS_JPY", shown_as: "DIG/JPY", account: null } });
+      window.history.pushState({}, "", "/try");
+      const view = render(<App />);
+      expect(await screen.findByRole("heading", { level: 1 })).toHaveTextContent(lang === "ja" ? "「移動平均を試す」は廃止しました" : "\"Try moving averages\" has been removed");
+      expect(screen.getByRole("link", { name: lang === "ja" ? "新しいStrategy" : "New Strategy" })).toHaveAttribute("href", "/strategies/new");
+      expect(screen.queryByText(/この画面は公開デモでは使えません|not available in the public demo/)).toBeNull();
+      view.unmount(); cleanup(); forgetShut();
+    }
+  } finally { setLang("ja"); }
 });
 
 it("opens the public demo on the usual home and menu, less the screens its table does not serve, and says so at any other address", async () => {
@@ -585,7 +607,7 @@ it("opens the public demo on the usual home and menu, less the screens its table
   const entrances = await screen.findByRole("list", { name: "画面の入口" });
   expect(within(entrances).getAllByRole("listitem")[0]).toHaveTextContent("「新しいStrategy」から、DIG/JPYの例をそのまま試算できます。");
   expect(within(entrances).getAllByRole("link").map(a => a.getAttribute("href"))).toEqual(["/strategies", "/fx", "/rules"]);
-  // No setup notice (no key to save here), no /try (made for the demo), and the menu has no data settings, accounts or speed of this PC.
+  // No setup notice (no key to save here), and the menu has no data settings, accounts or speed of this PC.
   expect(screen.queryByRole("region", { name: "はじめにデータ設定を" })).toBeNull();
   const nav = screen.getByRole("navigation", { name: "メインナビゲーション" });
   expect(Array.from(nav.querySelectorAll("a")).map(a => a.textContent)).toEqual(["Strategy", "為替", "前提とルール", "取説", "用語集"]);

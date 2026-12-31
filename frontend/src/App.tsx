@@ -1,6 +1,6 @@
 import { ConsentScreen, LegalPage } from "./Legal";
 import { OutdatedNotice } from "./OutdatedNotice";
-import { NotFoundPage } from "./NotFound";
+import { NotFoundPage, TryRemoved } from "./NotFound";
 import { PRODUCT_NAME, SHORT_NAME } from "./brand";
 import { NotAdvice } from "./NotAdvice";
 import { Suspense, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
@@ -45,13 +45,12 @@ const Rules = lazyScreen(() => import("./Rules"));
 const Features = lazyScreen(() => import("./Features"));
 const QqlResult = lazyScreen(() => import("./QqlResult"));
 const Bench = lazyScreen(() => import("./Bench"));
-const DemoTry = lazyScreen(() => import("./DemoTry"));
 
 /** The screen of an address (the same choice as `Screens` draws). */
 const SCREENS: [string, { preload: () => void }][] = [
   ["/setup", Setup], ["/strategies", Strategies], ["/operations", Operations], ["/parts", Parts], ["/report", LiveReport],
   ["/compare", Compare], ["/practices", Practices], ["/accounts", Accounts], ["/fx", FxView], ["/crypto", CryptoView], ["/rules", Rules],
-  ["/features", Features], ["/qql/", QqlResult], ["/bench", Bench], ["/try", DemoTry],
+  ["/features", Features], ["/qql/", QqlResult], ["/bench", Bench],
 ];
 
 /**
@@ -269,9 +268,6 @@ function HomePage({ kinds, publicDemo = false, stocks = false }: { kinds: DataKi
   const settled = useCallback(() => setReady(true), []);
   // A Service slow to answer does not keep the entrances hidden for long.
   useEffect(() => { const t = setTimeout(settled, HOME_WAIT_MS); return () => clearTimeout(t); }, [settled]);
-  // 移動平均を試す is offered while the made-up pair DIG/JPY is on (its page says how to switch it on, when opened by its address).
-  const [madeUp, setMadeUp] = useState(false);
-  useEffect(() => { let live = true; setupApi.snapshot().then(s => { if (live) setMadeUp(s.fx_synthetic?.on === true); }, () => {}); return () => { live = false; }; }, []);
   useEffect(() => { if (publicDemo) settled(); }, [publicDemo, settled]);
   const entry = (href: string) => shown(kinds, href) && (!publicDemo || publicDemoOpens(href, stocks));
   return <div className="home-page">
@@ -287,11 +283,10 @@ function HomePage({ kinds, publicDemo = false, stocks = false }: { kinds: DataKi
       {entry("/features") && <li><Link href="/features">{t("shell.home.features")}</Link><span className="muted">{t("shell.home.featuresNote")}</span></li>}
       {entry("/parts") && <li><Link href="/parts">{t("shell.home.parts")}</Link><span className="muted">{t("shell.home.partsNote")}</span></li>}
       {entry("/operations") && <li><Link href="/operations">{t("shell.home.operations")}</Link><span className="muted">{t("shell.home.operationsNote")}</span></li>}
-      {entry("/fx") && <li><Link href="/fx">{t("shell.nav.fx")}</Link><span className="muted">{t("shell.home.fxNote")}</span></li>}
+      {entry("/fx") && <li><Link href="/fx">{t("shell.nav.fx")}</Link><span className="muted">{publicDemo ? t("shell.home.fxNoteDemo") : t("shell.home.fxNote")}</span></li>}
       {entry("/crypto") && <li><Link href="/crypto">{t("shell.nav.crypto")}</Link><span className="muted">{t("shell.home.cryptoNote")}</span></li>}
       {entry("/report") && <li><Link href="/report">{t("shell.nav.report")}</Link><span className="muted">{t("shell.home.reportNote")}</span></li>}
       {entry("/accounts") && <li><Link href="/accounts">{t("shell.nav.accounts")}</Link><span className="muted">{t("shell.home.accountsNote", { name: SHORT_NAME })}</span></li>}
-      {madeUp && !publicDemo && <li><Link href="/try">{t("shell.home.try")}</Link><span className="muted">{t("shell.home.tryNote")}</span></li>}
       <li><Link href="/rules">{t("shell.nav.rules")}</Link><span className="muted">{t("shell.home.rulesNote")}</span></li>
     </ul>
   </div>;
@@ -306,7 +301,7 @@ export function titleOf(path: string): string {
   const screens: [string, MessageKey][] = [
     ["/setup", keyOf("shell.nav.setup")], ["/strategies/new", keyOf("shell.title.newStrategy")], ["/strategies", keyOf("shell.nav.strategy")], ["/operations/new", keyOf("shell.title.newOperation")], ["/operations", keyOf("shell.nav.operations")],
     ["/parts", keyOf("shell.nav.parts")], ["/report", keyOf("shell.nav.report")], ["/compare", keyOf("shell.title.compare")], ["/practices", keyOf("shell.title.practices")], ["/accounts", keyOf("shell.nav.accounts")], ["/fx", keyOf("shell.nav.fx")], ["/crypto", keyOf("shell.nav.crypto")],
-    ["/rules", keyOf("shell.nav.rules")], ["/legal", keyOf("shell.title.legal")], ["/features", keyOf("shell.nav.features")], ["/qql/", keyOf("shell.title.qql")], ["/bench", keyOf("shell.nav.bench")], ["/try", keyOf("shell.home.try")],
+    ["/rules", keyOf("shell.nav.rules")], ["/legal", keyOf("shell.title.legal")], ["/features", keyOf("shell.nav.features")], ["/qql/", keyOf("shell.title.qql")], ["/bench", keyOf("shell.nav.bench")],
   ];
   const hit = screens.find(([p]) => path === p || path.startsWith(p.endsWith("/") ? p : `${p}/`));
   return hit ? `${t(hit[1])} — ${PRODUCT_NAME}` : PRODUCT_NAME;
@@ -483,7 +478,7 @@ function Screens() {
     : path === "/features" || path.startsWith("/features/") ? <Features path={path} />
     : path.startsWith("/qql/") ? <QqlResult path={path} />
     : path === "/bench" ? <Bench />
-    : path === "/try" ? <DemoTry />
+    : path === "/try" ? <TryRemoved />
     : <NotFoundPage />;
   return <Shell real={demo === false} attention={attention} path={path} kinds={kinds} publicDemo={publicDemo} stocks={stocks}>
     {/* The public demo is synthetic too (`demo: true` beside `public_demo`, runtime.md 1.6.3), but has no data settings to switch to real data: its home says what it is. */}

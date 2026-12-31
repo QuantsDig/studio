@@ -1,5 +1,5 @@
 /**
- * The example of the made-up pair (DemoTry.tsx `/try`, and the public demo's new Strategy): a moving-average cross on DIG/JPY's
+ * The example of the made-up pair (the public demo's new Strategy): a moving-average cross on DIG/JPY's
  * 15-minute bars. Apart from the page so that the Strategy editor takes it without the charts.
  */
 

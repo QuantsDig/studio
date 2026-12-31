@@ -50,7 +50,6 @@ export const SCREEN_HELP: ({ match: (path: string) => boolean; more?: Help[]; fx
     { chapter: "09-chart", heading: "Strategy を試す・結び付ける・自動で注文する", title: "結び付けと自動売買" },
     FX_TRIAL,
   ] },
-  { match: p => p === "/try", chapter: "09-chart", heading: "移動平均を試す（架空のペア）", title: "移動平均を試す" },
   { match: p => p === "/rules", chapter: "11-rules", title: "前提とルール" },
   { match: p => p.startsWith("/qql/"), chapter: "08-qql", title: "QQL で調べる" },
 ];
