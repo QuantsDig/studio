@@ -69,6 +69,15 @@ const STEP_STATES: Record<string, string> = {
  * aim) is said as something to check, never as done. The other steps (a stop cancelled later by a close) say nothing of the aim. The state of
  * the plan and the Service's answer are not changed.
  */
+/** What the Service says (in Japanese) when it could not read the ledger of orders and so cannot tell whether the other stop-loss and take-profit orders are still on the position; the plan carries `words_code` LEDGER_UNREAD then. */
+export const LEDGER_UNREAD_WORDS = "台帳を読めないので、ほかの損切り・利確が建玉に残っているかは分かりません。外した損切り・利確は付け直していません。";
+/**
+ * The Service's words of a plan, the sentence marked LEDGER_UNREAD said in the language of the screen (the rest of the words, and any
+ * plan without the mark, as the Service said them). Where the sentence is not in the words as expected, they are shown as they are.
+ */
+export function wordsOf(words: string, code?: string | null): string {
+  return code === "LEDGER_UNREAD" && words.includes(LEDGER_UNREAD_WORDS) ? words.replace(LEDGER_UNREAD_WORDS, t("fxo.ledgerUnread")) : words;
+}
 function planWord(p: FxOrderRun): string {
   if (p.state === "RUNNING") return "進行中";
   if (p.state !== "DONE") return "止まった";
@@ -413,7 +422,7 @@ export default function FxOrderButtons({ trade, quote, pair, pip, bars, settings
     setSending(true);
     try {
       const run = await fxOrdersApi.send(plan.plan_id, pressedAt);
-      run.notice ? disarm("", { head: "決済は通りませんでした。", words: run.notice }) : disarm(`送りました（${sideText(armed.side)}）。`);
+      run.notice ? disarm("", { head: "決済は通りませんでした。", words: wordsOf(run.notice, run.words_code) }) : disarm(`送りました（${sideText(armed.side)}）。`);
       trade.refresh();
     } catch (e) {
       const code = e instanceof ApiError ? e.code : undefined;
@@ -575,10 +584,10 @@ export function FxOrderDesk({ trade, pair, pip, quote }: { trade: FxTrading; pai
   const stale = positions && Date.now() - positions.as_of > 60_000;
   return <>
     {stopped.map(p => <div key={p.plan_id} role="alert" className="fx-order-stopped">
-      <strong>{pairText(p.pair)} の注文が止まりました</strong>（{jstText(p.at)}・{ACTIONS[p.action] ?? p.action}）: {p.stopped?.message ?? p.stopped?.code}
+      <strong>{pairText(p.pair)} の注文が止まりました</strong>（{jstText(p.at)}・{ACTIONS[p.action] ?? p.action}）: {p.stopped?.message != null ? wordsOf(p.stopped.message, p.words_code) : p.stopped?.code}
     </div>)}
     {noticed.map(p => <div key={`notice-${p.plan_id}`} role="alert" className="fx-order-stopped">
-      <strong>{pairText(p.pair)} の{ACTIONS[p.action] ?? p.action}は通りませんでした</strong>（{jstText(p.at)}）: {p.notice}
+      <strong>{pairText(p.pair)} の{ACTIONS[p.action] ?? p.action}は通りませんでした</strong>（{jstText(p.at)}）: {wordsOf(p.notice!, p.words_code)}
     </div>)}
     {/* Its line is there before the positions are read (about 3 s): coming in then, it pushed the Strategy box down. */}
     {!trade.unavailable && trade.account && !positions && !trade.refusal && <details className="fx-order-desk" aria-busy="true">
@@ -687,7 +696,7 @@ function CancelResting({ trade, pair, clientId }: { trade: FxTrading; pair: stri
     try {
       // The Service stops instead of cancelling when the limit filled before the press (its stop would go with it): say why.
       const run = await fxOrdersApi.send(plan.plan_id, Date.now());
-      setPlan(undefined); setNote(run.state === "STOPPED" ? `取り消していません: ${run.stopped?.message ?? run.stopped?.code ?? ""}` : "取り消しを送りました。"); trade.refresh();
+      setPlan(undefined); setNote(run.state === "STOPPED" ? `取り消していません: ${run.stopped?.message != null ? wordsOf(run.stopped.message, run.words_code) : run.stopped?.code ?? ""}` : "取り消しを送りました。"); trade.refresh();
     }
     catch (e) { setPlan(undefined); setNote(`送れませんでした: ${e instanceof Error ? e.message : String(e)}`); }
     finally { setSending(false); }

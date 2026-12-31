@@ -30,4 +30,5 @@ export const jaOrder = {
   "fxo.pos.all": "全部決済",
   "fxo.pos.half": "半分決済",
   "fxo.pos.part": "{size}通貨を決済",
+  "fxo.ledgerUnread": "台帳を読めないので、ほかの損切り・利確が建玉に残っているかは分かりません。外した損切り・利確は付け直していません。",
 } as const;

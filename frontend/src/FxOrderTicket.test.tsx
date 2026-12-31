@@ -1,6 +1,6 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeAll, expect, it, vi } from "vitest";
-import FxOrderButtons, { CLOSED_FOR, DEFAULT_SETTINGS, FxOrderDesk, askOf, closedLately, forLimit, pressText, pressOf, originText, halfOf, partLabel, ticketOf, useFxTrading } from "./FxOrderTicket";
+import FxOrderButtons, { LEDGER_UNREAD_WORDS, wordsOf, CLOSED_FOR, DEFAULT_SETTINGS, FxOrderDesk, askOf, closedLately, forLimit, pressText, pressOf, originText, halfOf, partLabel, ticketOf, useFxTrading } from "./FxOrderTicket";
 import type { FxOrderPlan, FxOrders, FxPositions, FxQuote } from "./api";
 import type { StopBars } from "./fxStopWays";
 import { setLang } from "./i18n";
@@ -852,4 +852,39 @@ it("with no unit read, a press that would close a part (150 of 300) is refused w
   expect((await screen.findByRole("alert")).textContent).toBe("取引単位を読めないので、送れません。");
   await new Promise(r => setTimeout(r, 400));
   expect(calls.some(c => c.body?.dry_run)).toBe(false);
+});
+
+const unreadPlan = (over: object): FxOrders["plans"][number] => ({ plan_id: "pL", at: Date.now(), pair: "USD_JPY", action: "close", state: "STOPPED", stopped: { code: "FX_LEDGER_UNREADABLE", message: `決済を送りませんでした。${LEDGER_UNREAD_WORDS}` }, steps: [], ...over }) as never;
+
+it("says the sentence marked LEDGER_UNREAD in the language of the screen, and leaves any words without the mark as they are", () => {
+  const words = `決済を送りませんでした。${LEDGER_UNREAD_WORDS}`;
+  // Japanese: as the Service said it.
+  expect(wordsOf(words, "LEDGER_UNREAD")).toBe(words);
+  setLang("en");
+  // English: the marked sentence is replaced, the rest of the words stay.
+  expect(wordsOf(words, "LEDGER_UNREAD")).toBe("決済を送りませんでした。The order ledger could not be read, so it is not known whether the other stop-loss and take-profit orders are still on the position. The stop-loss and take-profit orders that were taken off have not been put back.");
+  expect(wordsOf(LEDGER_UNREAD_WORDS, "LEDGER_UNREAD")).toMatch(/^The order ledger could not be read/);
+  // No mark, another mark, or the sentence not found: as said.
+  expect(wordsOf(words, undefined)).toBe(words);
+  expect(wordsOf(words, null)).toBe(words);
+  expect(wordsOf(words, "OTHER")).toBe(words);
+  expect(wordsOf("台帳を読めません。", "LEDGER_UNREAD")).toBe("台帳を読めません。");
+});
+
+it("shows the marked sentence in English in the red boxes of a stopped plan and of a plan with words, and in Japanese as said", async () => {
+  serve({ orders: ordersAnswer({ plans: [unreadPlan({ words_code: "LEDGER_UNREAD" }), unreadPlan({ plan_id: "pN", state: "DONE", stopped: null, notice: LEDGER_UNREAD_WORDS, words_code: "LEDGER_UNREAD" }), unreadPlan({ plan_id: "pU" })] }) });
+  const ja = render(<Desk />);
+  await waitFor(() => expect(screen.getAllByRole("alert")).toHaveLength(3));
+  expect(screen.getAllByRole("alert").map(a => a.textContent).every(x => x!.includes(LEDGER_UNREAD_WORDS))).toBe(true);
+  ja.unmount();
+  setLang("en");
+  serve({ orders: ordersAnswer({ plans: [unreadPlan({ words_code: "LEDGER_UNREAD" }), unreadPlan({ plan_id: "pN", state: "DONE", stopped: null, notice: LEDGER_UNREAD_WORDS, words_code: "LEDGER_UNREAD" }), unreadPlan({ plan_id: "pU" })] }) });
+  render(<Desk />);
+  await waitFor(() => expect(screen.getAllByRole("alert")).toHaveLength(3));
+  const [stopped, unmarked, notice] = screen.getAllByRole("alert").map(a => a.textContent!);
+  expect(stopped).toContain("The order ledger could not be read");
+  expect(stopped).not.toContain(LEDGER_UNREAD_WORDS);
+  expect(notice).toContain("The order ledger could not be read");
+  // A plan without the mark is shown as the Service said it.
+  expect(unmarked).toContain(LEDGER_UNREAD_WORDS);
 });
