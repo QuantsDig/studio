@@ -160,7 +160,7 @@ export const GUIDE = [
   { goal: "売買の規則を自分で書く", chapters: ["03-strategy", "04-dsl", "05-instrument", "14-dsl-reference"] },
   { goal: "試算の数字を正しく読む", chapters: ["06-backtest", "11-rules", "12-glossary"] },
   { goal: "今日買う候補（次の営業日の注文）を見る", chapters: ["07-operations"] },
-  { goal: "毎日動かす・練習する・口座につなぐ", chapters: ["07-operations"] },
+  { goal: "毎日動かす・口座につなぐ", chapters: ["07-operations"] },
   { goal: "為替の足を見て試す", chapters: ["09-chart", "08-qql"] },
   { goal: "AI に頼む・AI や QQL で調べる", chapters: ["16-ai", "08-qql"] },
   { goal: "うまく動かないとき", chapters: ["13-trouble"] },

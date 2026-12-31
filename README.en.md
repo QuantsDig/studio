@@ -1,9 +1,9 @@
-<!-- i18n: source=README.md sha256=b871bc1b802d -->
+<!-- i18n: source=README.md sha256=fa1ed59f45c7 -->
 # Quants Dig Studio
 
 [日本語](README.md) · [User guide (Japanese)](https://quantsdig.com/docs/) · [Windows version](https://quantsdig.com/) · [Build a provider](docs/provider-guide/README.en.md)
 
-Quants Dig Studio (the command is `quantsdig`) lets you backtest trading rules on your own data. Connect your own AI over MCP to test an idea, or write and run a rule directly in your browser. It works on Japanese stocks (daily bars) and FX and crypto assets (minute bars; GMO Coin's BTC, ETH and XRP against the yen).
+Quants Dig Studio (the command is `quantsdig`) lets you backtest trading rules on your own data. Connect your own AI over MCP to test an idea, or write and run a rule directly in your browser. It works on Japanese stocks (daily bars) and FX and crypto assets (minute bars; GMO Coin's BTC, ETH and XRP against the yen). For crypto, starting the recording of market trades (everyone's trades, not your own fills) also gives second bars; this is separate from the regular minute-bar fetch, which takes in only closed bars and so runs a few minutes behind.
 
 For example, if you look at the results of a Japanese-stock backtest stock by stock, you can check whether the gains and losses are concentrated in a few stocks. You can open a trade on the chart to check when it bought and sold.
 
