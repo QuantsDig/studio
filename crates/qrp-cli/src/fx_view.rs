@@ -423,7 +423,7 @@ fn pairs(data_root: &Path, previews: &Previews) -> Answer {
     let started = Instant::now();
     // The view is opened in the job's turn, not before it: a view holds a file for each sealed segment of the Data Plane, so
     // every request that waited with its view open held them all (the Too many open files of 2026-12-31).
-    let rows = previews.run(
+    let rows = previews.run_read(
         Priority::Interactive,
         Weight::Light,
         |job| -> Result<Vec<Value>, Response> {
@@ -544,7 +544,7 @@ fn bars(
         ));
     }
     let started = Instant::now();
-    let response = previews.run(Priority::Interactive, Weight::Light, |job| -> Answer {
+    let response = previews.run_read(Priority::Interactive, Weight::Light, |job| -> Answer {
         let view = view_of(data_root, pair)?.ok_or_else(not_ready)?;
         // The time is taken with the view, in the job's turn: what passed while it waited is in the answer.
         let now = crate::clock::now_millis() as i64;
@@ -654,7 +654,7 @@ pub fn shapes(
     let shapes = qrp_qql::fx_shapes::compile(&Value::Object(asked)).map_err(|e| refused(&e))?;
     let started = Instant::now();
     // As heavy as the query it is (every bar of the frame up to the end is read).
-    previews.run(Priority::Interactive, Weight::Heavy, |job| {
+    previews.run_read(Priority::Interactive, Weight::Heavy, |job| {
         let view = view_of(data_root, pair)?.ok_or_else(not_ready)?;
         // The time is taken with the view, in the job's turn.
         let now = crate::clock::now_millis() as i64;

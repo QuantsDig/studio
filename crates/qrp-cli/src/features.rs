@@ -50,6 +50,28 @@ impl Previews {
             .run(f)
             .expect("the Service does not cancel a job before it starts")
     }
+
+    /// [`run`](Self::run) for a read whose answer is for a peer that may give it up while it waits (a screen that moved on and
+    /// aborted the request): when the turn comes and the peer has gone, `f` is not run and nothing is opened or read (499
+    /// `REQUEST_CANCELLED`, which no one reads). A request that is not for a peer on a socket (a call from within the
+    /// Service) is never cancelled.
+    pub(crate) fn run_read<T>(
+        &self,
+        priority: Priority,
+        weight: Weight,
+        f: impl FnOnce(&Ticket) -> Result<T, Response>,
+    ) -> Result<T, Response> {
+        self.run(priority, weight, |ticket| {
+            if crate::http::peer_gone() {
+                return Err(Response::error(
+                    499,
+                    "REQUEST_CANCELLED",
+                    "要求した側が待たずに切ったので、読みません",
+                ));
+            }
+            f(ticket)
+        })
+    }
 }
 
 pub fn route(
@@ -899,5 +921,76 @@ mod sample_tests {
                 assert!(!called, "{file:?} calls the sample {name}");
             }
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod peer_tests {
+    use super::*;
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+
+    /// A screen that moved on aborts the read it asked for; the read that waited for its turn is then not made. Here: one room, taken;
+    /// two reads wait on connections of their own, one whose peer closed and one whose peer is still there; the room is let go of.
+    #[test]
+    fn a_read_whose_peer_went_while_it_waited_is_not_made_and_one_whose_peer_waits_is() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let connect = || {
+            let client = TcpStream::connect(address).unwrap();
+            let (server, _) = listener.accept().unwrap();
+            (client, server)
+        };
+        let previews = Arc::new(Previews::new(Scheduler::new(1)));
+        // The room is taken until `release`.
+        let (taken, taken_rx) = mpsc::channel();
+        let (release, release_rx) = mpsc::channel::<()>();
+        let holder = {
+            let previews = previews.clone();
+            std::thread::spawn(move || {
+                previews.run(Priority::Interactive, Weight::Light, |_| {
+                    taken.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                });
+            })
+        };
+        taken_rx.recv().unwrap();
+        let made = Arc::new(AtomicUsize::new(0));
+        let waiting = |server: TcpStream| {
+            let (previews, made) = (previews.clone(), made.clone());
+            std::thread::spawn(move || {
+                let _peer = crate::http::watch_peer(&server);
+                previews
+                    .run_read(Priority::Interactive, Weight::Light, |_| {
+                        made.fetch_add(1, Ordering::SeqCst);
+                        Ok(())
+                    })
+                    .map_err(|r| r.status)
+            })
+        };
+        let (gone_client, gone_server) = connect();
+        let (here_client, here_server) = connect();
+        let gone = waiting(gone_server);
+        let here = waiting(here_server);
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        drop(gone_client);
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        release.send(()).unwrap();
+        holder.join().unwrap();
+        assert_eq!(gone.join().unwrap(), Err(499));
+        assert_eq!(here.join().unwrap(), Ok(()));
+        assert_eq!(
+            made.load(Ordering::SeqCst),
+            1,
+            "only the read whose peer is there"
+        );
+        drop(here_client);
+        // A read that is not for a socket (no peer watched) is always made.
+        assert!(
+            previews
+                .run_read(Priority::Interactive, Weight::Light, |_| Ok(()))
+                .is_ok()
+        );
     }
 }
