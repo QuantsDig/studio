@@ -426,7 +426,9 @@ impl Ledger {
     /// directory of a ledger nothing was written to or read from in this process (the first start): once lines were written or
     /// read here, a directory that is gone is an error too.
     fn lines(&self) -> Result<Arc<Vec<Value>>, Response> {
-        self.read_lines().map_err(unread)
+        let lines = self.read_lines().map_err(unread)?;
+        READ_HERE.with(|read| read.borrow_mut().insert(self.dir.clone()));
+        Ok(lines)
     }
 
     fn read_lines(&self) -> std::io::Result<Arc<Vec<Value>>> {
@@ -676,37 +678,109 @@ pub(crate) fn forgotten(dir: &Path) {
 /// How long an account's ledger may stay unread, as the looks of the worker find it, before the person is told (once).
 pub(crate) const LEDGER_UNREAD_TELLS_MS: i64 = 300_000;
 
-/// Since when each ledger the worker looks at has been found unreadable (by its key), and whether the person was told.
-static UNREAD_LOOKS: Mutex<BTreeMap<String, (i64, bool)>> = Mutex::new(BTreeMap::new());
+/// How long the ledger must be read at every look, with none found unreadable, for the time it was unreadable to be over: a
+/// ledger read once between two looks that cannot read it is not read again.
+pub(crate) const LEDGER_READ_AGAIN_MS: i64 = 300_000;
+
+/// One time the ledger could not be read, from the first look that found it so to the looks that read it for long enough.
+struct Unreadable {
+    began: i64,
+    last_unread: i64,
+    /// The first of the looks that read it since the last that could not.
+    read_since: Option<i64>,
+    told: bool,
+}
+
+/// Each ledger the worker looks at (by its key) that has been found unreadable, and not yet read again for long enough.
+static UNREAD_LOOKS: Mutex<BTreeMap<String, Unreadable>> = Mutex::new(BTreeMap::new());
 
 fn is_unread(response: &Response) -> bool {
     serde_json::from_slice::<Value>(&response.body)
         .is_ok_and(|body| body["error"]["code"] == "FX_LEDGER_UNREADABLE")
 }
 
-/// What a look at a ledger says of its being readable, as lines of the currency log: one when it begins to be unreadable
-/// (`fx_ledger_unreadable`, state `begin`), one when it is read again (state `end`, with how long), and once, when it stays
-/// unreadable for [`LEDGER_UNREAD_TELLS_MS`], `fx_ledger_unreadable_long`, which the person is told of. Not one line at every
-/// look, and no account, pair or path in any: `key` tells the ledgers apart in the memory only. What orders and looks wait for
-/// while it is unread is in [`Ledger::lines`].
-pub(crate) fn ledger_look<T>(key: &str, looked: &Result<T, Response>, now: i64) -> Vec<Value> {
-    let unreadable = looked.as_ref().err().is_some_and(is_unread);
-    let mut all = lock(&UNREAD_LOOKS);
-    match (unreadable, all.get_mut(key)) {
-        (true, None) => {
-            all.insert(key.to_owned(), (now, false));
-            vec![json!({"event": "fx_ledger_unreadable", "state": "begin"})]
-        }
-        (true, Some((since, told))) if !*told && now - *since >= LEDGER_UNREAD_TELLS_MS => {
-            *told = true;
-            vec![json!({"event": "fx_ledger_unreadable_long"})]
-        }
-        (true, Some(_)) | (false, None) => Vec::new(),
-        (false, Some(_)) => {
-            let (since, _) = all.remove(key).unwrap_or((now, false));
-            vec![json!({"event": "fx_ledger_unreadable", "state": "end", "for_ms": now - since})]
+/// What a look of the worker found of a ledger.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Found {
+    /// The look read it (a look that was made through).
+    Read,
+    /// It could not be read.
+    Unread,
+    /// The look failed for another reason (the broker not reached, a write): nothing is known of whether it was read.
+    Unknown,
+}
+
+thread_local! {
+    /// The ledgers (by their folders) this thread has read through since [`Found::start`]: a look that failed for another
+    /// reason (the broker not reached) failed before the ledger was read, or after.
+    static READ_HERE: std::cell::RefCell<BTreeSet<PathBuf>> = const { std::cell::RefCell::new(BTreeSet::new()) };
+}
+
+impl Found {
+    /// Before a look of the worker at the ledger: what was read of it so far is not of this look.
+    pub(crate) fn start() {
+        READ_HERE.with(|read| read.borrow_mut().clear());
+    }
+
+    /// What the look found of the ledger in `dir`: read (the look was made through, or failed for another reason after the
+    /// ledger was read), not readable, or failed for another reason before it was read, so that nothing is known.
+    pub(crate) fn of<T>(looked: &Result<T, Response>, dir: &Path) -> Found {
+        match looked {
+            Ok(_) => Found::Read,
+            Err(response) if is_unread(response) => Found::Unread,
+            Err(_) if READ_HERE.with(|read| read.borrow().contains(dir)) => Found::Read,
+            Err(_) => Found::Unknown,
         }
     }
+}
+
+/// What the looks at a ledger say of its being readable, as lines of the currency log, and whether the time it was not
+/// readable is still open (so that the worker goes on looking). The time begins at the first look that finds it unreadable
+/// (`fx_ledger_unreadable`, state `begin`), and is over when the looks have read it for [`LEDGER_READ_AGAIN_MS`] with none
+/// finding it unreadable between (state `end`, `for_ms` up to the last look that could not read it). If it is still unreadable
+/// [`LEDGER_UNREAD_TELLS_MS`] after it began, `fx_ledger_unreadable_long` is said once for the whole time: it is what the
+/// person is told of, however many times it was read for a moment inside. A look that found nothing out (`Unknown`) counts
+/// for neither, and the looks that read it must follow one another (it sets that time back). Not one line at every look, and no account, pair or path in any: `key` tells the ledgers apart in the
+/// memory only. What orders and looks wait for while it is unread is in [`Ledger::lines`].
+pub(crate) fn ledger_look(key: &str, found: Found, now: i64) -> (Vec<Value>, bool) {
+    let mut all = lock(&UNREAD_LOOKS);
+    let mut lines = Vec::new();
+    match found {
+        // Nothing is known of it: not a look that read it, so the time it has been read for starts again.
+        Found::Unknown => {
+            if let Some(time) = all.get_mut(key) {
+                time.read_since = None;
+            }
+        }
+        Found::Unread => {
+            let time = all.entry(key.to_owned()).or_insert_with(|| {
+                lines.push(json!({"event": "fx_ledger_unreadable", "state": "begin"}));
+                Unreadable {
+                    began: now,
+                    last_unread: now,
+                    read_since: None,
+                    told: false,
+                }
+            });
+            time.last_unread = now;
+            time.read_since = None;
+            if !time.told && now - time.began >= LEDGER_UNREAD_TELLS_MS {
+                time.told = true;
+                lines.push(json!({"event": "fx_ledger_unreadable_long"}));
+            }
+        }
+        Found::Read => {
+            if let Some(time) = all.get_mut(key) {
+                let since = *time.read_since.get_or_insert(now);
+                if now - since >= LEDGER_READ_AGAIN_MS {
+                    lines.push(json!({"event": "fx_ledger_unreadable", "state": "end",
+                        "for_ms": time.last_unread - time.began}));
+                    all.remove(key);
+                }
+            }
+        }
+    }
+    (lines, all.contains_key(key))
 }
 
 /// The ledger cannot be read: nothing is decided from it (no order is sent, no plan is judged) until it can.
@@ -3724,9 +3798,12 @@ fn look_account(
         write(line);
     };
     // A look that failed (the ledger not written or not read, the provider not reached) is made again.
+    Found::start();
     let looked = tick(data_root, account, venue, now, &log);
     let key = format!("manual/{}/{}", data_root.display(), account.account_id);
-    for line in ledger_look(&key, &looked, now) {
+    let dir = Ledger::new(data_root, &account.account_id).dir.clone();
+    let (lines, open) = ledger_look(&key, Found::of(&looked, &dir), now);
+    for line in lines {
         if line["event"] == "fx_ledger_unreadable_long" {
             tell(auto::LEDGER_UNREAD_SUBJECT, auto::LEDGER_UNREAD_TEXT);
         }
@@ -3737,7 +3814,8 @@ fn look_account(
     if stopped.get() {
         tell(STOPPED_SUBJECT, STOPPED_TEXT);
     }
-    looked.unwrap_or(true)
+    // While the time the ledger could not be read is open, the looks go on: its end is said by a look.
+    looked.unwrap_or(true) || open
 }
 
 /// When the guards' terms are next looked at (UTC ms), and what the person was told since the

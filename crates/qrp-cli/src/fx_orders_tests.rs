@@ -3749,7 +3749,21 @@ mod unread {
         assert_eq!(desk.fake.placed().len(), sent);
         // Readable again: it ends, once.
         readable(&aside);
-        look(t + LEDGER_UNREAD_TELLS_MS + 120_000);
+        let back = t + LEDGER_UNREAD_TELLS_MS + 120_000;
+        assert!(
+            look(back),
+            "the time it was not read is still open: the looks go on"
+        );
+        assert_eq!(
+            states(),
+            ["begin"],
+            "not over at the first look that reads it"
+        );
+        assert!(look(back + 60_000));
+        assert!(
+            !look(back + LEDGER_READ_AGAIN_MS),
+            "over, and the looks may stop"
+        );
         assert_eq!(states(), ["begin", "end"]);
         assert_eq!(told.borrow().len(), 1);
     }
@@ -3876,67 +3890,149 @@ fn the_words_about_the_stop_say_when_the_ledger_could_not_be_read() {
     assert_eq!(plan.json()["words_code"], "LEDGER_UNREAD");
 }
 
-/// What the looks say of a ledger that cannot be read: a line when it begins, a line when it ends (how long), and once, after the
-/// time that is told, a line that the person is told of. Not at every look; no account in any.
+/// What the looks say of a ledger that cannot be read, looked at every 30 seconds for `minutes` and found as `found(t)`
+/// (t = ms since the first look): the lines the looks gave, as `begin`, `long` and `end`, and whether the time is still open.
+fn looks_of(key: &str, minutes: i64, found: &dyn Fn(i64) -> Found) -> (Vec<String>, bool) {
+    let mut said = Vec::new();
+    let mut open = false;
+    let mut t = 0;
+    while t <= minutes * 60_000 {
+        let (lines, now_open) = ledger_look(key, found(t), T0 + t);
+        for line in lines {
+            said.push(match line["event"].as_str().unwrap() {
+                "fx_ledger_unreadable_long" => "long".to_owned(),
+                _ => line["state"].as_str().unwrap().to_owned(),
+            });
+        }
+        open = now_open;
+        t += 30_000;
+    }
+    (said, open)
+}
+
+/// The times a ledger could not be read, as the looks count them: one time is one `begin`, at most one `long` (what the person is
+/// told of) and one `end`, however it flaps inside, and a look that found nothing out counts for neither.
 #[test]
-fn the_looks_say_once_when_a_ledger_cannot_be_read_and_once_when_it_can_again() {
-    let unread = || -> Result<(), Response> { Err(unread(std::io::Error::other("no"))) };
-    let key = "manual/x/a-test-of-the-looks";
-    let kinds = |lines: Vec<Value>| -> Vec<String> {
-        lines
-            .iter()
-            .map(|l| {
-                format!(
-                    "{}:{}",
-                    l["event"].as_str().unwrap(),
-                    l["state"].as_str().unwrap_or("")
-                )
-            })
-            .collect()
-    };
-    assert!(
-        ledger_look(key, &Ok(()), T0).is_empty(),
-        "nothing to say of a ledger that is read"
-    );
+fn a_time_the_ledger_cannot_be_read_is_said_once_however_it_flaps() {
+    const MIN: i64 = 60_000;
+    // A: unreadable all the time: begin, and the person told once at five minutes; the time stays open.
+    let (said, open) = looks_of("manual/x/a", 20, &|_| Found::Unread);
+    assert_eq!(said, ["begin", "long"]);
+    assert!(open);
+    // B: read once in four minutes, unreadable the rest: one time, told once.
+    let (said, open) = looks_of("manual/x/b", 60, &|t| {
+        if t % (4 * MIN) == 0 && t > 0 {
+            Found::Read
+        } else {
+            Found::Unread
+        }
+    });
+    assert_eq!(said, ["begin", "long"], "B");
+    assert!(open);
+    // C: read once in six and a half minutes: one time, told once (not nine times).
+    let (said, _) = looks_of("manual/x/c", 60, &|t| {
+        if t % (6 * MIN + 30_000) == 0 && t > 0 {
+            Found::Read
+        } else {
+            Found::Unread
+        }
+    });
+    assert_eq!(said, ["begin", "long"], "C");
+    // D: unreadable, with a look that failed for another reason between (the broker answers 502): that is not a look that
+    // read it, and does not set the clock back.
+    let (said, _) = looks_of("manual/x/d", 20, &|t| {
+        if t % (2 * MIN) == 0 && t > 0 {
+            Found::Unknown
+        } else {
+            Found::Unread
+        }
+    });
+    assert_eq!(said, ["begin", "long"], "D");
+    // A blip: not read at one look, read again at once: nothing told, and the time is over when it has been read for the
+    // time that it takes (the lines are for the log only).
+    let (said, open) = looks_of("manual/x/blip", 20, &|t| {
+        if t == 0 { Found::Unread } else { Found::Read }
+    });
+    assert_eq!(said, ["begin", "end"]);
+    assert!(!open);
+    // Over, and unreadable again: a new time, told again once.
+    let (said, _) = looks_of("manual/x/again", 60, &|t| {
+        if (10 * MIN..30 * MIN).contains(&t) {
+            Found::Read
+        } else {
+            Found::Unread
+        }
+    });
+    assert_eq!(said, ["begin", "long", "end", "begin", "long"]);
+    // Read, then nothing known for five minutes, then read: not read for the time it takes (only two looks read it).
+    let key = "manual/x/unknown-between";
+    ledger_look(key, Found::Unread, T0);
+    assert!(ledger_look(key, Found::Read, T0 + 30_000).0.is_empty());
+    let mut t = 60_000;
+    while t <= 60_000 + LEDGER_READ_AGAIN_MS {
+        assert!(ledger_look(key, Found::Unknown, T0 + t).0.is_empty());
+        t += 30_000;
+    }
+    assert!(ledger_look(key, Found::Read, T0 + t).0.is_empty(), "no end");
+    // Read at every look from there: over once, after the time it takes.
+    let mut ends = 0;
+    for n in 1..=12 {
+        let (lines, _) = ledger_look(key, Found::Read, T0 + t + n * 30_000);
+        ends += lines.iter().filter(|l| l["state"] == "end").count();
+    }
+    assert_eq!(ends, 1);
+    // How long the time was: to the last look that could not read it.
+    let key = "manual/x/for";
+    ledger_look(key, Found::Unread, T0);
+    ledger_look(key, Found::Unread, T0 + 100_000);
+    assert!(ledger_look(key, Found::Read, T0 + 130_000).0.is_empty());
+    let (end, open) = ledger_look(key, Found::Read, T0 + 130_000 + LEDGER_READ_AGAIN_MS);
+    assert_eq!(end[0]["state"], "end");
+    assert_eq!(end[0]["for_ms"], 100_000);
+    assert!(!open);
+    // What a look found: only a look that was made through read it.
+    let unread: Result<(), Response> = Err(unread(std::io::Error::other("no")));
+    let other: Result<(), Response> = Err(Response::error(502, "UPSTREAM", "x"));
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = Ledger::at(dir.path().join("ledger"), "q");
+    assert!(ledger.append(T0, json!({"kind": "note", "n": 1})).is_ok());
+    Found::start();
+    assert_eq!(Found::of(&Ok(()), &ledger.dir), Found::Read);
+    assert_eq!(Found::of(&unread, &ledger.dir), Found::Unread);
+    // Failed for another reason before the ledger was read: nothing is known. After it was read: it was read.
+    assert_eq!(Found::of(&other, &ledger.dir), Found::Unknown);
+    assert!(ledger.lines().is_ok());
+    assert_eq!(Found::of(&other, &ledger.dir), Found::Read);
+    // Another ledger's read is not this one's, and what was read before the look began is not of the look.
     assert_eq!(
-        kinds(ledger_look(key, &unread(), T0)),
-        ["fx_ledger_unreadable:begin"]
+        Found::of(&other, &dir.path().join("another")),
+        Found::Unknown
     );
-    assert!(
-        ledger_look(key, &unread(), T0 + 5_000).is_empty(),
-        "not at every look"
-    );
-    assert!(ledger_look(key, &unread(), T0 + LEDGER_UNREAD_TELLS_MS - 1).is_empty());
-    assert_eq!(
-        kinds(ledger_look(key, &unread(), T0 + LEDGER_UNREAD_TELLS_MS)),
-        ["fx_ledger_unreadable_long:"]
-    );
-    assert!(
-        ledger_look(key, &unread(), T0 + LEDGER_UNREAD_TELLS_MS + 60_000).is_empty(),
-        "told once"
-    );
-    let end = ledger_look(key, &Ok(()), T0 + 400_000);
-    assert_eq!(kinds(end.clone()), ["fx_ledger_unreadable:end"]);
-    assert_eq!(end[0]["for_ms"], 400_000);
-    assert!(ledger_look(key, &Ok(()), T0 + 460_000).is_empty());
-    // A new time of it begins again, and a look that failed for another reason is not an unread ledger.
-    assert_eq!(
-        kinds(ledger_look(key, &unread(), T0 + 500_000)),
-        ["fx_ledger_unreadable:begin"]
-    );
-    let other: Result<(), Response> = Err(Response::error(500, "FX_LEDGER_NOT_WRITTEN", "x"));
-    assert_eq!(
-        kinds(ledger_look(key, &other, T0 + 510_000)),
-        ["fx_ledger_unreadable:end"]
-    );
+    Found::start();
+    assert_eq!(Found::of(&other, &ledger.dir), Found::Unknown);
+    // D, the other way: the broker's failure comes after the ledger was read (it is readable): read at every look, so the time
+    // is over after the time it takes, not before.
+    let (said, open) = looks_of("manual/x/d-after", 20, &|t| {
+        if t < 60_000 {
+            Found::Unread
+        } else {
+            Found::Read
+        }
+    });
+    assert_eq!(said, ["begin", "end"]);
+    assert!(!open);
     // No account, pair or path in the lines, and the long one is what the person is told of.
-    for line in ledger_look(key, &unread(), T0 + 600_000)
+    for line in ledger_look("manual/x/a-test", Found::Unread, T0)
+        .0
         .into_iter()
-        .chain(ledger_look(
-            key,
-            &unread(),
-            T0 + 600_000 + LEDGER_UNREAD_TELLS_MS,
-        ))
+        .chain(
+            ledger_look(
+                "manual/x/a-test",
+                Found::Unread,
+                T0 + LEDGER_UNREAD_TELLS_MS,
+            )
+            .0,
+        )
     {
         assert!(!line.to_string().contains("a-test"), "{line}");
     }
