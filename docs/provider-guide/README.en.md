@@ -1,4 +1,4 @@
-<!-- i18n: source=README.md sha256=b014fff8537c -->
+<!-- i18n: source=README.md sha256=88642d62d3b1 -->
 # Build your own provider
 
 English edition of [README.md](README.md). The Japanese text is the original; `node scripts/i18n-sync.mjs check` reports when the Japanese changed after this text was written. Some sentences you will meet are still in Japanese: the messages of the QuantsDig Service itself (for example the errors of QQL), the sample providers' own code comments, the main source tree's documents that the samples point to, and the default output of the checking tools (add `--lang en`, see step 3 of section 3).
@@ -129,14 +129,20 @@ The name of the sample is `my_series_provider` (`_`, not `-`: as said above, a n
    quantsdig provider data <name> <dataset id> --yes
    ```
    The first line lists the datasets the provider declared (the place they are taken into, `<name>.<dataset id>.v<schema_version>`, and the fields; for a declaration QuantsDig does not use, the reason). The second prints the plan of the intake only (it asks the provider for nothing and stores nothing: the conditions of storing, the number of rows already taken in, and so on). The third is the intake itself, and when it ends it prints "取り込んだ" (taken in), the place, the number of requests, the rows added, the rows not added because the value was the same, and the rows with no publication time that are not read. The last number is the rows that, as said under "Passing a file of your own" above, do not show up in a read at a given point in time. Add `--yes` only after you have seen the plan. For a dataset whose `terms.storable` is `CONDITIONAL`, add `--terms-ok` too, after you have read the conditions. To read a period again, add `--period-from` and `--period-to`. The API is `POST /api/providers/<name>/data` and passes the same checks.
-   - **On the Windows app, typing just `quantsdig` finds nothing** (the installer does not add it to PATH). With the app open (the app runs the Service), paste this into PowerShell as it is. It points `QUANTSDIG_HOME` at the app's home for that window only and calls the program by its full path. The command looks for the port of the Service in the record kept in the home, so with a different home it says that it found no QuantsDig home. Change `provider data <name>` on the last line to the command you use.
+   - **On the Windows app, typing just `quantsdig` finds nothing** (the installer does not add it to PATH). With the app open (the app runs the Service), paste this into PowerShell as it is. It points `QUANTSDIG_HOME` at the app's home for that window only and calls the program by its full path. The command looks for the port of the Service in the record kept in the home, so with a different home it says that it found no QuantsDig home. The last line only shows the status of your providers.
      ```
      $app = "$env:LOCALAPPDATA\io.github.quantsdig.studio"
      $mark = "$app\home-in-place"
      $env:QUANTSDIG_HOME = if (Test-Path "$app\home") { "$app\home" } elseif (Test-Path $mark) { "$env:LOCALAPPDATA\$((Get-Content $mark -Raw).Trim())\home" } else { "$app\home" }
-     & "$env:LOCALAPPDATA\Quants Dig Studio\dist\quantsdig.exe" provider data <name>
+     & "$env:LOCALAPPDATA\Quants Dig Studio\dist\quantsdig.exe" provider status
      ```
      The place of the home is the same as in 1, and it is chosen in the same order as the app chooses it: (1) if the app's own place (`…\io.github.quantsdig.studio\home`) has a home, that one, always; (2) if it has none, and a home is in the folder of an earlier name, that one; (3) if neither, the place of (1). For (2) the app writes the name of that folder in `home-in-place` (the app writes it again or removes it every time it starts), and the third line reads it, so you do not write an earlier name yourself. Reading `home-in-place` was checked on a Windows machine that was updated. The `…\io.github.quantsdig.studio\home` of a machine installed fresh has not been checked on a real machine yet.
+     To type the three commands above **in the same window**, change the `quantsdig` part to the full path. Change `my-provider` and `my-dataset` to the name of your provider and the id of its dataset. In order: see the list, see the plan only, take it in for real. Type them one line at a time.
+     ```
+     & "$env:LOCALAPPDATA\Quants Dig Studio\dist\quantsdig.exe" provider data my-provider
+     & "$env:LOCALAPPDATA\Quants Dig Studio\dist\quantsdig.exe" provider data my-provider my-dataset
+     & "$env:LOCALAPPDATA\Quants Dig Studio\dist\quantsdig.exe" provider data my-provider my-dataset --yes
+     ```
    - To take it in every day by itself, write `<name> <dataset id>`, one per line, in the file `provider-data-follow` in the QuantsDig home. Only what comes after you have run the first intake by hand to its end is taken automatically (specification [data.md](../spec/data.md) 4.23).
    - **What you read it with is QQL**: `{"kind": "series_catalog"}` shows the names and fields, and `{"kind": "series_rows", "relation": "<the place>", "entity": "<key>", "as_of": "<date>"}` shows the rows that could be read at that point in time (`qql_run` of MCP, `POST /api/qql/run` of HTTP; how to write it is in the handbook `docs/handbook/08-qql.md`, "Looking at the catalog and the rows of added data"). A Strategy expression reads it with `import alt` (shut in the distributed build).
    - A reply to one `data.read` times out after 30 seconds. For a large file or a slow API, cut it in pieces and continue with `next_cursor` (specification provider.md 4.8).
