@@ -2305,6 +2305,8 @@ export type FxOrderRun = {
   stopped: { code: string; message: string } | null; steps: FxOrderStep[];
   /** Words the Service adds to a plan that is over without being stopped: its close was refused after the stop and take-profit were taken off (state stays DONE). Absent or null: nothing to say. */
   notice?: string | null;
+  /** A mark the Service puts on a plan whose words hold a sentence the screen says in its own language: LEDGER_UNREAD = the ledger of orders could not be read (so it is not known whether the other stop-loss and take-profit orders are still on the position). Absent or null: no mark. */
+  words_code?: string | null;
   /** Who sent it when not the person: `webmcp:<name>`, an AI in the browser by a tool of the screen. */
   by?: string;
 };

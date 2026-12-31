@@ -31,4 +31,5 @@ export const enOrder: Partial<Record<MessageKey, string>> = {
   "fxo.pos.all": "Close all",
   "fxo.pos.half": "Close half",
   "fxo.pos.part": "Close {size} units",
+  "fxo.ledgerUnread": "The order ledger could not be read, so it is not known whether the other stop-loss and take-profit orders are still on the position. The stop-loss and take-profit orders that were taken off have not been put back.",
 };
