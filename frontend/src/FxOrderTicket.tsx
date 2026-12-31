@@ -7,7 +7,7 @@ import { useCallback, useEffect, useRef, useState, type ReactNode } from "react"
 import Modal from "./Modal";
 import {
   ApiError, accountApi, fxOrdersApi, fxViewApi, isBound, madeUpAccount,
-  type FxOrderAsk, type FxOrderCheck, type FxOrderPlan, type FxOrders, type FxPosition, type FxPositions, type FxQuote,
+  type FxOrderAsk, type FxOrderCheck, type FxOrderPlan, type FxOrderRun, type FxOrderStep, type FxOrders, type FxPosition, type FxPositions, type FxQuote,
 } from "./api";
 import { FRAMES, FX_FRAMES, MADE_UP_PAIR, frameOf, jstText, type FrameId } from "./fxViewLogic";
 import { STOP_DEFAULTS, STOP_WAYS, TAKE_WAYS, TRAIL_WAYS, resolveStop, floor1, type Resolved, type StopBars, type StopTerms, type StopWay, type TakeWay, type Trail, type TrailWay } from "./fxStopWays";
@@ -61,6 +61,55 @@ const STEP_STATES: Record<string, string> = {
   PLANNED: "これから", SENT: "送信中", PENDING: "受付済み", PARTIALLY_FILLED: "一部約定", FILLED: "約定", CANCELLED: "取消",
   REJECTED: "拒否", EXPIRED: "失効", UNKNOWN: "不明", SKIPPED: "送らず",
 };
+/**
+ * What a plan of the day's orders came to, said from the steps that were its aim (the entry of a new order or an add, the market close of a
+ * close, the cancels of a cancel, the stop and take-profit orders of a protect), not from the plan's state alone: a plan is DONE when its
+ * steps were all sent and answered, which a refused, expired, unknown or part-filled order also is. "済み" is said only when every step of
+ * the aim is in the state it was to come to; any other state is said as it is, and what cannot be read (a state not known, no step for the
+ * aim) is said as something to check, never as done. The other steps (a stop cancelled later by a close) say nothing of the aim. The state of
+ * the plan and the Service's answer are not changed.
+ */
+function planWord(p: FxOrderRun): string {
+  if (p.state === "RUNNING") return "進行中";
+  if (p.state !== "DONE") return "止まった";
+  const CHECK = "結果を確かめてください";
+  const aim = p.action === "open" || p.action === "add" ? p.steps.filter(s => s.n === 1)
+    : p.action === "close" ? p.steps.filter(s => s.kind === "MARKET" && s.position_effect === "CLOSE")
+    : p.action === "cancel" ? p.steps.filter(s => s.kind === "CANCEL")
+    : p.action === "protect" ? p.steps.filter(s => s.kind !== "CANCEL" && s.position_effect === "CLOSE")
+    : [];
+  if (aim.length === 0) return CHECK;
+  // The word of one step: undefined when it came to what the plan aimed at; else the whole word and the short one (for a mix).
+  const of = (s: FxOrderStep): { word: string; short: string } | undefined => {
+    const resting = s.kind === "MARKET" ? "受付済み・約定はまだ" : "注文中・約定はまだ";
+    if (p.action === "cancel") {
+      if (s.state === "CANCELLED") {
+        if (s.reason === "ALREADY_GONE") return { word: "取り消す前に注文はもうありませんでした", short: "注文はもうなかった" };
+        if (s.filled && Number(s.filled) > 0) return { word: "取り消す前に一部約定", short: "一部約定" };
+        return s.reason ? { word: CHECK, short: "要確認" } : undefined;
+      }
+    } else if (p.action === "protect") {
+      if (s.state === "PENDING" || s.state === "FILLED") return undefined;
+      if (s.state === "CANCELLED") return { word: "取り消されています", short: "取消" };
+    } else if (s.state === "FILLED") return undefined;
+    switch (s.state) {
+      case "REJECTED": return { word: "通りませんでした・拒否", short: "拒否" };
+      case "EXPIRED": return { word: "通りませんでした・失効", short: "失効" };
+      case "CANCELLED": return { word: "通りませんでした・取消", short: "取消" };
+      case "UNKNOWN": return { word: "結果が分かりません", short: "結果不明" };
+      case "PARTIALLY_FILLED": return { word: "一部だけ約定", short: "一部約定" };
+      case "SKIPPED": return { word: "送っていません", short: "送らず" };
+      case "PENDING": return { word: resting, short: "約定待ち" };
+      case "SENT": case "PLANNED": return { word: "結果待ち", short: "結果待ち" };
+      default: return { word: CHECK, short: "要確認" };
+    }
+  };
+  const said = aim.map(of);
+  const bad = said.filter((x): x is { word: string; short: string } => x !== undefined);
+  if (bad.length === 0) return "済み";
+  if (bad.length < aim.length) return `一部だけ通りました・残りは${[...new Set(bad.map(x => x.short))].join("・")}`;
+  return [...new Set(bad.map(x => x.word))].join("・");
+}
 const ACTIONS: Record<string, string> = { open: "新規", add: "買い増し", close: "決済", protect: "損切り・利確", cancel: "取消" };
 const sideText = (s?: OrderSide) => s === "BUY" ? "買い" : s === "SELL" ? "売り" : "";
 const pairText = (p: string) => p.replace("_", "/");
@@ -295,11 +344,13 @@ export default function FxOrderButtons({ trade, quote, pair, pip, bars, settings
   const [armed, setArmed] = useState<Armed>();
   const [sending, setSending] = useState(false);
   const [done, setDone] = useState("");
+  // Words that must be read as loudly as a stopped plan (a close that did not go through): said in the red box, not as a plain line.
+  const [alarm, setAlarm] = useState<{ head: string; words: string } | undefined>();
   const [now, setNow] = useState(0);
   const seq = useRef(0);
   const closed = trade.positions?.limits.new_orders_open === false;
   const rule = sizeRuleOf(trade.positions?.limits);
-  const disarm = useCallback((note?: string) => { seq.current++; setArmed(undefined); setDone(note ?? ""); }, []);
+  const disarm = useCallback((note?: string, loud?: { head: string; words: string }) => { seq.current++; setArmed(undefined); setDone(note ?? ""); setAlarm(loud); }, []);
   useEffect(() => { disarm(); }, [pair, trade.account, disarm]);
   useEffect(() => {
     if (!armed) return;
@@ -312,7 +363,7 @@ export default function FxOrderButtons({ trade, quote, pair, pip, bars, settings
   }, [armed, disarm]);
   const arm = (side: OrderSide) => {
     const n = ++seq.current;
-    setDone(""); setNow(0);
+    setDone(""); setAlarm(undefined); setNow(0);
     const at = Date.now();
     // The stop and take worked out now, from the bars and the quote (a close takes neither): the chart's bars, or those of the frame
     // picked in the settings, read now (the last ones, enough for the ways set).
@@ -360,7 +411,8 @@ export default function FxOrderButtons({ trade, quote, pair, pip, bars, settings
     setSending(true);
     try {
       const run = await fxOrdersApi.send(plan.plan_id, pressedAt);
-      disarm(run.notice ? `決済は通りませんでした。${run.notice}` : `送りました（${sideText(armed.side)}）。`); trade.refresh();
+      run.notice ? disarm("", { head: "決済は通りませんでした。", words: run.notice }) : disarm(`送りました（${sideText(armed.side)}）。`);
+      trade.refresh();
     } catch (e) {
       const code = e instanceof ApiError ? e.code : undefined;
       if (code === "FX_PLAN_BUSY") disarm(`前の注文の並びがまだ途中なので送っていません。${e instanceof ApiError && e.message ? e.message : ""}`);
@@ -415,7 +467,7 @@ export default function FxOrderButtons({ trade, quote, pair, pip, bars, settings
       : !quote ? "いまの値段（リアルタイムの気配）が届いていないので押せません。市場が閉まっている間（週末など）や、gmo-fx のつながりが切れているときはこうなります。"
       : "この口座は段階1なので、新規の注文は出せません（口座の画面で段階2にすると押せます。持っている建玉の決済は下の表から押せます）。"}</p>}
     {lately && !armed && <p role="status" className="fx-order-closed">{jstText(lately.at, false)} {lately.how}（{lately.side === "SELL" ? "買い" : "売り"}の建玉 {lately.size}通貨）</p>}
-    {(armed || done) && <div className="fx-order-strip" role="status">
+    {(armed || done || alarm) && <div className="fx-order-strip" role="status">
       {fresh && <strong role="alert" className="fx-order-fresh">建玉はもうありません（{jstText(lately!.at, false)} {lately!.how}）。これは新規の{sideText(armed!.side)}です</strong>}
       {armed && <span>{armed.plan ? armed.plan.steps.map(s => s.text).join(" → ") : setText(set)}</span>}
       {armed?.got?.stopText && <span className="num">損切り: {armed.got.stopText}</span>}
@@ -433,11 +485,12 @@ export default function FxOrderButtons({ trade, quote, pair, pip, bars, settings
       {armed && !armed.ask && !armed.got?.problem && !armed.problem && <span className="muted">{trade.accounts.length > 0 ? (trade.refusal ? `Service が断ったので（${trade.refusal}）` : "Service 側の注文の入口がまだ無いので") : trade.low.length > 0 ? `GMO の口座（${trade.low[0].name}）が段階1なので（口座の画面で段階2にすると送れます）` : "GMO の口座がまだ登録されていないので"}、送れません（予行）。</span>}
       {armed && ready && <span className="muted">もう一度「{label(armed.side)}」で送ります。反対のボタンか Esc で取り消します。</span>}
       {!armed && done && <span>{done}</span>}
+      {!armed && alarm && <div role="alert" className="fx-order-stopped"><strong>{alarm.head}</strong>{alarm.words}</div>}
     </div>}
     {(trails ?? []).filter(t => t.crossed).map(t => <p key={t.position} role="status" className="fx-trail-call">
       <strong>決済の合図（トレーリング）</strong>: {jstText(t.crossed!.t, false)} の足の終値 {t.crossed!.close.toFixed(pip >= 0.01 ? 3 : 5)} が、{t.side === "BUY" ? "買い" : "売り"}の建玉 {t.position} の線 {t.crossed!.level.toFixed(pip >= 0.01 ? 3 : 5)} を{t.side === "BUY" ? "下回りました" : "上回りました"}。注文は動かしていません。決済するときは、自分で押してください。
     </p>)}
-    {!armed && !done && <p className="muted fx-order-hint">1回目で中身を出し、同じボタンでもう一度押すと注文（反対で取消）。中身は売買設定で決めます。</p>}
+    {!armed && !done && !alarm && <p className="muted fx-order-hint">1回目で中身を出し、同じボタンでもう一度押すと注文（反対で取消）。中身は売買設定で決めます。</p>}
     {editing && <FxOrderSettingsEditor value={set} rule={rule} close={() => setEditing(false)} save={v => { saveSet(v); setEditing(false); }} />}
   </>;
 }
@@ -575,7 +628,7 @@ function Orders({ orders, trade }: { orders: FxOrders; trade: FxTrading }) {
     <h4>今日の注文</h4>
     {orders.plans.length === 0 ? <p className="muted">今日はまだ出していません。</p> : <ul className="fx-order-plans">
       {orders.plans.map(p => <li key={p.plan_id}>
-        <span>{jstText(p.at)} {pairText(p.pair)} {ACTIONS[p.action] ?? p.action}{p.by ? `・${byText(p.by)}` : ""}（{p.state === "DONE" ? "済み" : p.state === "RUNNING" ? "進行中" : "止まった"}）</span>
+        <span>{jstText(p.at)} {pairText(p.pair)} {ACTIONS[p.action] ?? p.action}{p.by ? `・${byText(p.by)}` : ""}（{planWord(p)}）</span>
         <ol>{p.steps.map(s => <li key={s.n} className="num">
           {s.text ?? `${s.kind} ${sideText(s.side)} ${s.size ?? ""}`} — {STEP_STATES[s.state] ?? s.state}
           {s.avg_price ? `・${s.avg_price}` : s.stop_price ? `・逆指値 ${s.stop_price}` : ""}

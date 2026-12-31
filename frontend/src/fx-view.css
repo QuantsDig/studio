@@ -223,3 +223,5 @@
    the fold as the anchor and scrolled the page by the growth (measured 497px of 497px, the chart moved up with it, 2026-12-28). The fold
    itself being left out is not enough: the next thing below it becomes the anchor. With this the page stays where it is. */
 .fx-view { overflow-anchor: none; }
+/* A close that did not go through, said under the buttons in the same box as in the day's orders: on its own line. */
+.fx-order-strip .fx-order-stopped { flex: 1 1 100%; margin: .25rem 0; }
