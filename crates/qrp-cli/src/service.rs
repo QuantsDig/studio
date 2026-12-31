@@ -825,7 +825,11 @@ fn serve(home: &Home, port: &str) -> Result<()> {
         // which would end the Service; the connection is dropped instead.
         let spawned = std::thread::Builder::new().spawn(move || {
             let response = match http::read_request(&mut stream) {
-                Ok(request) => app.handle(&request),
+                Ok(request) => {
+                    // A job of this request that waited for its turn asks whether the peer is still there.
+                    let _peer = http::watch_peer(&stream);
+                    app.handle(&request)
+                }
                 Err(response) => response,
             };
             if let Err(error) = http::write_response(&mut stream, response) {

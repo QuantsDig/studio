@@ -72,7 +72,7 @@ fn symbols(
 ) -> Answer {
     let started = Instant::now();
     // The view is opened in the job's turn (see `features::Previews::run`), not before it.
-    let rows = previews.run(
+    let rows = previews.run_read(
         Priority::Interactive,
         Weight::Light,
         |job| -> Result<Vec<Value>, Response> {
@@ -176,7 +176,7 @@ fn bars(
     })?;
     let (from, to) = range_of(from, to)?;
     let started = Instant::now();
-    let response = previews.run(Priority::Interactive, Weight::Light, |job| -> Answer {
+    let response = previews.run_read(Priority::Interactive, Weight::Light, |job| -> Answer {
         let view = features::open_view(data_root)?;
         let (read, volumes) = view.crypto_bars(
             symbol,
@@ -259,7 +259,7 @@ pub fn shapes(
     let shapes = qrp_qql::fx_shapes::compile(&Value::Object(asked)).map_err(|e| refused(&e))?;
     let started = Instant::now();
     // As heavy as the query it is (every bar of the frame up to the end is read).
-    previews.run(Priority::Interactive, Weight::Heavy, |job| {
+    previews.run_read(Priority::Interactive, Weight::Heavy, |job| {
         let view = features::open_view(data_root)?;
         let result = qrp_qql::fx_shapes::run(&view, &shapes).map(|mut answer| {
             answer["prices"] = json!(SHAPES_PRICES);

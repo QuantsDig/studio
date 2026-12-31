@@ -132,6 +132,73 @@ impl Response {
     }
 }
 
+thread_local! {
+    /// The socket of the request this thread is answering (see [`watch_peer`]).
+    static PEER: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
+}
+
+/// Marks `stream` as the one the request of this thread came on, until the guard is dropped, so that a job that waited for its
+/// turn can ask whether the peer is still there ([`peer_gone`]). The guard must not outlive the stream.
+#[cfg(unix)]
+pub fn watch_peer(stream: &TcpStream) -> PeerGuard {
+    use std::os::fd::AsRawFd;
+    PEER.with(|peer| peer.set(Some(stream.as_raw_fd())));
+    PeerGuard
+}
+
+/// No peer is watched on this platform: a request whose peer went is answered all the same.
+#[cfg(not(unix))]
+pub fn watch_peer(_stream: &TcpStream) -> PeerGuard {
+    PeerGuard
+}
+
+/// See [`watch_peer`].
+pub struct PeerGuard;
+
+impl Drop for PeerGuard {
+    fn drop(&mut self) {
+        PEER.with(|peer| peer.set(None));
+    }
+}
+
+/// Whether the peer of the request this thread is answering has closed or reset the connection (it gave the request up: a screen
+/// that moved on aborted it). Looks without reading or waiting; `false` when no peer is watched, when it cannot be told, and
+/// on a platform without the look. A request is one per connection, so a byte waiting is not a close.
+#[cfg(unix)]
+pub fn peer_gone() -> bool {
+    let Some(fd) = PEER.with(std::cell::Cell::get) else {
+        return false;
+    };
+    let mut byte = 0_u8;
+    // SAFETY: `fd` is the socket of the request this thread is answering, open until the guard of `watch_peer` is dropped;
+    // `byte` is one writable byte; MSG_PEEK leaves what is there in the socket.
+    let read = unsafe {
+        libc::recv(
+            fd,
+            (&raw mut byte).cast(),
+            1,
+            libc::MSG_PEEK | libc::MSG_DONTWAIT,
+        )
+    };
+    match read {
+        0 => true,
+        n if n > 0 => false,
+        _ => matches!(
+            std::io::Error::last_os_error().kind(),
+            ErrorKind::ConnectionReset
+                | ErrorKind::ConnectionAborted
+                | ErrorKind::BrokenPipe
+                | ErrorKind::NotConnected
+                | ErrorKind::TimedOut
+        ),
+    }
+}
+
+#[cfg(not(unix))]
+pub fn peer_gone() -> bool {
+    false
+}
+
 /// Reads one request. `Err` carries the response for a request that could not be read.
 pub fn read_request(stream: &mut TcpStream) -> Result<Request, Response> {
     read_request_within(stream, REQUEST_TIMEOUT)
