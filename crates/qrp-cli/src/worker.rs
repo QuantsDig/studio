@@ -103,15 +103,105 @@ pub fn run_next(queue: &Queue, data_root: &Path, providers: &Providers) -> Resul
         })
     );
     let fetched = outcome.is_ok();
-    queue.finish(task.id, outcome)?;
+    // What was fetched is in the Data Plane whether or not the queue can be written now: the demo's follow-up does not wait for it.
     if fetched && task.source == Source::Jquants {
         crate::demo::finish_after_fetch(data_root);
     }
+    record(queue, task.id, &outcome, FINISH_TRIES, FINISH_WAIT)?;
     Ok(true)
+}
+
+/// How many times, and how far apart, the end of a task is written to the queue before it is given up (a minute or so: the
+/// queue's lock file could not be opened while the process was out of open files, as on 2026-12-31).
+const FINISH_TRIES: u32 = 30;
+#[cfg(not(test))]
+const FINISH_WAIT: Duration = Duration::from_secs(2);
+#[cfg(test)]
+const FINISH_WAIT: Duration = Duration::from_millis(5);
+
+/// Writes the end of the task `id` to the queue, again after `wait` while it cannot be written. A task whose end was not
+/// written stays `RUNNING` (nothing takes it up again until the Service starts anew), so it is not given up at the first error.
+fn record(
+    queue: &Queue,
+    id: u64,
+    outcome: &std::result::Result<(), String>,
+    tries: u32,
+    wait: Duration,
+) -> Result<()> {
+    let mut attempt = 1;
+    loop {
+        match queue.finish(id, outcome.clone()) {
+            Ok(()) => return Ok(()),
+            Err(error) if attempt >= tries => return Err(error),
+            Err(error) => {
+                if attempt == 1 {
+                    eprintln!(
+                        "qrp worker: the end of task {id} is not written, again in {wait:?}: {error}"
+                    );
+                }
+                thread::sleep(wait);
+                attempt += 1;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
+
+    /// The queue cannot be written when a task ends (its lock file cannot be opened, as when the process is out of open files): the
+    /// end is written again, and the task is `COMPLETED`, not left `RUNNING`.
+    #[test]
+    fn the_end_of_a_task_is_written_again_while_the_queue_cannot_be_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = Queue::new(dir.path());
+        queue
+            .enqueue(
+                Source::Jquants,
+                day("2024-01-04"),
+                day("2024-01-04"),
+                Origin::Daily,
+            )
+            .unwrap();
+        let task = queue.claim().unwrap().unwrap();
+        assert_eq!(task.state, State::Running);
+        let lock = queue_lock(dir.path());
+        let aside = lock.with_extension("aside");
+        fs::rename(&lock, &aside).unwrap();
+        fs::create_dir(&lock).unwrap();
+        let restore = {
+            let (lock, aside) = (lock.clone(), aside.clone());
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(60));
+                fs::remove_dir(&lock).unwrap();
+                fs::rename(&aside, &lock).unwrap();
+            })
+        };
+        assert!(record(&queue, task.id, &Ok(()), 200, Duration::from_millis(5)).is_ok());
+        restore.join().unwrap();
+        let tasks = queue.tasks().unwrap();
+        assert_eq!(tasks[0].state, State::Completed);
+        // Given up after the tries: the error is returned (and the task stays as it was).
+        queue
+            .enqueue(
+                Source::Jquants,
+                day("2024-01-05"),
+                day("2024-01-05"),
+                Origin::Daily,
+            )
+            .unwrap();
+        let task = queue.claim().unwrap().unwrap();
+        fs::rename(&lock, &aside).unwrap();
+        fs::create_dir(&lock).unwrap();
+        assert!(record(&queue, task.id, &Ok(()), 3, Duration::from_millis(1)).is_err());
+        fs::remove_dir(&lock).unwrap();
+        fs::rename(&aside, &lock).unwrap();
+        assert_eq!(queue.tasks().unwrap()[1].state, State::Running);
+    }
+
+    fn queue_lock(root: &Path) -> PathBuf {
+        Queue::new(root).lock_path()
+    }
     use std::collections::HashMap;
     use std::fs;
 
