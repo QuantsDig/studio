@@ -2126,6 +2126,29 @@ pub(crate) fn look(desks: &[Looked<'_>], live: &crate::fx_live::FxLive) {
     }
 }
 
+/// The tick of one account, and what it says of its ledger (the lines of the log, and the person's being told, are the caller's):
+/// whether it is to be looked at again. The ledger is the one the tick reads, so that a look that failed for another reason
+/// after it was read is a look that read it.
+pub(super) fn tick_and_say(
+    data_root: &Path,
+    account: &BoundAccount,
+    venue: &dyn Venue,
+    record: Record<'_>,
+    log: &dyn Fn(Value),
+    now: i64,
+) -> bool {
+    super::Found::start();
+    let looked = tick(data_root, account, venue, record, log);
+    let key = format!("auto/{}/{}", data_root.display(), account.account_id);
+    let dir = ledger(data_root, &account.account_id).dir.clone();
+    let (lines, open) = super::ledger_look(&key, super::Found::of(&looked, &dir), now);
+    for line in lines {
+        log(line);
+    }
+    // While the time the ledger could not be read is open, the looks go on: its end is said by a look.
+    looked.unwrap_or(true) || open
+}
+
 /// The look at one data root; whether it is to be looked at again.
 fn look_at(
     data_root: &Path,
@@ -2184,12 +2207,8 @@ fn look_at(
             }
         }
         // A look that failed (the ledger not written or not read, the broker not reached) is made again.
-        let looked = tick(data_root, &account, &venue, &record, &log);
-        let key = format!("auto/{}/{}", data_root.display(), account.account_id);
-        for line in super::ledger_look(&key, &looked, crate::clock::now_millis() as i64) {
-            log(line);
-        }
-        still |= looked.unwrap_or(true);
+        let now = crate::clock::now_millis() as i64;
+        still |= tick_and_say(data_root, &account, &venue, &record, &log, now);
         // No pair, price or size goes out with it.
         if let Some((subject, text)) = told.get() {
             tell(subject, text);

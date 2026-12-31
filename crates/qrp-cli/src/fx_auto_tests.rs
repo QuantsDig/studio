@@ -3184,6 +3184,60 @@ fn no_entry_is_sent_right_after_the_ledger_can_be_read_again_until_the_look_has_
     assert_eq!(entries_sent(&m), 1, "the one entry, once");
 }
 
+/// A look of the worker that reads the ledger and then fails for another reason (the positions cannot be read, with a close
+/// whose result is not known) has read it: the looks at it, as the worker says them, end the time it could not be read after
+/// the time that takes, and not never (a look that found nothing out does not end it).
+#[test]
+fn a_look_that_fails_for_another_reason_after_the_auto_ledger_was_read_is_a_look_that_read_it() {
+    use super::super::tests::unread::{readable, unreadable};
+    let _one = super::super::auto::one_worker();
+    let m = exit_with_no_answer(true);
+    let said = RefCell::new(Vec::<Value>::new());
+    let log = |line: Value| said.borrow_mut().push(line);
+    let states = || -> Vec<String> {
+        said.borrow()
+            .iter()
+            .filter(|l| l["event"] == "fx_ledger_unreadable")
+            .map(|l| l["state"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let record = |_: &str, _: &str| m.record.get();
+    let ledger = ledger(m.desk.dir.path(), "a9");
+    let aside = unreadable(&ledger);
+    m.desk.later(1_000);
+    let look = |m: &Marked| {
+        m.desk.later(30_000);
+        super::super::auto::tick_and_say(
+            m.desk.dir.path(),
+            &m.desk.account,
+            &m.desk.fake,
+            &record,
+            &log,
+            m.desk.fake.now.get(),
+        )
+    };
+    assert!(look(&m));
+    assert_eq!(states(), ["begin"]);
+    readable(&aside);
+    // The positions cannot be read: the look fails (after it read the ledger), at every look.
+    m.desk.fake.positions_fail.set(true);
+    assert!(
+        tick(
+            m.desk.dir.path(),
+            &m.desk.account,
+            &m.desk.fake,
+            &record,
+            &log
+        )
+        .is_err(),
+        "the look fails after the ledger was read"
+    );
+    for _ in 0..12 {
+        assert!(look(&m));
+    }
+    assert_eq!(states(), ["begin", "end"], "it was read at every look");
+}
+
 /// The marks cannot be read: an entry that waited is not written off as UNMARKED for good (a file not read is not a mark taken off).
 #[test]
 fn an_entry_that_waited_is_not_written_off_as_unmarked_while_the_marks_cannot_be_read() {
@@ -3291,8 +3345,8 @@ fn an_exit_that_waited_for_the_ledger_is_sent_once_when_it_can_be_read_again() {
     }
 }
 
-/// The worker's look at a ledger that cannot be read says so in the currency log, once when it begins and once when it ends,
-/// and keeps looking (a look that failed is made again).
+/// The worker's look at a ledger that cannot be read says so in the currency log, once when it begins, and keeps looking (a
+/// look that failed is made again, and so is one while the time it was not read is open).
 #[test]
 fn the_worker_says_in_the_log_when_a_ledger_cannot_be_read_and_when_it_can_again() {
     use super::super::tests::unread::{readable, unreadable};
@@ -3355,6 +3409,9 @@ fn the_worker_says_in_the_log_when_a_ledger_cannot_be_read_and_when_it_can_again
     look(&[desk], &live);
     nudge();
     look(&[desk], &live);
-    assert_eq!(events(), ["begin", "end"]);
+    // Read again, but not for long enough yet for the time it was not read to be over: no end line, and the looks go on (the
+    // end is said by a look, and the worker does not sleep before it; the end itself is in the test of the looks).
+    assert_eq!(events(), ["begin"]);
+    assert!(awake(), "the looks go on while that time is open");
     assert!(told.borrow().is_empty(), "not told for a short time");
 }
