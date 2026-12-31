@@ -752,17 +752,22 @@ fn run_preview(data_root: &Path, previews: &Previews, body: &Value) -> Answer {
         to: day(body, "to")?,
         target: target(body)?,
     };
-    let view = open_view(data_root)?;
-    let result = previews.run(Priority::Interactive, Weight::Heavy, |job| {
-        let result = qrp_feature::preview(&view, &program, &request);
-        log_job(
-            "feature_preview",
-            started,
-            result.as_ref().map_or_else(|e| e.code, |_| "OK"),
-            job,
-        );
-        result
-    });
+    // The view is opened in the job's turn, not before it (see `Previews::run`): a request that waits holds no view.
+    let result = previews.run(
+        Priority::Interactive,
+        Weight::Heavy,
+        |job| -> Result<_, Response> {
+            let view = open_view(data_root)?;
+            let result = qrp_feature::preview(&view, &program, &request);
+            log_job(
+                "feature_preview",
+                started,
+                result.as_ref().map_or_else(|e| e.code, |_| "OK"),
+                job,
+            );
+            Ok(result)
+        },
+    )?;
     let preview = result.map_err(preview_error)?;
     Ok(Response::json(
         200,
@@ -782,17 +787,21 @@ fn run_evidence(data_root: &Path, previews: &Previews, body: &Value) -> Answer {
     let (program, _) = program(data_root, body)?;
     let target = target(body)?;
     let day = day(body, "day")?;
-    let view = open_view(data_root)?;
-    let result = previews.run(Priority::Interactive, Weight::Heavy, |job| {
-        let result = qrp_feature::evidence(&view, &program, &target, day);
-        log_job(
-            "feature_preview_evidence",
-            started,
-            result.as_ref().map_or_else(|e| e.code, |_| "OK"),
-            job,
-        );
-        result
-    });
+    let result = previews.run(
+        Priority::Interactive,
+        Weight::Heavy,
+        |job| -> Result<_, Response> {
+            let view = open_view(data_root)?;
+            let result = qrp_feature::evidence(&view, &program, &target, day);
+            log_job(
+                "feature_preview_evidence",
+                started,
+                result.as_ref().map_or_else(|e| e.code, |_| "OK"),
+                job,
+            );
+            Ok(result)
+        },
+    )?;
     Ok(Response::json(200, &json!(result.map_err(preview_error)?)))
 }
 

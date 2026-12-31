@@ -2629,25 +2629,35 @@ fn fx_day(read: &Read<'_>, day: &str, frame: Option<&str>) -> Answer {
             "fx_day は fx_trial の実行だけで読めます",
         ));
     }
-    let view = features::open_view(read.data_root)?;
     let trial = fx_trial_query(read.data_root, &line["query"]).map_err(failure)?;
     // The trial is run again whole to cut the day out, so it is a heavy job of the scheduler
     // as the run was (AGENTS.md §6): days asked one after another wait their turn.
     let started = Instant::now();
     let out = read
         .previews
-        .run(Priority::Interactive, Weight::Heavy, |job| {
-            let kept = crate::fx_live::KeptTimes::new(read.data_root, trial.pair());
-            let result =
-                qrp_qql::fx_trial::day_with_times(&view, &trial, day, frame, Some(&|t| kept.at(t)));
-            features::log_job(
-                "qql_fx_day",
-                started,
-                result.as_ref().map_or_else(|e| e.code, |_| "OK"),
-                job,
-            );
-            result
-        })
+        .run(
+            Priority::Interactive,
+            Weight::Heavy,
+            |job| -> Result<_, Response> {
+                // Opened in the job's turn, not before it: a request that waits holds no view.
+                let view = features::open_view(read.data_root)?;
+                let kept = crate::fx_live::KeptTimes::new(read.data_root, trial.pair());
+                let result = qrp_qql::fx_trial::day_with_times(
+                    &view,
+                    &trial,
+                    day,
+                    frame,
+                    Some(&|t| kept.at(t)),
+                );
+                features::log_job(
+                    "qql_fx_day",
+                    started,
+                    result.as_ref().map_or_else(|e| e.code, |_| "OK"),
+                    job,
+                );
+                Ok(result)
+            },
+        )?
         .map_err(failure)?;
     Ok(Response::json(200, &out))
 }
