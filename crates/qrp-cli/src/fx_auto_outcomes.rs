@@ -149,7 +149,7 @@ pub(crate) fn read(
     if from >= to {
         return Err(range());
     }
-    let lines = ledger(data_root, &account.account_id).lines();
+    let lines = ledger(data_root, &account.account_id).lines()?;
     let book = Book::of(&lines);
     let (_, fills) = fold(&lines);
     let skips: BTreeMap<&str, &Value> = lines

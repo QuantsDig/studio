@@ -100,8 +100,8 @@ pub(crate) fn read(
         return Err(range());
     }
     let manual = Ledger::new(data_root, &account.account_id);
-    let (pressed, mut fills) = fold(&manual.lines());
-    let (signalled, sent) = fold(&auto::ledger(data_root, &account.account_id).lines());
+    let (pressed, mut fills) = fold(&manual.lines()?);
+    let (signalled, sent) = fold(&auto::ledger(data_root, &account.account_id).lines()?);
     // A fill is in the ledger of the order that made it, and may be noted in the other as
     // one from outside: once here.
     for fill in sent {

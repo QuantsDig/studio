@@ -452,7 +452,7 @@ pub fn put(
                 "この結び付けには、合図から注文を出す印が付いています。先に QuantsDig を動かしている機械の画面で印を外します",
             ));
         }
-        if stops && crate::fx_orders::auto::holds(data_root, pair, id) {
+        if stops && crate::fx_orders::auto::holds(data_root, pair, id)? {
             return Err(Response::error(
                 409,
                 "FX_AUTO_HELD",

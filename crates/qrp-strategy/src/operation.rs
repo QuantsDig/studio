@@ -1084,9 +1084,8 @@ impl OperationStore {
     /// The ledger of a bound operation, oldest first (empty for one without a line yet).
     pub fn ledger(&self, operation_id: &str) -> Result<Vec<LedgerRow>, TradingError> {
         let path = self.dir.join(operation_id).join(LEDGER);
-        if !path.exists() {
-            return Ok(Vec::new());
-        }
+        // Only a file that is not there is an empty ledger (`ndjson::read` says so): `path.exists()` is false for a file that
+        // cannot be looked at (a refused permission) too, and a ledger read as empty is proposed into again.
         ndjson::read(&path).map_err(|_| corrupt(operation_id))
     }
 

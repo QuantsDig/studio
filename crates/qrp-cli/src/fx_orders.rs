@@ -25,7 +25,7 @@
 //!   loss of a day is limited. What an AI may send is not loosened: it keeps the two limits the person's
 //!   orders had ([`AI_SIZE_MAX`], [`AI_LEVERAGE_MAX_WITHOUT_STOP`]), asked at its press.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -389,6 +389,7 @@ impl Ledger {
     fn written(&self, now: i64, mut line: Value) -> Result<(PathBuf, std::fs::File), Response> {
         line["at"] = json!(now);
         std::fs::create_dir_all(&self.dir).map_err(not_written)?;
+        lock(&KEEP).known.insert(self.dir.clone());
         let path = self.dir.join(format!("{}.ndjson", month_of(now)));
         let mut file = std::fs::OpenOptions::new()
             .create(true)
@@ -417,26 +418,49 @@ impl Ledger {
     /// files since is read and parsed (an order with 10,000 lines in the ledger spent 24 ms
     /// of its 54 ms reading them again, as measured 2026-12-08 with made-up lines). What is
     /// returned is what reading every file again returns.
-    fn lines(&self) -> Arc<Vec<Value>> {
-        let months = self.months();
+    ///
+    /// A file that cannot be read is an error, not an absent file and not an empty one: out of open files, a refused
+    /// permission, a directory that cannot be listed. What is not read cannot be told from what is not there, and the orders
+    /// sent, the plans waiting and the orders whose outcome is unknown are all in these lines (2026-12-31: with the ledger
+    /// unread, a second market order went out while the first was unsettled). The only absence that is an empty ledger is the
+    /// directory of a ledger nothing was written to or read from in this process (the first start): once lines were written or
+    /// read here, a directory that is gone is an error too.
+    fn lines(&self) -> Result<Arc<Vec<Value>>, Response> {
+        self.read_lines().map_err(unread)
+    }
+
+    fn read_lines(&self) -> std::io::Result<Arc<Vec<Value>>> {
+        let months = self.months()?;
         let mut keep = lock(&KEEP);
-        match keep.read(&self.dir, &months) {
-            Some(lines) => lines,
-            None => Arc::new(read_whole(&months)),
+        match keep.read(&self.dir, &months)? {
+            Some(lines) => Ok(lines),
+            None => Ok(Arc::new(read_whole(&months)?)),
         }
     }
 
     /// The files of the months, in the order of the months.
-    fn months(&self) -> Vec<PathBuf> {
-        let mut months: Vec<PathBuf> = std::fs::read_dir(&self.dir)
-            .into_iter()
-            .flatten()
-            .filter_map(|entry| Some(entry.ok()?.path()))
-            .filter(|path| path.extension().is_some_and(|e| e == "ndjson"))
-            .collect();
+    fn months(&self) -> std::io::Result<Vec<PathBuf>> {
+        let listing = match std::fs::read_dir(&self.dir) {
+            Ok(listing) => listing,
+            // Never written: no month. Written or read here before: the ledger has been taken away.
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    && !lock(&KEEP).known(&self.dir) =>
+            {
+                return Ok(Vec::new());
+            }
+            Err(error) => return Err(error),
+        };
+        let mut months = Vec::new();
+        for entry in listing {
+            let path = entry?.path();
+            if path.extension().is_some_and(|e| e == "ndjson") {
+                months.push(path);
+            }
+        }
         // "YYYY-MM.ndjson": the names sort as the months do.
         months.sort();
-        months
+        Ok(months)
     }
 }
 
@@ -454,12 +478,12 @@ fn ends_cut(file: &mut std::fs::File) -> std::io::Result<bool> {
 
 /// The lines of the files, each read whole: what the kept lines must equal, and what is
 /// returned when they cannot be kept.
-fn read_whole(months: &[PathBuf]) -> Vec<Value> {
-    months
-        .iter()
-        .filter_map(|month| std::fs::read(month).ok())
-        .flat_map(|bytes| parsed(&bytes))
-        .collect()
+fn read_whole(months: &[PathBuf]) -> std::io::Result<Vec<Value>> {
+    let mut lines = Vec::new();
+    for month in months {
+        lines.extend(parsed(&std::fs::read(month)?));
+    }
+    Ok(lines)
 }
 
 /// The lines that are JSON values, each line by itself: bytes that are not text (a line cut
@@ -485,12 +509,17 @@ const KEPT_SEAM_BYTES: usize = 64;
 static KEEP: Mutex<Keep> = Mutex::new(Keep {
     ledgers: BTreeMap::new(),
     reads: 0,
+    known: BTreeSet::new(),
 });
 
 struct Keep {
     ledgers: BTreeMap<PathBuf, Kept>,
     /// Counts the reads: which ledger was read least lately.
     reads: u64,
+    /// The directories of ledgers that had a line written or read in this process: one of them that cannot be listed is
+    /// unreadable, not a ledger nothing was written to. (Kept apart from `ledgers`, which lets go of a ledger that is too
+    /// large; a few paths a ledger.)
+    known: BTreeSet<PathBuf>,
 }
 
 struct Kept {
@@ -512,21 +541,29 @@ impl KeptMonth {
     /// The lines added to the file since it was read this far, and the file as far as read
     /// now. `None`: the file cannot be read on from here (not there, rewritten, its end not
     /// a whole line), and the ledger is read whole.
-    fn more(&self) -> Option<(Vec<Value>, KeptMonth)> {
+    fn more(&self) -> std::io::Result<Option<(Vec<Value>, KeptMonth)>> {
         use std::io::{Read, Seek, SeekFrom};
-        let mut file = std::fs::File::open(&self.path).ok()?;
-        let at = self.len - self.seam.len() as u64;
-        file.seek(SeekFrom::Start(at)).ok()?;
+        let mut file = std::fs::File::open(&self.path)?;
+        let Some(at) = self.len.checked_sub(self.seam.len() as u64) else {
+            return Ok(None);
+        };
+        file.seek(SeekFrom::Start(at))?;
         let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes).ok()?;
-        let modified = file.metadata().ok()?.modified().ok();
-        let (seam, added) = bytes.split_at_checked(self.seam.len())?;
+        file.read_to_end(&mut bytes)?;
+        let Ok(modified) = file.metadata()?.modified() else {
+            // No modification time on this system: the file cannot be told rewritten, so it is read whole.
+            return Ok(None);
+        };
+        let modified = Some(modified);
+        let Some((seam, added)) = bytes.split_at_checked(self.seam.len()) else {
+            return Ok(None);
+        };
         let rewritten = self.len > 0 && added.is_empty() && modified != self.modified;
         if seam != self.seam || rewritten {
-            return None;
+            return Ok(None);
         }
         if !(added.is_empty() || added.ends_with(b"\n")) {
-            return None;
+            return Ok(None);
         }
         let from = bytes.len().saturating_sub(KEPT_SEAM_BYTES);
         let month = KeptMonth {
@@ -535,7 +572,7 @@ impl KeptMonth {
             modified,
             seam: bytes[from..].to_vec(),
         };
-        Some((parsed(added), month))
+        Ok(Some((parsed(added), month)))
     }
 
     fn new(path: &Path) -> KeptMonth {
@@ -549,10 +586,18 @@ impl KeptMonth {
 }
 
 impl Keep {
+    /// Whether a line was written or read in the ledger of `dir` in this process.
+    fn known(&self, dir: &Path) -> bool {
+        self.known.contains(dir)
+    }
+
     /// The lines of the ledger in `dir`, whose files are `months` now. `None` when they
-    /// cannot be kept (then nothing of this ledger is).
-    fn read(&mut self, dir: &Path, months: &[PathBuf]) -> Option<Arc<Vec<Value>>> {
+    /// cannot be kept (then nothing of this ledger is); an error when a file cannot be read.
+    fn read(&mut self, dir: &Path, months: &[PathBuf]) -> std::io::Result<Option<Arc<Vec<Value>>>> {
         self.reads += 1;
+        if !months.is_empty() {
+            self.known.insert(dir.to_owned());
+        }
         let kept = self.ledgers.remove(dir);
         // The files read before are the first of the files now, or everything is read again.
         let kept = kept.filter(|kept| {
@@ -569,14 +614,14 @@ impl Keep {
         for (at, path) in months.iter().enumerate() {
             let before = kept.months.get(at);
             let read = match before {
-                Some(before) => before.more(),
-                None => KeptMonth::new(path).more(),
+                Some(before) => before.more()?,
+                None => KeptMonth::new(path).more()?,
             };
             let (lines, month) = match read {
                 Some(read) => read,
                 // Read before and no longer as it was: once more, with nothing kept.
                 None if !kept.months.is_empty() => return self.read(dir, months),
-                None => return None,
+                None => return Ok(None),
             };
             // Only the last file read before, and the files after it, may have more.
             if !lines.is_empty() && at + 1 < kept.months.len() {
@@ -597,7 +642,7 @@ impl Keep {
             self.ledgers.insert(dir.to_owned(), kept);
             self.trim();
         }
-        Some(lines)
+        Ok(Some(lines))
     }
 
     fn bytes(&self) -> u64 {
@@ -617,6 +662,26 @@ impl Keep {
             self.ledgers.remove(&oldest);
         }
     }
+}
+
+/// A Service started again, as far as the ledger of `dir` goes: nothing of it is kept and it is not known to have been there
+/// (tests; of one ledger, since the tests run side by side).
+#[cfg(test)]
+pub(crate) fn forgotten(dir: &Path) {
+    let mut keep = lock(&KEEP);
+    keep.ledgers.remove(dir);
+    keep.known.remove(dir);
+}
+
+/// The ledger cannot be read: nothing is decided from it (no order is sent, no plan is judged) until it can.
+pub(crate) fn unread(error: std::io::Error) -> Response {
+    refuse(
+        503,
+        "FX_LEDGER_UNREADABLE",
+        &format!(
+            "為替の注文の記録を読めません。読めるようになるまで、注文も見回りの判断も止めます: {error}"
+        ),
+    )
 }
 
 fn not_written(error: std::io::Error) -> Response {
@@ -678,7 +743,7 @@ impl PlanState {
     /// [`json`](Self::json), and for a plan that is over with its close refused (it is not "stopped", so no words of a
     /// stop come with it) the same words a stopped plan would carry about the stop that was taken off, as `notice`
     /// (the state of the plan is not changed; the screen shows the field as it is).
-    fn json_in(&self, plans: &[PlanState]) -> Value {
+    fn json_in(&self, plans: Option<&[PlanState]>) -> Value {
         let mut plan = self.json();
         let refused = self.steps.iter().any(|s| {
             s["kind"] == "MARKET" && s["position_effect"] == "CLOSE" && s["state"] == "REJECTED"
@@ -1226,7 +1291,7 @@ fn draft(
     let spec = venue.spec()?;
     let terms = terms(&spec);
     let held = positions(venue, account)?;
-    let (plans, _) = fold(&ledger.lines());
+    let (plans, _) = fold(&ledger.lines()?);
     let quote = venue.quote(pair);
     let pip = pip_of(pair);
     let mut checks = vec![
@@ -1508,7 +1573,7 @@ fn draft(
             // closed whole only (what would be left, or a guard put by hand, is not in the
             // signals' ledger, and its exit could not take it off). Its stop is taken off
             // first, as the signals' own exit does.
-            let for_signals = auto::plans_beside(ledger);
+            let for_signals = auto::plans_beside(ledger)?;
             let by_signal = auto::entry_of(&for_signals, id).is_some();
             let whole = action == "close"
                 && field("size")
@@ -1731,7 +1796,10 @@ fn set(
 /// stop or a take-profit: said only then. After a new order that was to have its stop put on the fill, the position
 /// (if the order opened one) has none; after a close that took the stop off first and is not done (or whose stop for
 /// what is left is still unput), the position has none until the person puts one, unless another one still rests on it.
-fn protect_not_put(plans: &[PlanState], plan: &PlanState) -> Option<&'static str> {
+///
+/// `plans` are the plans of the ledger, or `None` when the ledger cannot be read: whether another stop still rests on the
+/// position is then not known, and the words say so (not that none was put, and not that one rests).
+fn protect_not_put(plans: Option<&[PlanState]>, plan: &PlanState) -> Option<&'static str> {
     if !plan.plan["auto"].is_null() {
         return None;
     }
@@ -1759,6 +1827,11 @@ fn protect_not_put(plans: &[PlanState], plan: &PlanState) -> Option<&'static str
     if close_done && !waits("AFTER") {
         return None;
     }
+    let Some(plans) = plans else {
+        return Some(
+            "台帳を読めないので、ほかの損切り・利確が建玉に残っているかは分かりません。外した損切り・利確は付け直していません。",
+        );
+    };
     // What is cancelled by any plan of the ledger (and by this one, as it stands) is not resting any more.
     let gone: Vec<&Value> = plans
         .iter()
@@ -1824,8 +1897,9 @@ fn stop(
     message: &str,
 ) -> Result<(), Response> {
     let mut message = message.to_owned();
-    let (plans, _) = fold(&ledger.lines());
-    if let Some(more) = protect_not_put(&plans, plan) {
+    // The sentence of the stop is told with the ledger as it can be read: unread, it says so (the note is written all the same).
+    let plans = ledger.lines().map(|lines| fold(&lines).0);
+    if let Some(more) = protect_not_put(plans.as_ref().ok().map(Vec::as_slice), plan) {
         // Some words end without a full stop: the sentence added is not run on to them.
         if !message.ends_with(['。', '！', '？']) {
             message.push('。');
@@ -1868,7 +1942,7 @@ fn seen(
     if fills.is_empty() {
         return Ok(());
     }
-    let (_, known) = fold(&ledger.lines());
+    let (_, known) = fold(&ledger.lines()?);
     for fill in fills {
         if !fill["fill_id"].is_null() && !known.iter().any(|f| f["fill_id"] == fill["fill_id"]) {
             ledger.append(now, fill_line(&fill, Some(plan.id())))?;
@@ -2917,11 +2991,11 @@ pub(crate) fn post(
         _ => {}
     }
     let _work = lock(&WORK);
-    let lines = ledger.lines();
+    let lines = ledger.lines()?;
     // Pressed before: what became of it, and nothing is sent again.
     if let Some(known) = fold(&lines).0.into_iter().find(|p| p.id() == id) {
         let (plans, _) = fold(&lines);
-        return Ok(Response::json(200, &known.json_in(&plans)));
+        return Ok(Response::json(200, &known.json_in(Some(&plans))));
     }
     let Some(held) = lock(&DRAFTS)
         .get(id)
@@ -3000,8 +3074,13 @@ pub(crate) fn post(
     };
     wake();
     advance(account, &ledger, venue, &mut plan, now, log)?;
-    let (plans, _) = fold(&ledger.lines());
-    Ok(Response::json(200, &plan.json_in(&plans)))
+    // The order is sent and its steps are written: that the ledger cannot be read now does not make this answer an error
+    // (the press would look as if nothing was sent). What it cannot tell is said so in the plan's `notice`.
+    let plans = ledger.lines().map(|lines| fold(&lines).0);
+    Ok(Response::json(
+        200,
+        &plan.json_in(plans.as_ref().ok().map(Vec::as_slice)),
+    ))
 }
 
 /// Writes a plan's line before its steps are taken. A plan whose first step is an order is
@@ -3027,7 +3106,7 @@ pub(crate) fn tick(
 ) -> Result<bool, Response> {
     let ledger = Ledger::new(data_root, &account.account_id);
     let _work = lock(&WORK);
-    let (mut plans, _) = fold(&ledger.lines());
+    let (mut plans, _) = fold(&ledger.lines()?);
     let mut running = false;
     for plan in plans.iter_mut().filter(|p| p.state() == "RUNNING") {
         advance(account, &ledger, venue, plan, now, log)?;
@@ -3052,7 +3131,7 @@ fn reread(
     venue: &dyn Venue,
     now: i64,
 ) -> Result<(), Response> {
-    let (mut plans, _) = fold(&ledger.lines());
+    let (mut plans, _) = fold(&ledger.lines()?);
     for plan in &mut plans {
         for index in 0..plan.steps.len() {
             let step = plan.steps[index].clone();
@@ -3123,7 +3202,7 @@ fn import_fills(
     let Called::Ok(answer) = venue.call("fills.list", &params_of(account)) else {
         return Ok(());
     };
-    let (plans, fills) = fold(&ledger.lines());
+    let (plans, fills) = fold(&ledger.lines()?);
     for fill in answer["fills"].as_array().into_iter().flatten() {
         if fill["fill_id"].is_null() || fills.iter().any(|f| f["fill_id"] == fill["fill_id"]) {
             continue;
@@ -3155,9 +3234,9 @@ pub(crate) fn orders(
     }
     let day = day.map_or_else(|| day_of(now), str::to_owned);
     let on_day = |line: &Value| line["at"].as_i64().is_some_and(|at| day_of(at) == day);
-    let (plans, fills) = fold(&ledger.lines());
+    let (plans, fills) = fold(&ledger.lines()?);
     // The orders sent for signals, by their ids: said so beside what is not of this ledger.
-    let for_signals = auto::plans_beside(&ledger);
+    let for_signals = auto::plans_beside(&ledger)?;
     let by_signal = |client_id: &Value| {
         for_signals
             .iter()
@@ -3194,7 +3273,7 @@ pub(crate) fn orders(
     Ok(Response::json(
         200,
         &json!({
-            "plans": plans.iter().filter(|p| on_day(&p.plan)).map(|p| p.json_in(&plans)).collect::<Vec<_>>(),
+            "plans": plans.iter().filter(|p| on_day(&p.plan)).map(|p| p.json_in(Some(&plans))).collect::<Vec<_>>(),
             "outside": outside,
             "fills": fills
                 .into_iter()
@@ -3231,8 +3310,8 @@ pub(crate) fn held(
         let _work = lock(&WORK);
         reread(account, &ledger, venue, now)?;
     }
-    let (plans, fills) = fold(&ledger.lines());
-    let for_signals = auto::plans_beside(&ledger);
+    let (plans, fills) = fold(&ledger.lines()?);
+    let for_signals = auto::plans_beside(&ledger)?;
     let opened: Vec<&Value> = fills
         .iter()
         .filter(|f| f["origin"] == "qrp" && f["position_effect"] == "OPEN")

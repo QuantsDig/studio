@@ -934,3 +934,12 @@
 - 測定: 【事実】2026-12-30 に `crates/qrp-cli/src/fx_orders_tests.rs` の `an_ai_keeps_the_size_and_leverage_limits_the_persons_orders_no_longer_have` が、`by` つきの押下が403 `FX_AI_LIMIT` で断られ、同じ構えを `by` なしで押すと通ることを確かめた。端末の中の他のプログラムが `by` を付けずに押す件は【未確認】（試していない）。
 - 出典: live.md §4（手動注文）。
 - 参照する警告: なし。
+
+### R67 為替の注文の台帳は、読めない間は空として扱わず注文も見回りも止める。Service を起動し直した後に消えた台帳は、一度も書かなかった台帳と区別できない
+- 種別: 規約／状態: 現行（2026-12-31）／対象: Live（為替の手動・全自動の台帳 `fx/manual`・`fx/auto`）
+- エンジンの扱い: 台帳の月のファイル・月の一覧が読めない時（開けるファイルの数が尽きた、権限が無い、ファイルでない物がある）は、空の台帳として読まず、503 `FX_LEDGER_UNREADABLE` で止める。新規の押下・構え・見回り・全自動の新規と決済・結び付けの停止の判断は、読めるまで進まず、読めるようになったら台帳の中身（結果が分からない注文を含む）から続ける。台帳のフォルダが無い時は、この Service が一度でもその台帳に書くか読むかしていれば読めない扱い、していなければ（最初の起動）空の台帳。
+- 現実: 保存の形（行・ファイル）は変えていない。「この Service が書くか読んだ台帳」の記憶はメモリだけで、起動し直すと忘れる。
+- 偏りの向き: 【推測】起動し直した後に台帳のフォルダごと消えていると、まだ一度も書かなかった台帳と同じに見え、空として扱われる（フォルダが無いだけでは区別がつかない。保存を足せば区別できるが、この変更では足していない）。読めない間に出た合図は、取り込まずに誤りとして記録に残り、あとから出し直さない（その合図の新規は出ない）。
+- 測定: 【事実】2026-12-31 に `crates/qrp-cli/src/fx_orders_tests.rs` の `a_ledger_that_cannot_be_read_is_an_error_not_an_empty_one`・`no_order_is_sent_or_planned_while_the_ledger_cannot_be_read` と `fx_auto_tests.rs` の `nothing_is_sent_for_a_signal_while_the_ledger_cannot_be_read`・`an_entry_that_waited_is_not_written_off_as_unmarked_while_the_marks_cannot_be_read` が、合成の取引先で、結果が分からない注文がある間に台帳が読めなくなっても送信が増えず、読めるようになったら2件目が出ない事を確かめた。読めない時に空を返す版に戻すと3本落ちる事を確認した。
+- 出典: live.md §4（手動の台帳）・§5（自動の台帳）。
+- 参照する警告: なし。
