@@ -55,12 +55,12 @@ it("opens on the trades written down, as bars of seconds, when the minute bars e
   const behind = await screen.findByText(/取引所の分足は .* までで、いまから3日前です。/);
   const box = behind.closest(".crypto-behind") as HTMLElement;
   await vi.waitFor(() => expect(box).toHaveTextContent("分足の定期の取り込みは OFF です。市場の取引履歴の記録は動いています。"));
-  expect(box).toHaveTextContent("それより後は、この機械が書き留めた市場の取引履歴");
+  expect(box).toHaveTextContent("それより後は、この機械が記録した市場の取引履歴");
   expect(box).toHaveTextContent("取引所の足ではありません");
   expect(within(box).getByRole("link", { name: "分足の取り込みの設定" })).toHaveAttribute("href", "/setup#setup-crypto-follow");
   expect(within(box).getByRole("link", { name: "市場の取引履歴の記録の設定" })).toHaveAttribute("href", "/setup#setup-crypto-ticks");
   // The trades are listed, the newest one told on the closed fold.
-  expect(await screen.findByText(/市場の最新の取引（この機械が受け取った 1 件）・.* 買い 15,000,000/, { selector: "summary" })).toBeInTheDocument();
+  expect(await screen.findByText(/市場の最新の取引（最新の 1 件）・.* 買い 15,000,000/, { selector: "summary" })).toBeInTheDocument();
   // 分足の最後の所を見る: the minute bars of the last of them are read and the seconds are left.
   fireEvent.click(within(box).getByRole("button", { name: "分足の最後の所を見る" }));
   await vi.waitFor(() => expect(asked.some(u => u.startsWith("/api/crypto/bars/BTC_JPY/m1/") && Number(u.split("/").at(-1)) <= lastBar + 2 * MINUTE + 3 * HOUR && Number(u.split("/").at(-1)) > lastBar - 3 * HOUR)).toBe(true), { timeout: 3000 });
@@ -76,7 +76,7 @@ it("shows the last of the minute bars, and says there are no trades to make more
   render(<CryptoView />);
   const behind = await screen.findByText(/取引所の分足は .* までで、いまから3日前です。/);
   const box = behind.closest(".crypto-behind") as HTMLElement;
-  expect(box).toHaveTextContent("この機械に書き留めた市場の取引履歴は、ない（または、この端末からは読めない）ので、それより後の足は出せません。");
+  expect(box).toHaveTextContent("この機械に記録した市場の取引履歴は、ない（または、この端末からは読めない）ので、それより後の足は出せません。");
   expect(within(box).queryByRole("button", { name: "市場の最新の取引から作る秒の足を見る" })).toBeNull();
   await vi.waitFor(() => expect(box).toHaveTextContent("この銘柄は、分足の定期の取り込みの対象に入っていません。"));
   // The minute bars read end at the last one (nothing is asked of the time after it).

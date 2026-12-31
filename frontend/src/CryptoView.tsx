@@ -183,8 +183,9 @@ export const secondBarsNote = (): string => t("cry.secondBarsNote");
 /**
  * What the person does first while no crypto bars are held, by where their providers stand (配る版のペルソナ, 2026-12-22:
  * before the approval the data settings have no 「暗号資産の対象銘柄」 to choose in, and after it 「先に gmo-coin を承認」 stayed).
- * gmo-coin is for a person with a GMOコイン account, as gmo-fx (the user 2026-12-22): its API key and
- * secret go in before the approval, and without them (or refused) it stands at AUTH_REQUIRED.
+ * gmo-coin up to 0.3.x is for a person with a GMOコイン account, as gmo-fx (the user 2026-12-22): its API key and
+ * secret go in before the approval, and without them (or refused) it stands at AUTH_REQUIRED. gmo-coin 0.4.0 declares no `params`
+ * (public market data only): no key is told, only its approval (`free` below).
  * - none: no provider of crypto bars is installed: no approval of a provider that is not there is told.
  * - waiting: one is installed and not approved: the key, the approval, then the symbols (they show in the data settings once approved).
  * - waitingFree: one is installed and not approved, and it has no key to enter: the approval, then the symbols.
@@ -580,7 +581,7 @@ function SymbolChart({ symbol, first, last, follow, closed, onShown }: { symbol:
     {tried.panel}
     <p className="muted fx-view-note">
       {loading ? t("fxv.note.loading") : ""}{cut ? t("cry.note.cut") : ""}
-      {t("fxv.note.last", { at: jstText(last), ago: ago(Date.now() - (last + MINUTE)) })}{t("cry.note.rest")}
+      {t("cry.note.lastFetched", { at: jstText(last), ago: ago(Date.now() - (last + MINUTE)) })}{t("cry.note.rest")}
       {!ticks && ticksAnswered && !behind && tn("cry.note.noTicks", { link: <Link href="/setup#setup-crypto-ticks">{t("cry.link.ticks")}</Link> })}
       {ticks && t("cry.note.ticks", { from: jstText(ticks.first), to: jstText(ticks.last, true, true) })}
     </p>
@@ -722,7 +723,7 @@ function CryptoMini({ symbol, first, last, close, shown, closed, pick }: {
   return <section className="fx-grid-card" aria-label={t("cry.mini.aria", { symbol: symbolText(symbol) })}>
     <button type="button" className="link-button fx-grid-name" onClick={pick} title={t("cry.mini.title", { symbol: symbolText(symbol) })}>
       <strong>{symbolText(symbol)}</strong>
-      <span className="num">{close === undefined ? "—" : Math.round(close).toLocaleString("en-US")}</span>
+      <span className="num" title={t("cry.mini.close")}>{close === undefined ? "—" : Math.round(close).toLocaleString("en-US")}</span>
     </button>
     {error ? <p role="alert" className="fx-view-note">{error}</p>
       : <Candles kept={kept} closed={closed} version={version} side="mid" span={span} pip={1} frame={keptFrame} first={first} end={end} overlay={shown.overlay} compact label={symbolText(symbol)} onDraw={() => {}} />}

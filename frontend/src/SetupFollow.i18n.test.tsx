@@ -118,7 +118,7 @@ it("reads the live-bars, lag-measurement and crypto-trades sections in English",
   const crypto = render(<CryptoTicksPanel />);
   await screen.findByText(/Market trades received since this launch: BTC\/JPY 1,200 trades \(delay avg 74 ms, max 101 ms\)/);
   text = texts(crypto.container);
-  expect(text).toContain("Crypto market trades");
+  expect(text).toContain("Crypto market trade history");
   expect(text).toContain("They are not your own fills.");
   clean(text);
 
