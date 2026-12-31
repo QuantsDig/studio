@@ -11,8 +11,8 @@
 //! (`build_derived_store`); they are not operations either and are not MCP tools.
 
 mod accounts;
-// Only tests that need a process of their own on Unix use it (`open_files`, `home`).
-#[cfg(all(test, unix))]
+// Only tests that need a process of their own use it (`open_files`, `home`, `secret_file`).
+#[cfg(test)]
 mod alone;
 mod api;
 mod autostart;

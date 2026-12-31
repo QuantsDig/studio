@@ -3436,8 +3436,9 @@ mod tests {
             .filter(|d| !holidays.contains(d))
             .collect();
         let keys = tempfile::tempdir().unwrap();
-        crate::sealed::install(std::sync::Arc::new(crate::sealed::FileKeys::new(
-            keys.path(),
+        // The key store is the process's: held to this test, and put back when it ends.
+        let _scope = crate::sealed::scoped(Some(std::sync::Arc::new(
+            crate::sealed::FileKeys::new(keys.path()),
         )));
         for format in [6, 7, 9, 8, 10, 11, 12] {
             let sealed = format % 2 == 0 && format > 6;

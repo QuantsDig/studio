@@ -145,6 +145,18 @@ mod tests {
 
     #[test]
     fn plain_secrets_are_read_and_wrapped_in_place() {
+        // The key store is the whole process's, and this test puts one in and takes it out. A test
+        // beside it that writes a secret and reads it back (`cargo test` runs the tests of a
+        // binary as threads) could see the store go between its write and its read, and then
+        // find its own secret locked (setup::tests, 12-31). A process of its own (旧Issue 1902).
+        crate::alone::run(
+            module_path!(),
+            "plain_secrets_are_read_and_wrapped_in_place",
+            plain_secrets_are_read_and_wrapped,
+        );
+    }
+
+    fn plain_secrets_are_read_and_wrapped() {
         // The key store is the process's: from none, and the only test with one at a time.
         let scope = qrp_data::sealed::scoped(None);
         let dir = tempfile::tempdir().unwrap();
