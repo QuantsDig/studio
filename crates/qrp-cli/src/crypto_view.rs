@@ -70,34 +70,39 @@ fn symbols(
     previews: &Previews,
     follow: Option<&crate::fx_follow::Settings>,
 ) -> Answer {
-    let view = features::open_view(data_root)?;
     let started = Instant::now();
-    let rows = previews.run(Priority::Interactive, Weight::Light, |job| {
-        let rows: Vec<Value> = CRYPTO_SYMBOLS
-            .iter()
-            .map(|symbol| {
-                let mut row = symbol_row(&view, symbol);
-                // Whether the minute bars of the symbol are being taken in, said with its last
-                // one (null where the Service has no such setting).
-                row["follow"] = follow.map_or(Value::Null, |f| f.status_of(symbol));
-                row
-            })
-            .collect();
-        crate::fx_view::fx_log(
-            data_root,
-            features::job_line(
-                "crypto_symbols",
-                started,
-                "OK",
-                job,
-                json!({
-                    "symbols": rows.len(),
-                    "held": rows.iter().filter(|r| !r["held"].is_null()).count(),
-                }),
-            ),
-        );
-        rows
-    });
+    // The view is opened in the job's turn (see `features::Previews::run`), not before it.
+    let rows = previews.run(
+        Priority::Interactive,
+        Weight::Light,
+        |job| -> Result<Vec<Value>, Response> {
+            let view = features::open_view(data_root)?;
+            let rows: Vec<Value> = CRYPTO_SYMBOLS
+                .iter()
+                .map(|symbol| {
+                    let mut row = symbol_row(&view, symbol);
+                    // Whether the minute bars of the symbol are being taken in, said with its last
+                    // one (null where the Service has no such setting).
+                    row["follow"] = follow.map_or(Value::Null, |f| f.status_of(symbol));
+                    row
+                })
+                .collect();
+            crate::fx_view::fx_log(
+                data_root,
+                features::job_line(
+                    "crypto_symbols",
+                    started,
+                    "OK",
+                    job,
+                    json!({
+                        "symbols": rows.len(),
+                        "held": rows.iter().filter(|r| !r["held"].is_null()).count(),
+                    }),
+                ),
+            );
+            Ok(rows)
+        },
+    )?;
     let (first, length) = Market::Crypto.closed_weekly();
     Ok(Response::json(
         200,
@@ -170,9 +175,9 @@ fn bars(
         )
     })?;
     let (from, to) = range_of(from, to)?;
-    let view = features::open_view(data_root)?;
     let started = Instant::now();
-    let response = previews.run(Priority::Interactive, Weight::Light, |job| {
+    let response = previews.run(Priority::Interactive, Weight::Light, |job| -> Answer {
+        let view = features::open_view(data_root)?;
         let (read, volumes) = view.crypto_bars(
             symbol,
             frame,
@@ -222,8 +227,8 @@ fn bars(
                 }),
             ),
         );
-        response
-    });
+        Ok(response)
+    })?;
     Ok(response)
 }
 
@@ -252,10 +257,10 @@ pub fn shapes(
     asked.insert("spread_bps".into(), json!(0));
     let refused = |error: &qrp_qql::QqlError| Response::error(400, error.code, &error.message);
     let shapes = qrp_qql::fx_shapes::compile(&Value::Object(asked)).map_err(|e| refused(&e))?;
-    let view = features::open_view(data_root)?;
     let started = Instant::now();
     // As heavy as the query it is (every bar of the frame up to the end is read).
     previews.run(Priority::Interactive, Weight::Heavy, |job| {
+        let view = features::open_view(data_root)?;
         let result = qrp_qql::fx_shapes::run(&view, &shapes).map(|mut answer| {
             answer["prices"] = json!(SHAPES_PRICES);
             answer

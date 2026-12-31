@@ -420,46 +420,52 @@ fn view_of(data_root: &Path, pair: &str) -> Result<Option<View>, Response> {
 /// minute held (the bars read join those; null when none) (times are UTC milliseconds; a pair with
 /// no bar has `held: null`).
 fn pairs(data_root: &Path, previews: &Previews) -> Answer {
-    let view = features::open_view(data_root)?;
     let started = Instant::now();
-    let rows = previews.run(Priority::Interactive, Weight::Light, |job| {
-        let now = crate::clock::now_millis() as i64;
-        let mut rows: Vec<Value> = FX_REAL_PAIRS
-            .iter()
-            .map(|pair| pair_row(data_root, &view, pair, now))
-            .collect();
-        // The made-up pair, while it is on: read from its own place, marked as invented and
-        // with the name the screens show it by.
-        if crate::fx_synthetic::active(data_root) {
-            let pair = crate::fx_synthetic::PAIR;
-            let mut row = match view_of(data_root, pair) {
-                Ok(Some(view)) => pair_row(data_root, &view, pair, now),
-                _ => json!({"pair": pair, "pip_size": fx_pip_size(pair), "held": null}),
-            };
-            row["synthetic"] = json!(true);
-            row["shown_as"] = json!(crate::fx_synthetic::SHOWN_AS);
-            rows.push(row);
-        }
-        // How far behind each held pair's last minute is (the end of its last minute bar to now).
-        let behind: serde_json::Map<String, Value> = rows
-            .iter()
-            .filter_map(|r| {
-                let t = r["last"]["t"].as_i64()?;
-                Some((r["pair"].as_str()?.to_owned(), json!(now - (t + 60_000))))
-            })
-            .collect();
-        fx_log(
-            data_root,
-            features::job_line(
-                "fx_pairs",
-                started,
-                "OK",
-                job,
-                json!({"pairs": rows.len(), "held": behind.len(), "behind_ms": behind}),
-            ),
-        );
-        rows
-    });
+    // The view is opened in the job's turn, not before it: a view holds a file for each sealed segment of the Data Plane, so
+    // every request that waited with its view open held them all (the Too many open files of 2026-12-31).
+    let rows = previews.run(
+        Priority::Interactive,
+        Weight::Light,
+        |job| -> Result<Vec<Value>, Response> {
+            let view = features::open_view(data_root)?;
+            let now = crate::clock::now_millis() as i64;
+            let mut rows: Vec<Value> = FX_REAL_PAIRS
+                .iter()
+                .map(|pair| pair_row(data_root, &view, pair, now))
+                .collect();
+            // The made-up pair, while it is on: read from its own place, marked as invented and
+            // with the name the screens show it by.
+            if crate::fx_synthetic::active(data_root) {
+                let pair = crate::fx_synthetic::PAIR;
+                let mut row = match view_of(data_root, pair) {
+                    Ok(Some(view)) => pair_row(data_root, &view, pair, now),
+                    _ => json!({"pair": pair, "pip_size": fx_pip_size(pair), "held": null}),
+                };
+                row["synthetic"] = json!(true);
+                row["shown_as"] = json!(crate::fx_synthetic::SHOWN_AS);
+                rows.push(row);
+            }
+            // How far behind each held pair's last minute is (the end of its last minute bar to now).
+            let behind: serde_json::Map<String, Value> = rows
+                .iter()
+                .filter_map(|r| {
+                    let t = r["last"]["t"].as_i64()?;
+                    Some((r["pair"].as_str()?.to_owned(), json!(now - (t + 60_000))))
+                })
+                .collect();
+            fx_log(
+                data_root,
+                features::job_line(
+                    "fx_pairs",
+                    started,
+                    "OK",
+                    job,
+                    json!({"pairs": rows.len(), "held": behind.len(), "behind_ms": behind}),
+                ),
+            );
+            Ok(rows)
+        },
+    )?;
     Ok(Response::json(
         200,
         &json!({"pairs": rows, "max_bars": MAX_BARS, "elapsed_ms": started.elapsed().as_millis() as u64}),
@@ -537,10 +543,11 @@ fn bars(
             "from は to より前にします（to の時刻は含みません）",
         ));
     }
-    let view = view_of(data_root, pair)?.ok_or_else(not_ready)?;
     let started = Instant::now();
-    let now = crate::clock::now_millis() as i64;
-    let response = previews.run(Priority::Interactive, Weight::Light, |job| {
+    let response = previews.run(Priority::Interactive, Weight::Light, |job| -> Answer {
+        let view = view_of(data_root, pair)?.ok_or_else(not_ready)?;
+        // The time is taken with the view, in the job's turn: what passed while it waited is in the answer.
+        let now = crate::clock::now_millis() as i64;
         // After the last minute the view holds, the bars made from the live rates (as the
         // signals are judged, fx_watch.rs): all of them, read from the days' files, not only
         // the newest ones the receiver keeps in memory. Only for a range that reaches them.
@@ -576,8 +583,8 @@ fn bars(
                 "tail_bars": tail.bars.len(), "tail_gaps": tail.gaps, "tail_ms": tail_ms,
             }),
         ));
-        response
-    });
+        Ok(response)
+    })?;
     Ok(response)
 }
 
@@ -645,11 +652,12 @@ pub fn shapes(
     let asked = shapes_asked(&qrp_qql::fx::asset_of(pair), frame, query)?;
     let refused = |error: &qrp_qql::QqlError| Response::error(400, error.code, &error.message);
     let shapes = qrp_qql::fx_shapes::compile(&Value::Object(asked)).map_err(|e| refused(&e))?;
-    let view = view_of(data_root, pair)?.ok_or_else(not_ready)?;
     let started = Instant::now();
-    let now = crate::clock::now_millis() as i64;
     // As heavy as the query it is (every bar of the frame up to the end is read).
     previews.run(Priority::Interactive, Weight::Heavy, |job| {
+        let view = view_of(data_root, pair)?.ok_or_else(not_ready)?;
+        // The time is taken with the view, in the job's turn.
+        let now = crate::clock::now_millis() as i64;
         let (result, offered) = shapes_result(data_root, &view, &shapes, now);
         let response = match &result {
             Ok(answer) => Ok(Response::json(200, answer)),
@@ -1040,5 +1048,112 @@ mod ticker_tests {
             Some(1_795_600_801_500)
         );
         assert_eq!(rfc3339_ms("now"), None);
+    }
+
+    /// 2026-12-31 (Too many open files): a request that waits for its turn holds no view. A view holds files (a sealed Data Plane's
+    /// every segment, so about a thousand each), so what the process holds must follow the jobs that run, not the requests that wait.
+    /// The rooms are taken by two jobs that do not end, thirty bars are asked for, and the files the process holds are counted.
+    #[cfg(unix)]
+    #[test]
+    fn requests_that_wait_for_their_turn_hold_no_view() {
+        crate::alone::run(
+            module_path!(),
+            "requests_that_wait_for_their_turn_hold_no_view",
+            || {
+                use qrp_data::schedule::{Priority, Weight};
+                use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+                use std::sync::{Arc, Barrier};
+                let dir = tempfile::tempdir().unwrap();
+                let root = dir.path().to_path_buf();
+                let plane = qrp_data::DataPlane::new(&root);
+                let mut ingest = plane.ingest().unwrap();
+                let bar = |t: i64| qrp_data::FxBar {
+                    open_time: t * MICROS_PER_MS,
+                    bid: [150.0; 4],
+                    ask: [150.004; 4],
+                };
+                ingest
+                    .add_fx_bars(
+                        "USD_JPY",
+                        &[bar(29_400_000 * 60_000), bar(29_400_001 * 60_000)],
+                    )
+                    .unwrap();
+                ingest.publish().unwrap();
+                let open_files = || std::fs::read_dir("/dev/fd").map_or(0, |d| d.count());
+                let previews = Arc::new(crate::features::Previews::new(
+                    qrp_data::schedule::Scheduler::new(2),
+                ));
+                let release = Arc::new(AtomicBool::new(false));
+                let inside = Arc::new(Barrier::new(3));
+                // The two rooms, taken.
+                let holders: Vec<_> = (0..2)
+                    .map(|_| {
+                        let (previews, release, inside) =
+                            (previews.clone(), release.clone(), inside.clone());
+                        std::thread::spawn(move || {
+                            previews.run(Priority::Interactive, Weight::Light, |_| {
+                                inside.wait();
+                                while !release.load(Ordering::SeqCst) {
+                                    std::thread::sleep(std::time::Duration::from_millis(5));
+                                }
+                            });
+                        })
+                    })
+                    .collect();
+                inside.wait();
+                let base = open_files();
+                let finished = Arc::new(AtomicUsize::new(0));
+                let asked: Vec<_> = (0..30)
+                    .map(|_| {
+                        let (previews, root, finished) =
+                            (previews.clone(), root.clone(), finished.clone());
+                        std::thread::spawn(move || {
+                            let answer = super::bars(
+                                &root,
+                                &previews,
+                                "USD_JPY",
+                                "m1",
+                                "0",
+                                "99999999999999",
+                            );
+                            finished.fetch_add(1, Ordering::SeqCst);
+                            answer.map(|r| r.status).unwrap_or_else(|r| r.status)
+                        })
+                    })
+                    .collect();
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                let waiting = open_files();
+                // A job of the live judgement, the orders' and the signals' priority, comes after the thirty: it is not put behind them.
+                let live = {
+                    let (previews, finished) = (previews.clone(), finished.clone());
+                    std::thread::spawn(move || {
+                        previews.run(Priority::Live, Weight::Light, |_| {
+                            finished.load(Ordering::SeqCst)
+                        })
+                    })
+                };
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                release.store(true, Ordering::SeqCst);
+                for holder in holders {
+                    holder.join().unwrap();
+                }
+                for ask in asked {
+                    assert_eq!(ask.join().unwrap(), 200);
+                }
+                let before_live = live.join().unwrap();
+                println!(
+                    "FDS-OUT base {base} waiting {waiting} finished before the live job {before_live}"
+                );
+                assert!(
+                    before_live <= 3,
+                    "the live job waited for {before_live} of the screen's reads"
+                );
+                // Thirty requests wait: the files held do not grow with them (a view each would be thirty more).
+                assert!(
+                    waiting <= base + 3,
+                    "base {base}, thirty requests waiting: {waiting}"
+                );
+            },
+        );
     }
 }
