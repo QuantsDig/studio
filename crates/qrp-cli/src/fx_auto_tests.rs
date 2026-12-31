@@ -118,6 +118,8 @@ impl Marked {
     fn lines(&self, kind: &str) -> Vec<Value> {
         ledger(self.desk.dir.path(), "a9")
             .lines()
+            .ok()
+            .unwrap()
             .iter()
             .filter(|l| l["kind"] == kind)
             .cloned()
@@ -412,11 +414,11 @@ fn an_entry_whose_stop_the_rate_has_reached_or_whose_take_is_its_limit_is_not_se
         m.call(&mark(), &close);
         assert!(m.desk.fake.placed().is_empty());
         assert_eq!(m.lines("skip")[0]["reason"], reason);
-        assert!(!super::super::auto::holds(
-            m.desk.dir.path(),
-            "USD_JPY",
-            "s47"
-        ));
+        assert!(
+            !super::super::auto::holds(m.desk.dir.path(), "USD_JPY", "s47")
+                .ok()
+                .unwrap()
+        );
     }
     // One just beyond the BID is sent, and the binding then holds something.
     let m = Marked::new();
@@ -426,24 +428,24 @@ fn an_entry_whose_stop_the_rate_has_reached_or_whose_take_is_its_limit_is_not_se
     };
     m.call(&mark(), &beyond);
     assert_eq!(m.desk.fake.placed()[0]["protect"]["stop_price"], "149.998");
-    assert!(super::super::auto::holds(
-        m.desk.dir.path(),
-        "USD_JPY",
-        "s47"
-    ));
-    assert!(!super::super::auto::holds(
-        m.desk.dir.path(),
-        "EUR_USD",
-        "s47"
-    ));
+    assert!(
+        super::super::auto::holds(m.desk.dir.path(), "USD_JPY", "s47")
+            .ok()
+            .unwrap()
+    );
+    assert!(
+        !super::super::auto::holds(m.desk.dir.path(), "EUR_USD", "s47")
+            .ok()
+            .unwrap()
+    );
     // Closed by its exit: nothing is held any more.
     m.desk.later(2 * BAR);
     m.call(&mark(), &signal(false, T0 + 2 * BAR));
-    assert!(!super::super::auto::holds(
-        m.desk.dir.path(),
-        "USD_JPY",
-        "s47"
-    ));
+    assert!(
+        !super::super::auto::holds(m.desk.dir.path(), "USD_JPY", "s47")
+            .ok()
+            .unwrap()
+    );
 }
 
 #[test]
@@ -659,7 +661,7 @@ fn what_was_open_when_the_service_stopped_is_taken_up_from_the_ledger_and_the_br
     assert!(
         m.desk.fake.positions.borrow().is_empty(),
         "{:#?} {:#?}",
-        ledger(m.desk.dir.path(), "a9").lines(),
+        ledger(m.desk.dir.path(), "a9").lines().ok().unwrap(),
         m.log.borrow()
     );
     assert!(!m.look());
@@ -1236,11 +1238,11 @@ fn a_lot_added_is_a_second_entry_of_the_trade_and_a_part_closed_takes_the_oldest
     assert!(m.desk.fake.positions.borrow().is_empty());
     assert!(!m.look());
     assert_eq!(m.events("fx_auto_exit_failed"), 0);
-    assert!(!super::super::auto::holds(
-        m.desk.dir.path(),
-        "USD_JPY",
-        "s47"
-    ));
+    assert!(
+        !super::super::auto::holds(m.desk.dir.path(), "USD_JPY", "s47")
+            .ok()
+            .unwrap()
+    );
 }
 
 #[test]
@@ -1292,7 +1294,11 @@ fn a_made_up_venue_that_started_again_does_not_leave_a_ghost_that_blocks_the_ent
             m.desk.fake.now.get(),
         )
     };
-    let holds = |m: &Marked| super::super::auto::holds(m.desk.dir.path(), "USD_JPY", "s47");
+    let holds = |m: &Marked| {
+        super::super::auto::holds(m.desk.dir.path(), "USD_JPY", "s47")
+            .ok()
+            .unwrap()
+    };
 
     // A resting limit. Before: no look finds it gone, its cancel is never sent and the next
     // entries are left (HELD) for good. After: it is gone, nothing is sent for it, and the
@@ -1424,6 +1430,8 @@ fn opening_the_made_up_place_writes_the_gone_lines_of_its_own_account() {
     let gone = |id: &str| {
         ledger(&place, id)
             .lines()
+            .ok()
+            .unwrap()
             .iter()
             .filter(|l| l["kind"] == "gone")
             .count()
@@ -3065,4 +3073,172 @@ fn what_a_filled_order_filled_is_the_size_ordered_before_the_fills_kept() {
     let mut part = step(json!("0"), json!([]));
     part["state"] = json!("PARTIALLY_FILLED");
     assert_eq!(lot(&part), None);
+}
+
+/// 2026-12-31: while the ledger cannot be read no entry is sent for a signal and nothing is judged from it; the entry
+/// whose result was not known is still the one that stops the next when it can be read again.
+#[test]
+fn nothing_is_sent_for_a_signal_while_the_ledger_cannot_be_read() {
+    use super::super::tests::unread::{readable, unreadable};
+    let _one = super::super::auto::one_worker();
+    let m = Marked::new();
+    // The entry was taken, its record is not shown and the list cannot be read: its result stays unknown.
+    m.desk.fake.list_fails.set(true);
+    m.desk.fake.hide_record.set(true);
+    m.call(&mark(), &signal(true, T0));
+    assert_eq!(entries_sent(&m), 1);
+    m.desk.later(16_000);
+    m.look();
+    let look = |m: &Marked| {
+        tick(
+            m.desk.dir.path(),
+            &m.desk.account,
+            &m.desk.fake,
+            &|_, _| m.record.get(),
+            &|line| m.log.borrow_mut().push(line),
+        )
+    };
+    let called_again = |m: &Marked, decided: i64| {
+        m.bind(Some(&mark()));
+        called(
+            m.desk.dir.path(),
+            &m.desk.account,
+            &m.desk.fake,
+            &mark(),
+            &signal(true, decided),
+            &|_, _| m.record.get(),
+            &|line| m.log.borrow_mut().push(line),
+        )
+    };
+    let ledger = ledger(m.desk.dir.path(), "a9");
+    let aside = unreadable(&ledger);
+    m.desk.later(44_000);
+    let refused = called_again(&m, T0 + 60_000);
+    assert!(
+        matches!(&refused, Err(r) if r.status == 503),
+        "the call is not decided"
+    );
+    assert!(look(&m).is_err(), "a look judges nothing from it");
+    // The process is started again meanwhile.
+    super::super::auto::restarted();
+    super::super::forgotten(&ledger.dir);
+    assert!(look(&m).is_err());
+    assert_eq!(entries_sent(&m), 1, "no second entry");
+    // Readable again: the entry whose result is not known holds the next one back.
+    readable(&aside);
+    m.desk.later(1_000);
+    assert!(called_again(&m, m.desk.fake.now.get()).is_ok());
+    assert_eq!(entries_sent(&m), 1, "never doubled");
+    // Its time ends: written off as not sent, for the entry whose result is not known.
+    m.desk.later(BAR + 1_000);
+    m.look();
+    assert_eq!(entries_sent(&m), 1);
+    assert_eq!(m.lines("skip").last().unwrap()["reason"], "ORDER_UNSETTLED");
+}
+
+/// The marks cannot be read: an entry that waited is not written off as UNMARKED for good (a file not read is not a mark taken off).
+#[test]
+fn an_entry_that_waited_is_not_written_off_as_unmarked_while_the_marks_cannot_be_read() {
+    let _one = super::super::auto::one_worker();
+    let m = Marked::new();
+    m.desk.fake.list_fails.set(true);
+    m.desk.fake.hide_record.set(true);
+    m.call(&mark(), &signal(true, T0));
+    m.desk.later(16_000);
+    m.look();
+    m.desk.later(44_000);
+    m.call(&mark(), &signal(true, T0 + 60_000));
+    assert!(m.lines("skip").is_empty(), "it waits");
+    // The marks file is put aside and a directory stands in its place.
+    let file = m.desk.dir.path().join("fx").join("watch.json");
+    let aside = file.with_extension("aside");
+    std::fs::rename(&file, &aside).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    m.desk.later(1_000);
+    let look = tick(
+        m.desk.dir.path(),
+        &m.desk.account,
+        &m.desk.fake,
+        &|_, _| m.record.get(),
+        &|line| m.log.borrow_mut().push(line),
+    );
+    assert!(look.is_err());
+    assert!(
+        m.lines("skip").iter().all(|s| s["reason"] != "UNMARKED"),
+        "{:#?}",
+        m.lines("skip")
+    );
+    std::fs::remove_dir(&file).unwrap();
+    std::fs::rename(&aside, &file).unwrap();
+    m.desk.later(1_000);
+    m.look();
+    assert!(m.lines("skip").iter().all(|s| s["reason"] != "UNMARKED"));
+    assert_eq!(entries_sent(&m), 1);
+}
+
+/// The ledger cannot be read while an exit waits to be sent: the position is not closed twice nor left (the exit is looked at
+/// again at every look), and what rests at the broker for it (the stop put with the entry) stays. Read three times: for one
+/// look (seconds), for the looks of one bar, and for those of several bars.
+#[test]
+fn an_exit_that_waited_for_the_ledger_is_sent_once_when_it_can_be_read_again() {
+    use super::super::tests::unread::{readable, unreadable};
+    let _one = super::super::auto::one_worker();
+    for (name, looks) in [("seconds", 1), ("one bar", 15), ("several bars", 60)] {
+        let m = one_lot();
+        // What rests at the broker for the position (the entry carried its stop and take-profit): taken before the window.
+        let at_broker = m.desk.fake.orders.borrow().clone();
+        assert!(
+            at_broker
+                .iter()
+                .any(|o| !o["protect"].is_null() || o["order_type"]["kind"] == "STOP"),
+            "{at_broker:#?}"
+        );
+        assert_eq!(m.desk.fake.positions.borrow().len(), 1);
+        // The exit is decided; nobody could read the ledger.
+        m.record.set(Some((false, T0 + BAR)));
+        let ledger = ledger(m.desk.dir.path(), "a9");
+        let aside = unreadable(&ledger);
+        for _ in 0..looks {
+            m.desk.later(if looks == 1 { 5_000 } else { 60_000 });
+            let look = tick(
+                m.desk.dir.path(),
+                &m.desk.account,
+                &m.desk.fake,
+                &|_, _| m.record.get(),
+                &|line| m.log.borrow_mut().push(line),
+            );
+            assert!(look.is_err(), "{name}");
+            assert_eq!(
+                closes_sent(&m),
+                0,
+                "{name}: nothing is sent from an unread ledger"
+            );
+        }
+        assert_eq!(
+            m.desk.fake.positions.borrow().len(),
+            1,
+            "{name}: still held"
+        );
+        assert_eq!(
+            *m.desk.fake.orders.borrow(),
+            at_broker,
+            "{name}: what rests at the broker is not touched"
+        );
+        // Readable again: the first look closes it, once.
+        readable(&aside);
+        m.desk.later(1_000);
+        m.look();
+        assert_eq!(closes_sent(&m), 1, "{name}");
+        assert!(m.desk.fake.positions.borrow().is_empty(), "{name}");
+        // Looks after it, and after the Service started again, send nothing more.
+        for _ in 0..3 {
+            m.desk.later(60_000);
+            m.look();
+        }
+        super::super::auto::restarted();
+        super::super::forgotten(&ledger.dir);
+        m.desk.later(60_000);
+        m.look();
+        assert_eq!(closes_sent(&m), 1, "{name}: never closed twice");
+    }
 }

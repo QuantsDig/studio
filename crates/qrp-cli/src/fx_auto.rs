@@ -396,16 +396,27 @@ fn of_binding(plan: &PlanState, strategy: &str, pair: &str) -> bool {
 
 /// Whether an order sent for the binding still waits or its position is still held, in the
 /// ledger of any account (the mark may have been taken off or moved since).
-pub(crate) fn holds(data_root: &Path, pair: &str, strategy: &str) -> bool {
-    let Ok(accounts) = std::fs::read_dir(data_root.join("fx").join("auto")) else {
-        return false;
+///
+/// A ledger that cannot be read is an error: it is not told that nothing is held (the mark would be let go of while an
+/// order may be waiting or a position held).
+pub(crate) fn holds(data_root: &Path, pair: &str, strategy: &str) -> Result<bool, Response> {
+    let accounts = match std::fs::read_dir(data_root.join("fx").join("auto")) {
+        Ok(accounts) => accounts,
+        // No order was ever sent for a signal here.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(unread(error)),
     };
-    accounts.flatten().any(|account| {
-        let ledger = Ledger::at(account.path(), "a");
-        let book = Book::of(&ledger.lines());
-        book.role("entry")
+    for account in accounts {
+        let ledger = Ledger::at(account.map_err(unread)?.path(), "a");
+        let book = Book::of(&ledger.lines()?);
+        if book
+            .role("entry")
             .any(|p| of_binding(p, strategy, pair) && book.stands(p) != Stands::Over)
-    })
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// For the made-up venue alone (fx_synthetic.rs, 旧番号 1499): its orders and positions are in the
@@ -423,7 +434,11 @@ pub(crate) fn forget_what_the_made_up_venue_lost(
     now: i64,
 ) -> usize {
     let ledger = ledger(data_root, account_id);
-    let book = Book::of(&ledger.lines());
+    // Not read: nothing is said to be gone.
+    let Ok(lines) = ledger.lines() else {
+        return 0;
+    };
+    let book = Book::of(&lines);
     let mut written = 0;
     for entry in book.role("entry") {
         let step = &entry.steps[0];
@@ -444,7 +459,7 @@ pub(crate) fn forget_what_the_made_up_venue_lost(
 
 /// The plans of the ledger of the orders sent for signals, of the account whose ledger of
 /// the orders pressed for by hand is `manual` (none when that one is not under `fx/manual`).
-pub(crate) fn plans_beside(manual: &Ledger) -> Vec<PlanState> {
+pub(crate) fn plans_beside(manual: &Ledger) -> Result<Vec<PlanState>, Response> {
     let auto = manual.dir.file_name().zip(
         manual
             .dir
@@ -452,10 +467,11 @@ pub(crate) fn plans_beside(manual: &Ledger) -> Vec<PlanState> {
             .and_then(Path::parent)
             .map(|fx| fx.join("auto")),
     );
-    auto.map_or_else(Vec::new, |(account, auto)| {
-        let ledger = Ledger::at(auto.join(account), "a");
-        fold(&ledger.lines()).0
-    })
+    let Some((account, auto)) = auto else {
+        return Ok(Vec::new());
+    };
+    let ledger = Ledger::at(auto.join(account), "a");
+    Ok(fold(&ledger.lines()?).0)
 }
 
 /// The entry sent for a signal whose fill opened `position`, among `plans`.
@@ -523,7 +539,7 @@ pub(crate) fn called(
     if signal.entry || call == "part" {
         let (strategy, version) = (&signal.strategy.0, u64::from(signal.strategy.1));
         let id = signal_id(strategy, version, &signal.pair, signal.decided, call);
-        let book = Book::of(&ledger.lines());
+        let book = Book::of(&ledger.lines()?);
         if book.taken.contains(&id) {
             return Ok(());
         }
@@ -876,9 +892,9 @@ fn settle(
     now: i64,
     log: &dyn Fn(Value),
 ) -> Result<(), Response> {
-    let mut book = Book::of(&ledger.lines());
+    let mut book = Book::of(&ledger.lines()?);
     if part_unsettled(account, ledger, venue, &book, now, log)? {
-        book = Book::of(&ledger.lines());
+        book = Book::of(&ledger.lines()?);
     }
     let mut held_now: Option<Vec<Position>> = None;
     for entry in book.role("entry") {
@@ -1788,7 +1804,7 @@ pub(crate) fn released(
 ) -> Result<(), Response> {
     let ledger = ledger(data_root, account_id);
     let _work = lock(&WORK);
-    let book = Book::of(&ledger.lines());
+    let book = Book::of(&ledger.lines()?);
     for plan in book.role("entry") {
         if of_binding(plan, strategy, pair) && book.stands(plan) == Stands::Unsettled {
             let_go(&ledger, plan, "RELEASED_BY_PERSON", now, &|line| {
@@ -1813,7 +1829,7 @@ pub(crate) fn tick(
     let ledger = ledger(data_root, &account.account_id);
     let _work = lock(&WORK);
     let now = venue.now();
-    if !open(&Book::of(&ledger.lines())) {
+    if !open(&Book::of(&ledger.lines()?)) {
         return Ok(false);
     }
     let due = {
@@ -1825,12 +1841,12 @@ pub(crate) fn tick(
         }
         due
     };
-    let (mut plans, _) = fold(&ledger.lines());
+    let (mut plans, _) = fold(&ledger.lines()?);
     if due {
         reread(account, &ledger, venue, now)?;
         // An entry sent with no known result: its record may show later (the broker took it
         // after all), and is taken up then. Asked for as long as it stands.
-        let book = Book::of(&ledger.lines());
+        let book = Book::of(&ledger.lines()?);
         let unsettled = |plan: &PlanState| {
             plan.plan["auto"]["role"] == "entry" && book.stands(plan) == Stands::Unsettled
         };
@@ -1908,7 +1924,7 @@ pub(crate) fn tick(
             }
         }
         // What was found of the entries that no longer stand unsettled is not kept.
-        let book = Book::of(&ledger.lines());
+        let book = Book::of(&ledger.lines()?);
         let prefix = format!("{}/", account.account_id);
         let standing: std::collections::BTreeSet<String> = book
             .role("entry")
@@ -1916,7 +1932,7 @@ pub(crate) fn tick(
             .map(|p| appeared_key(&account.account_id, p))
             .collect();
         lock(&APPEARED).retain(|key, _| !key.starts_with(&prefix) || standing.contains(key));
-        plans = fold(&ledger.lines()).0;
+        plans = fold(&ledger.lines()?).0;
     }
     for plan in plans.iter_mut().filter(|p| p.state() == "RUNNING") {
         advance(account, &ledger, venue, plan, now, log)?;
@@ -1931,13 +1947,17 @@ pub(crate) fn tick(
         }
     }
     // The entries that waited, each against the ledger as the one before left it.
-    let waiting: Vec<Value> = Book::of(&ledger.lines()).waiting;
+    let waiting: Vec<Value> = Book::of(&ledger.lines()?).waiting;
     // The marks as they are now: an entry that waited is not sent once its mark is off.
-    let watch = (!waiting.is_empty())
-        .then(|| crate::fx_watch::read_watch(data_root).ok())
-        .flatten();
+    // A mark file that cannot be read is an error: it is not "no mark" (the entries that waited would be written off as
+    // UNMARKED, for good, for a file that was only not read).
+    let watch = if waiting.is_empty() {
+        None
+    } else {
+        Some(crate::fx_watch::read_watch(data_root)?)
+    };
     for signal in &waiting {
-        let book = Book::of(&ledger.lines());
+        let book = Book::of(&ledger.lines()?);
         let marked = watch.as_ref().is_some_and(|watch| {
             watch
                 .pairs
@@ -1954,7 +1974,7 @@ pub(crate) fn tick(
         attempt(account, &ledger, venue, &book, (signal, marked), now, log)?;
     }
     settle(account, &ledger, venue, record, venue.now(), log)?;
-    Ok(open(&Book::of(&ledger.lines())))
+    Ok(open(&Book::of(&ledger.lines()?)))
 }
 
 /// When the resting orders of each ledger were last read again, since the Service started.
@@ -2196,7 +2216,7 @@ pub(crate) fn read(
     day: Option<&str>,
     now: i64,
 ) -> Answer {
-    let lines = ledger(data_root, &account.account_id).lines();
+    let lines = ledger(data_root, &account.account_id).lines()?;
     let book = Book::of(&lines);
     let day = day.map_or_else(|| day_of(now), str::to_owned);
     let on_day = |line: &Value| line["at"].as_i64().is_some_and(|at| day_of(at) == day);
