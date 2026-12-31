@@ -220,6 +220,14 @@ impl Home {
         self.pointer(CURRENT)?.ok_or_else(|| self.not_installed())
     }
 
+    /// The error for a folder that has no `run` directory, when the command only looks for a Service.
+    fn no_home_here(&self) -> Error {
+        Error::Op(format!(
+            "no QuantsDig home found in {} (no run folder in it). QUANTSDIG_HOME names the home to use; when it is not set, the home is `.qrp-rs` in your user folder. Set it to the home of the running Service (for the Windows desktop app, see step 6 of the provider guide)",
+            self.root.display()
+        ))
+    }
+
     /// The error of an operation that needs an installed home, said the same everywhere.
     fn not_installed(&self) -> Error {
         Error::Op(format!(
@@ -260,7 +268,13 @@ impl Home {
     }
 
     /// Whether a Service process holds `run/service.lock`.
+    /// A folder with no `run` directory is not a home a Service has ever run in (the Service makes the
+    /// layout when it starts): that is said as such, with what to check, not as a lock file that
+    /// cannot be opened. It is most often `QUANTSDIG_HOME` left unset or pointing at another folder.
     pub fn service_running(&self) -> Result<bool> {
+        if !self.root.join("run").is_dir() {
+            return Err(self.no_home_here());
+        }
         let file = self.service_lock()?;
         match file.try_lock() {
             Ok(()) => Ok(false),
@@ -557,6 +571,27 @@ mod tests {
     use std::thread;
 
     use super::*;
+
+    /// A folder with no `run` directory (`QUANTSDIG_HOME` unset or pointing elsewhere) is said to be no
+    /// home, with the variable to check, and the folder is left as it was; a home is probed as before.
+    #[test]
+    fn looking_for_a_service_in_a_folder_that_is_no_home_says_what_to_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().to_path_buf());
+        let said = home.running_service().err().unwrap().to_string();
+        assert!(
+            said.contains("no QuantsDig home found in") && said.contains("QUANTSDIG_HOME"),
+            "{said}"
+        );
+        assert!(
+            !said.contains("open "),
+            "the message is not a lock file that cannot be opened: {said}"
+        );
+        assert!(!dir.path().join("run").exists(), "looking made nothing");
+        home.create_layout().unwrap();
+        assert!(!home.service_running().unwrap());
+        assert!(home.running_service().unwrap().is_none());
+    }
 
     /// A release that cannot be deleted (on Windows, files a Service that has just ended still
     /// holds) is given back and left; the others are deleted and the ones pointed at stay.

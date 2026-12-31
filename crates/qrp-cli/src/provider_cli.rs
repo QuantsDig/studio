@@ -11,7 +11,14 @@ use serde_json::{Value, json};
 use crate::error::{Error, Result};
 use crate::explore::service_json;
 
-pub const USAGE: &str = "usage: quantsdig provider status [<name>] | doctor <name> | install <name> --yes | start <name> --yes | stop <name> | history <name> [<market> <dataset> <symbol> [--from <instant>] [--to <instant>] [--yes [--terms-ok]]] | data <name> [<dataset> [--period-from <period>] [--period-to <period>] [--yes [--terms-ok]]]";
+/// What follows `quantsdig provider` in the usage and in `quantsdig help` (one text for both, so that a verb added here is in the help).
+macro_rules! synopsis {
+    () => {
+        "status [<name>] | doctor <name> | install <name> --yes | start <name> --yes | stop <name> | history <name> [<market> <dataset> <symbol> [--from <instant>] [--to <instant>] [--yes [--terms-ok]]] | data <name> [<dataset> [--period-from <period>] [--period-to <period>] [--yes [--terms-ok]]]"
+    };
+}
+pub const SYNOPSIS: &str = synopsis!();
+pub const USAGE: &str = concat!("usage: quantsdig provider ", synopsis!());
 
 pub fn run(args: &[&str], out: &mut dyn Write) -> Result<()> {
     let say = |e: std::io::Error| Error::Io("write".into(), e);

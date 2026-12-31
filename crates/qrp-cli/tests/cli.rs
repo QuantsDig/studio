@@ -468,6 +468,12 @@ fn help_says_what_each_operation_does() {
             help.contains("\n  autostart <on | off | status>\n      "),
             "{help}"
         );
+        // The provider commands that take a series in are in the help, not only in the usage of a wrong call.
+        assert!(
+            help.contains("| history <name> ")
+                && help.contains("| data <name> [<dataset> [--period-from <period>]"),
+            "{help}"
+        );
         assert!(
             help.contains("\n  provider status [<name>] | doctor <name>"),
             "{help}"

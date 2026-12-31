@@ -102,4 +102,4 @@ python .\pit_check.py --provider '"C:\Program Files\My Provider\provider.exe" --
 
 - QuantsDig の取り込みに、取り込みの時刻を渡す入口はありません。`fetched_at` は本当の今になるため、2026年3月の物語を QuantsDig の本体でそのまま再現することはできません。この見本の `story_check.py` は、読める時刻の決まりを小さく写した物で、本体の通しではありません。
 - 取り込んだ系列を読む口と日次の取り込みは、本体のソースにあります(2026-12-26)。問い合わせからは QQL の `series_catalog`・`series_rows`（本体のソースの [docs/spec/qql.md](../../docs/spec/qql.md) §2.13）、Strategy のスクリプトからは `import alt <relation> max_age … as <別名>`（本体のソースの [docs/spec/dsl.md](../../docs/spec/dsl.md) §3「別置きの系列」）で読みます。ただし `import alt` は、配る版では塞いである間があります。`GET /api/health` の `shut` に `alt-series` が出ている版では、書くと断られます（本体のソースの [docs/spec/runtime.md](../../docs/spec/runtime.md) §1.11）。日次の自動の取り込みは、home 直下の file `provider-data-follow` に本人が書いたデータセットだけで、file が無ければ何も自動で取りません（本体のソースの [docs/spec/data.md](../../docs/spec/data.md) 4.23）。画面からオンにする口は、まだありません。
-- 取り込みは、`quantsdig provider data` か `POST /api/providers/{名前}/data` で人が手でも行えます。
+- 取り込みは、`quantsdig provider data` か `POST /api/providers/{名前}/data` で人が手でも行えます。Windows のアプリ版は、`quantsdig` とだけ打っても見つからないので、フルパスで呼びます([手引き](../../docs/provider-guide/README.md)の手順 6)。
