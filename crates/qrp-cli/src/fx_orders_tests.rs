@@ -5243,6 +5243,163 @@ mod made {
         assert_eq!(desk.arm(stop).0, 200, "marked: not counted");
     }
 
+    fn outside_oco(position: &str) -> Value {
+        json!({"client_id": "outside-1", "instrument": {"market": "FX", "symbol": "USD_JPY"},
+            "side": "BUY", "quantity": "100", "order_type": {"kind": "OCO", "stop_price": "150.5", "limit_price": "149.5"},
+            "position_effect": "CLOSE", "close": {"positions": [{"id": position, "quantity": "100"}]},
+            "state": "PENDING", "filled_quantity": "0"})
+    }
+
+    /// A position that is not in the ledger and has no stop in it is said not to be known to have none (`stop_known: false`), with
+    /// how many closing orders rest at the broker for it; the fields that were there mean what they meant.
+    #[test]
+    fn a_position_outside_the_ledger_says_that_its_stop_is_not_known() {
+        let desk = Desk::new();
+        desk.fake.holds("p9", "USD_JPY", "SELL", "100", "150.000");
+        let row = || desk.held()["positions"][0].clone();
+        let before = row();
+        assert_eq!(before["origin"], "outside");
+        assert!(before["protect"].is_null());
+        assert_eq!(before["stop_known"], json!(false));
+        assert_eq!(before["closing_orders_at_broker"], json!(0), "read: none");
+        // An order at the broker that the ledger does not know (read again after the kept list is old).
+        desk.fake.orders.borrow_mut().push(outside_oco("p9"));
+        desk.later(ORDERS_KEPT_MS + 1);
+        let after = row();
+        assert!(
+            after["protect"].is_null(),
+            "the field still means the ledger's"
+        );
+        assert_eq!(after["stop_known"], json!(false));
+        assert_eq!(after["closing_orders_at_broker"], json!(1));
+        // An order named for another position is not counted.
+        desk.fake.orders.borrow_mut()[0] = outside_oco("p1");
+        desk.later(ORDERS_KEPT_MS + 1);
+        assert_eq!(row()["closing_orders_at_broker"], json!(0));
+    }
+
+    /// A position the ledger knows a stop of, or that this program opened, says its stop is known, and no orders are read for it.
+    #[test]
+    fn a_position_with_a_stop_in_the_ledger_or_opened_by_it_says_the_stop_is_known_and_reads_no_orders()
+     {
+        let desk = Desk::new();
+        desk.fake.holds("p9", "USD_JPY", "SELL", "100", "150.000");
+        let (_, plan) = desk.arm(protect("p9"));
+        assert_eq!(desk.press(&plan).1["state"], "DONE");
+        let whole_lists = || {
+            desk.fake
+                .calls
+                .borrow()
+                .iter()
+                .filter(|(m, p)| m == "orders.list" && p["client_id"].is_null())
+                .count()
+        };
+        let listed = whole_lists();
+        let rows = desk.held()["positions"].clone();
+        assert_eq!(
+            whole_lists(),
+            listed,
+            "no list of all the orders read for it"
+        );
+        assert_eq!(rows[0]["origin"], "outside");
+        assert_eq!(rows[0]["protect"]["covered"], json!(true));
+        assert_eq!(rows[0]["stop_known"], json!(true));
+        assert!(rows[0]["closing_orders_at_broker"].is_null());
+        // Opened by this program, with none: the ledger knows it has none.
+        let desk = Desk::new();
+        let (_, open) = desk.arm(buy(None));
+        assert_eq!(desk.press(&open).1["state"], "DONE");
+        let rows = desk.held()["positions"].clone();
+        let mine = rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["origin"] == "qrp")
+            .unwrap();
+        assert_eq!(mine["stop_known"], json!(true));
+        assert!(mine["protect"].is_null());
+        assert!(mine["closing_orders_at_broker"].is_null());
+    }
+
+    /// The broker's orders are read once for the answer however many positions and however often it is asked for (kept for a few
+    /// seconds), read again when old or when something was pressed; when they cannot be read the count is null (not 0).
+    #[test]
+    fn the_orders_read_for_the_answer_about_positions_are_kept_a_few_seconds() {
+        let desk = Desk::new();
+        desk.fake.holds("p1", "USD_JPY", "SELL", "100", "150.000");
+        desk.fake.holds("p2", "USD_JPY", "SELL", "100", "150.000");
+        let lists = || {
+            desk.fake
+                .calls
+                .borrow()
+                .iter()
+                .filter(|(m, p)| m == "orders.list" && p["client_id"].is_null())
+                .count()
+        };
+        for _ in 0..3 {
+            desk.held();
+        }
+        assert_eq!(lists(), 1, "once for two positions and three answers");
+        desk.later(ORDERS_KEPT_MS - 1_000);
+        desk.held();
+        assert_eq!(lists(), 1);
+        desk.later(2_000);
+        desk.held();
+        assert_eq!(lists(), 2, "old: read again");
+        // A press drops what is kept.
+        let (_, plan) = desk.arm(json!({"pair": "USD_JPY", "action": "protect", "position": "p1", "stop_price": "150.4"}));
+        assert_eq!(desk.press(&plan).1["state"], "DONE");
+        let rows = desk.held()["positions"].clone();
+        assert_eq!(rows[1]["closing_orders_at_broker"], json!(0));
+        // Unreadable: null, and the answer is still given.
+        desk.later(ORDERS_KEPT_MS + 1);
+        desk.fake.list_fails.set(true);
+        let rows = desk.held()["positions"].clone();
+        assert_eq!(rows[1]["stop_known"], json!(false));
+        assert!(rows[1]["closing_orders_at_broker"].is_null());
+    }
+
+    /// What is kept is bounded: what is old is dropped when something is kept, and counts that would take more than the bound are
+    /// not kept (the orders are then read at each answer, and the answer is the same).
+    #[test]
+    fn the_kept_counts_drop_what_is_old_and_are_held_to_a_bound() {
+        let desk = Desk::new();
+        desk.fake.holds("p1", "USD_JPY", "SELL", "100", "150.000");
+        let old = (PathBuf::from("/nowhere/old"), "a0".to_owned());
+        lock(&KEPT_ORDERS).insert(
+            old.clone(),
+            (desk.fake.now.get() - ORDERS_KEPT_MS - 1, None),
+        );
+        let mine = (
+            desk.dir.path().to_path_buf(),
+            desk.account.account_id.clone(),
+        );
+        assert_eq!(
+            desk.held()["positions"][0]["closing_orders_at_broker"],
+            json!(0)
+        );
+        assert!(
+            !lock(&KEPT_ORDERS).contains_key(&old),
+            "the old one is dropped"
+        );
+        assert!(lock(&KEPT_ORDERS).contains_key(&mine));
+        assert!(kept_bytes(&lock(&KEPT_ORDERS)) <= ORDERS_KEPT_BYTES);
+        // Positions enough to take more than the bound: not kept, and the answers are the same.
+        let big = Desk::new();
+        for n in 0..3_000 {
+            big.fake
+                .holds(&format!("p{n:05}"), "USD_JPY", "SELL", "1", "150.000");
+        }
+        let rows = big.held()["positions"].clone();
+        assert_eq!(rows.as_array().unwrap().len(), 3_000);
+        assert_eq!(rows[0]["closing_orders_at_broker"], json!(0));
+        let key = (big.dir.path().to_path_buf(), big.account.account_id.clone());
+        assert!(
+            !lock(&KEPT_ORDERS).contains_key(&key),
+            "over the bound: not kept"
+        );
+    }
+
     /// The confirmation of the restart tells how many stops of filled entries rest (they are not among the orders), and what the
     /// person has to say back (`accept_open`) is the same as before.
     #[test]
