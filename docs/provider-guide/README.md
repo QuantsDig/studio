@@ -126,7 +126,7 @@ QuantsDig（Service）  ⇄  プロバイダー（あなたのプログラム）
    quantsdig provider data <名前> <dataset の id> --yes
    ```
    1行目は、提供元が宣言した dataset の一覧（取り込み先の名前 `<名前>.<dataset の id>.v<schema_version>` と欄。QuantsDig が使わない宣言なら、その理由）です。2行目は、取り込みの計画だけを出します（提供元には何も頼まず、何も保存しません。保存の条件、取り込み済みの行数など）。3行目が実際の取り込みで、終わると「取り込んだ: 取り込み先 要求 N 回 足した行 N 同じ値で足さなかった行 N 公表時刻が無く読まない行 N」と出ます。最後の数が、上の「手元のファイル」で言う、時点を指定した読みに出ない行です。`--yes` は、計画を見たあとにだけ付けます。`terms.storable` が `CONDITIONAL` の dataset は、条件を読んだあとで `--terms-ok` も付けます。期間を決めて読み直すなら `--period-from`・`--period-to` を付けます。API は `POST /api/providers/<名前>/data` で、同じ検査を通ります。
-   - **Windows のアプリ版は、`quantsdig` とだけ打っても見つかりません**(インストーラは PATH に足しません)。アプリを開いたまま(アプリが Service を動かしています)、PowerShell に次をそのまま貼ります。その窓だけ `QUANTSDIG_HOME` をアプリの home に合わせ、フルパスで呼びます。コマンドは、home の中の Service の記録から接続先の port を探すので、home が違うと「QuantsDig の home が見つかりません」と出ます。最後の行は、取り込み元の状態を出すだけです。
+   - **Windows のアプリ版は、`quantsdig` とだけ打っても見つかりません**(インストーラは PATH に足しません)。アプリを開いたまま(アプリが Service を動かしています)、PowerShell に次をそのまま貼ります。その窓だけ `QUANTSDIG_HOME` をアプリの home に合わせ、フルパスで呼びます。コマンドは、home の中の Service の記録から接続先の port を探すので、home が違うと「QuantsDig の home が見つかりません」と出ます。`stop`・`start`・`status` など、ほかのコマンドも同じです。環境変数を足さずに打つと `not installed` などと出て、アプリの Service は止まりません(`stop` が「動いていない」と答えるときも、見た home の場所を一緒に出します)。アプリの Service を止めるには、通知領域のアイコンのメニューの「終了」を使うか、この窓で `QUANTSDIG_HOME` を合わせてから `stop` を打ちます。アプリの home とは別の home が増えるので、`quantsdig install` は打たないでください。最後の行は、取り込み元の状態を出すだけです。
      ```
      $app = "$env:LOCALAPPDATA\io.github.quantsdig.studio"
      $mark = "$app\home-in-place"

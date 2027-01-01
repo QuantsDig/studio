@@ -222,18 +222,49 @@ impl Home {
 
     /// The error for a folder that has no `run` directory, when the command only looks for a Service.
     fn no_home_here(&self) -> Error {
+        let app = match self.app_home_elsewhere() {
+            Some(app) => format!(
+                " The desktop app's home is {}: set QUANTSDIG_HOME to it for this command, and to stop the app's Service choose 終了 (quit) in the app's tray menu.",
+                app.display()
+            ),
+            None => String::new(),
+        };
         Error::Op(format!(
-            "no QuantsDig home found in {} (no run folder in it). QUANTSDIG_HOME names the home to use; when it is not set, the home is `.qrp-rs` in your user folder. Set it to the home of the running Service (for the Windows desktop app, see step 6 of the provider guide)",
+            "no QuantsDig home found in {} (no run folder in it). QUANTSDIG_HOME names the home to use; when it is not set, the home is `.qrp-rs` in your user folder. Set it to the home of the running Service (for the Windows desktop app, see step 6 of the provider guide).{app}",
             self.root.display()
         ))
     }
 
     /// The error of an operation that needs an installed home, said the same everywhere.
+    ///
+    /// When the desktop app has a home that is not this one, the folder looked in is the wrong one
+    /// (`QUANTSDIG_HOME` is not set in this shell, and the app gives it only to what it starts), and
+    /// `quantsdig install` here would make a second home: the message says so instead of offering it.
     fn not_installed(&self) -> Error {
-        Error::Op(format!(
-            "not installed in {} (run `quantsdig install <dist-dir>`)",
-            self.root.display()
-        ))
+        Error::Op(match self.app_home_elsewhere() {
+            Some(app) => format!(
+                "not installed in {root}: that is not the desktop app's home, which is {app}. Set QUANTSDIG_HOME to it for this command (step 6 of the provider guide has the PowerShell lines to paste); do not run `quantsdig install <dist-dir>` here, it would make a second home. To stop the app's Service, choose 終了 (quit) in the app's tray menu (the notification area).",
+                root = self.root.display(),
+                app = app.display()
+            ),
+            None => format!(
+                "not installed in {} (run `quantsdig install <dist-dir>`; if a Service already runs from another home, such as the desktop app's, set QUANTSDIG_HOME to that home instead and do not install a second one)",
+                self.root.display()
+            ),
+        })
+    }
+
+    /// The home of the desktop app, when it has one and it is not this home: what a shell without
+    /// `QUANTSDIG_HOME` is most often missing. Only said, never used: no command works in it unless
+    /// `QUANTSDIG_HOME` names it. Read from the local app data folder (`LOCALAPPDATA`, set on Windows).
+    pub fn app_home_elsewhere(&self) -> Option<PathBuf> {
+        let local = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty())?;
+        let app = app_home_in(Path::new(&local))?;
+        let same = match (fs::canonicalize(&app), fs::canonicalize(&self.root)) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => app == self.root,
+        };
+        (!same).then_some(app)
     }
 
     /// Points `name` at `build_id` by an atomic rename, or removes the pointer for `None`.
@@ -564,6 +595,30 @@ pub(crate) fn copy_dir(from: &Path, to: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// The name of the desktop app's folder in the local app data folder (its identifier).
+const APP_FOLDER: &str = "io.github.quantsdig.studio";
+
+/// What the app writes in its own folder when its home is in a folder of an earlier name: that
+/// folder's name (`desktop/src-tauri/src/home.rs`, `RECORD`).
+const APP_HOME_RECORD: &str = "home-in-place";
+
+/// The desktop app's home under the local app data folder `local`: its own `home`, or, when it has
+/// none, the `home` of the folder its record names (only a name of the shape `io.github.…`, in
+/// `local`, is followed). `None` when the app has none.
+pub fn app_home_in(local: &Path) -> Option<PathBuf> {
+    let own = local.join(APP_FOLDER);
+    let here = own.join("home");
+    if here.exists() {
+        return Some(here);
+    }
+    let text = fs::read_to_string(own.join(APP_HOME_RECORD)).ok()?;
+    let name = text.trim();
+    let plain =
+        name.starts_with("io.github.") && !name.contains(['/', '\\', ':']) && !name.contains("..");
+    let home = local.join(name).join("home");
+    (plain && home.is_dir()).then_some(home)
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -571,6 +626,37 @@ mod tests {
     use std::thread;
 
     use super::*;
+
+    /// The desktop app's home is its own `home`, or the `home` of the folder its record names when it has
+    /// none; a record that names anything but a sibling folder `io.github.…` is not followed.
+    #[test]
+    fn the_desktop_apps_home_is_found_as_the_app_chooses_it() {
+        // One level down, so that a name with `..` in it stays inside the temporary folder.
+        let root = tempfile::tempdir().unwrap();
+        let local = root.path().join("local");
+        let local = local.as_path();
+        fs::create_dir_all(local).unwrap();
+        assert_eq!(app_home_in(local), None);
+        let own = local.join(APP_FOLDER);
+        fs::create_dir_all(&own).unwrap();
+        fs::write(own.join(APP_HOME_RECORD), "io.github.someone.quantsdig").unwrap();
+        // The record names a folder with no home: none.
+        assert_eq!(app_home_in(local), None);
+        let earlier = local.join("io.github.someone.quantsdig").join("home");
+        fs::create_dir_all(&earlier).unwrap();
+        assert_eq!(app_home_in(local), Some(earlier));
+        // A home of its own is the one, whatever the record says.
+        let here = own.join("home");
+        fs::create_dir_all(&here).unwrap();
+        assert_eq!(app_home_in(local), Some(here));
+        // A record that is not the name of a folder beside it is not followed.
+        fs::remove_dir_all(own.join("home")).unwrap();
+        for name in ["../x", "other", "io.github.a/../../x", "io.github.a\\..\\x"] {
+            fs::write(own.join(APP_HOME_RECORD), name).unwrap();
+            fs::create_dir_all(local.join(name).join("home")).ok();
+            assert_eq!(app_home_in(local), None, "{name}");
+        }
+    }
 
     /// A folder with no `run` directory (`QUANTSDIG_HOME` unset or pointing elsewhere) is said to be no
     /// home, with the variable to check, and the folder is left as it was; a home is probed as before.

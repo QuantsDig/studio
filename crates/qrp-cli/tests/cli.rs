@@ -81,12 +81,22 @@ impl Env {
     }
 
     fn run(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_quantsdig"))
+        self.run_in(args, &self.home(), None)
+    }
+
+    /// Runs `quantsdig` with `QRP_HOME` = `home` and the local app data folder (`LOCALAPPDATA`) =
+    /// `local`, or none: a test never reads the folder of whoever runs it.
+    fn run_in(&self, args: &[&str], home: &Path, local: Option<&Path>) -> Output {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_quantsdig"));
+        command
             .args(args)
-            .env("QRP_HOME", self.home())
-            .env("QRP_PORT", self.port.to_string())
-            .output()
-            .unwrap()
+            .env("QRP_HOME", home)
+            .env("QRP_PORT", self.port.to_string());
+        match local {
+            Some(local) => command.env("LOCALAPPDATA", local),
+            None => command.env_remove("LOCALAPPDATA"),
+        };
+        command.output().unwrap()
     }
 
     /// Runs `qrp` and returns its stdout, asserting success.
@@ -648,6 +658,81 @@ fn operations_on_a_home_never_installed_say_to_install() {
         assert!(!env.home().join("run").exists());
         env.ok(&["install", path(&dist)]);
     }
+}
+
+/// A shell that is not the desktop app's (`QUANTSDIG_HOME` unset, so the home is `.qrp-rs`) looks in a
+/// folder that is no home, while the app's own home is elsewhere: every operation says which home it
+/// looked in and where the app's is, and does not offer `quantsdig install`, which would make a second
+/// home. Nothing is made in the folder looked in.
+#[test]
+fn a_home_that_is_not_the_apps_says_where_the_apps_home_is_and_not_to_install() {
+    let env = Env::without_home();
+    let local = env.dir.path().join("local");
+    let app_home = local.join("io.github.quantsdig.studio").join("home");
+    fs::create_dir_all(&app_home).unwrap();
+    let dist = env.dist("a");
+    let other = env.home();
+    for args in [
+        vec!["start"],
+        vec!["stop"],
+        vec!["status"],
+        vec!["doctor"],
+        vec!["update", path(&dist)],
+        vec!["rollback"],
+        vec!["provider", "status"],
+    ] {
+        let output = env.run_in(&args, &other, Some(&local));
+        assert!(!output.status.success(), "{args:?}: {}", describe(&output));
+        let said = describe(&output);
+        assert!(
+            said.contains(&other.display().to_string())
+                && said.contains(&app_home.display().to_string())
+                && said.contains("QUANTSDIG_HOME")
+                && said.contains("終了"),
+            "{args:?}: {said}"
+        );
+        assert!(
+            !said.contains("(run `quantsdig install"),
+            "{args:?}: {said}"
+        );
+    }
+    // The app's own home, named by `QUANTSDIG_HOME`, is no other home: nothing is said of one.
+    let output = env.run_in(&["status"], &app_home, Some(&local));
+    let said = describe(&output);
+    assert!(
+        said.contains("not installed in") && !said.contains("終了"),
+        "{said}"
+    );
+    assert!(!other.exists(), "looking made nothing");
+}
+
+/// `stop` that finds no Service says which home it looked in, so that "not running" is not read as
+/// "stopped" when it looked in the wrong one; it adds where the app's home is only when there is one
+/// elsewhere. It still succeeds.
+#[test]
+fn stop_that_finds_no_service_says_which_home_it_looked_in() {
+    let env = Env::new();
+    fs::create_dir_all(env.home().join("run")).unwrap();
+    let said = String::from_utf8(env.run(&["stop"]).stdout).unwrap();
+    assert_eq!(
+        said,
+        format!(
+            "the Service is not running (looked in {})\n",
+            env.home().display()
+        )
+    );
+    let local = env.dir.path().join("local");
+    let app_home = local.join("io.github.quantsdig.studio").join("home");
+    fs::create_dir_all(&app_home).unwrap();
+    let output = env.run_in(&["stop"], &env.home(), Some(&local));
+    assert!(output.status.success(), "{}", describe(&output));
+    let said = describe(&output);
+    assert!(
+        said.contains(&format!("looked in {}", env.home().display()))
+            && said.contains(&app_home.display().to_string())
+            && said.contains("終了"),
+        "{said}"
+    );
 }
 
 #[test]
