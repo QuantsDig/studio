@@ -86,10 +86,15 @@ const stoppedWords = (p: FxOrderRun): string => p.stopped?.message != null ? gua
  * record (origin outside: opened at the broker, or left there after the ledger was made again) may have a stop-loss at the broker that QuantsDig cannot see,
  * so it is said "not known" of it, never "none"; one that is in the record with no stop-loss in it is said "none".
  */
-export const stopUnknown = (x: FxPosition): boolean => x.protect?.covered !== true && x.origin === "outside";
+export const stopUnknown = (x: FxPosition): boolean => x.protect?.covered !== true && (typeof x.stop_known === "boolean" ? !x.stop_known : x.origin === "outside");
 export function stopsOf(positions: FxPosition[]): { none: boolean; unknown: boolean } {
   const bare = positions.filter(x => x.protect?.covered !== true);
   return { none: bare.some(x => !stopUnknown(x)), unknown: bare.some(stopUnknown) };
+}
+/** Under "not known whether it has a stop-loss": what the broker's waiting orders say, as a count of orders that may be closing orders of it (other positions' orders can be among them), or nothing of them when they were not read. */
+function StopUnknownWhy({ n }: { n: number | null | undefined }) {
+  if (typeof n !== "number") return <span className="muted">（{t("fxl.stop.unknownWhy")}）</span>;
+  return <span className="muted">（{t("fxl.stop.unknownBecause")}）{n >= 1 ? t("fxl.stop.closeSome", { n }) : t("fxl.stop.closeNone")}</span>;
 }
 function planWord(p: FxOrderRun): string {
   if (p.state === "RUNNING") return "進行中";
@@ -638,7 +643,7 @@ export function FxOrderDesk({ trade, pair, pip, quote }: { trade: FxTrading; pai
           return <tr key={x.position} className={covered ? undefined : "fx-order-uncovered"}>
             <td>{pairText(x.pair)}{originText(x)}</td><td>{sideText(x.side)}</td><td>{size.toLocaleString()}</td><td>{x.avg_price}</td>
             <td className={signed(x.unrealized_pnl)}>{Number(x.unrealized_pnl).toLocaleString()}円（{x.unrealized_pips} pips）</td>
-            <td>{covered ? `${x.protect?.stop_price ?? "—"} / ${x.protect?.take_price ?? "—"}` : stopUnknown(x) ? <><strong>{t("fxl.stop.unknownCell")}</strong><span className="muted">（{t("fxl.stop.unknownWhy")}）</span></> : <strong>{t("fxl.stop.noneCell")}</strong>}
+            <td>{covered ? `${x.protect?.stop_price ?? "—"} / ${x.protect?.take_price ?? "—"}` : stopUnknown(x) ? <><strong>{t("fxl.stop.unknownCell")}</strong><StopUnknownWhy n={x.closing_orders_at_broker} /></> : <strong>{t("fxl.stop.noneCell")}</strong>}
               {x.protect?.stop_distance_pips && <span className="muted">（損切りまで {x.protect.stop_distance_pips} pips）</span>}
               {x.warning && <p className="fx-down fx-order-row-warning">{x.warning}</p>}
               {auto && x.pair === pair && <p className="muted fx-order-row-warning">自動の建玉です。手で出せるのは全部決済だけです（決済すると、そのStrategyは次の合図で建玉が無いと知り、次の建ての合図からまた建てます）。</p>}</td>

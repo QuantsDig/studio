@@ -2408,6 +2408,10 @@ export type FxPosition = {
   unrealized_pnl: string; unrealized_pips: string;
   protect: { stop_price: string | null; take_price: string | null; size: string; client_ids: string[]; covered: boolean; stop_distance_pips?: string | null; spread_warning?: string | null } | null;
   origin: FxOrigin;
+  /** The Service's own answer to "is it known whether the position has a stop-loss": false only for a position that is not in QuantsDig's record (origin outside) whose record does not cover it; absent from an older Service. */
+  stop_known?: boolean;
+  /** For a position whose stop-loss is not known: how many orders waiting at the broker (whatever day) may be closing orders of it, none of them in QuantsDig's record. Other positions' orders can be among them. 0 = read and none; null or absent = not read, or the stop-loss is known. */
+  closing_orders_at_broker?: number | null;
   /** The Strategy whose calls entered it, for `origin: "auto"`; null otherwise. */
   strategy?: { id: string; version: number } | null;
   /** Said when the stop is nearer than the spread at New York's close is wide (design §8.2); null otherwise. */
