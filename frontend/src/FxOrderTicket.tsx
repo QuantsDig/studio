@@ -154,6 +154,10 @@ export function useFxTrading(madeUp = false, off = false) {
   // Whether the accounts were read: before that, no gmo-fx account is not a fact.
   const [read, setRead] = useState(false);
   const [positions, setPositions] = useState<FxPositions>();
+  // Which account the positions kept are of (a changed account keeps the table until its own answer comes), and whether the last read of them failed
+  // (the table stays as it was; what is said of them by others is not taken from it then).
+  const [positionsOf, setPositionsOf] = useState<string>();
+  const [stale, setStale] = useState(false);
   const [orders, setOrders] = useState<FxOrders>();
   const [unavailable, setUnavailable] = useState(false);
   const [refusal, setRefusal] = useState("");
@@ -187,14 +191,16 @@ export function useFxTrading(madeUp = false, off = false) {
     const ask = new AbortController(), id: string = account;
     const read = () => fxOrdersApi.positions(account, ask.signal).then(r => {
       if (Array.isArray(r?.positions)) {
-        setPositions(r);
+        setPositions(r); setPositionsOf(id); setStale(false);
         const now = new Set(r.positions.map(p => p.position)), was = held.current;
         held.current = now;
         if (was && [...was].some(id => !now.has(id))) void orders();
       }
+      else setStale(true);
       setRefusal("");
     }, e => {
       if (ask.signal.aborted) return;
+      setStale(true);
       // Only "no such API" means this Service has no entry; any other refusal (a provider not up yet after a swap, a page not
       // opened from the LAN) is shown in its own words and read again on the next round.
       if (noEntry(e)) setUnavailable(true);
@@ -210,7 +216,7 @@ export function useFxTrading(madeUp = false, off = false) {
   }, [account, unavailable, tick, off]);
   useEffect(() => { held.current = undefined; }, [account]);
   const refresh = useCallback(() => setTick(t => t + 1), []);
-  return { read, accounts, low, account, setAccount, positions, orders, unavailable, refusal, intent, setIntent, refresh };
+  return { read, accounts, low, account, setAccount, positions, positionsOf, stale, orders, unavailable, refusal, intent, setIntent, refresh };
 }
 export type FxTrading = ReturnType<typeof useFxTrading>;
 

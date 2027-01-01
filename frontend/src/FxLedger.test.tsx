@@ -1,7 +1,7 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { ApiError } from "./api";
-import { LedgerBand, autoLedgerOf, ledgerFactsOf, refusalText, warningText, type LedgerFact } from "./FxLedger";
+import { LedgerBand, autoLedgerOf, ledgerFactsOf, refusalText, useHeldOutside, warningText, type LedgerFact } from "./FxLedger";
 import { setLang } from "./i18n";
 
 afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals(); setLang("ja"); });
@@ -290,4 +290,46 @@ it("says the Service's words of a stop-loss or take-profit not put on in English
   expect(warningText("文だけ")).toBe("文だけ");
   setLang("ja");
   expect(warningText({ message: "文", words_code: "CLOSE_GUARD_AT_BROKER", words_values: { count: 3 } })).toBe("文");
+});
+
+it("does not say to take the 自動 mark off where no binding is marked for the account any more, and says it where one is (or where it is not known)", async () => {
+  const text = async (marked: string[] | undefined) => {
+    cleanup();
+    serveRestart(() => json(409, { error: { code: "FX_LEDGER_BROKER_HOLDS", message: "x" }, positions: 1, orders: 0, pairs: ["XTS_JPY"], ids: ["position:p1"], ready_in_ms: 0 }));
+    render(<LedgerBand facts={[fact({ kind: "auto" })]} refresh={() => {}} marked={marked} />);
+    fireEvent.click(document.querySelector<HTMLElement>("[data-ledger] button")!);
+    await screen.findByRole("dialog", { hidden: true });
+    fireEvent.click(document.querySelector<HTMLElement>("dialog .actions button:last-child")!);
+    await waitFor(() => expect(document.querySelector("dialog .actions button:last-child")!.textContent).toMatch(/了承して再開する|I understand/));
+    return document.querySelector("dialog")!.textContent!;
+  };
+  for (const marked of [["a1"], undefined]) {
+    const said = await text(marked);
+    expect(said).toContain("全自動を止めたい方は、再開の前に、為替のチャートで結び付けの「自動」の印を外してください。");
+    expect(said).toContain("結び付けの「自動」の印を外してから、再開してください。");
+  }
+  const none = await text([]);
+  expect(none).not.toContain("全自動を止めたい方は");
+  expect(none).not.toContain("「自動」の印を外して");
+  expect(none).toContain("見つからない記録にあった物は、先に取引先の画面で決済・取消をしてから、再開してください。");
+  // A mark for another account is not this account's.
+  expect(await text(["a2"])).not.toContain("全自動を止めたい方は");
+  setLang("en");
+  const en = await text([]);
+  expect(en).not.toContain("stay off");
+  expect(en).not.toContain("mark of the binding");
+  expect(en).toContain("Close or cancel those on the broker's screen first, and then resume.");
+});
+
+it("does not count the positions of another account as this account's (the account was just changed, or the last read of them failed)", () => {
+  const pos = (origin: string) => ({ positions: [{ position: "p1", pair: "USD_JPY", side: "BUY", size: "1", avg_price: "1", opened_at: 0, unrealized_pnl: "0", unrealized_pips: "0", protect: null, origin }] }) as never;
+  const state = (trade: Parameters<typeof useHeldOutside>[0]) => renderHook(() => useHeldOutside(trade, ["a4"], false)).result.current("a4", "USD_JPY");
+  const base = { read: true, account: "a4", refusal: "", unavailable: false };
+  // The answer is a4's own: counted.
+  expect(state({ ...base, positions: pos("outside"), positionsOf: "a4" })).toEqual({ state: "read", n: 1 });
+  // The answer is a3's (a4 was picked a moment ago): not a4's, so nothing is said yet.
+  expect(state({ ...base, positions: pos("outside"), positionsOf: "a3" })).toEqual({ state: "pending" });
+  // The last read did not reach the Service: what was kept is not said as a4's now.
+  expect(state({ ...base, positions: pos("outside"), positionsOf: "a4", stale: true })).toEqual({ state: "unread" });
+  expect(state({ ...base, positions: pos("qrp"), positionsOf: "a4", refusal: "x" })).toEqual({ state: "unread" });
 });

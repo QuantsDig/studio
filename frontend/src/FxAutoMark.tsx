@@ -5,7 +5,7 @@ import { useEffect, useRef, useState } from "react";
 import Modal from "./Modal";
 import { accountApi, fxViewApi, isBound, madeUpAccount, qqlApi, type FxAuto, type FxWatched, type FxWatchRow } from "./api";
 import { MADE_UP_PAIR, assetOfPair } from "./fxViewLogic";
-import { useAutoLedger } from "./FxLedger";
+import { outsideSaid, useAutoLedger, type HeldOutside, type OutsideSaid } from "./FxLedger";
 import { t, useLang, plural } from "./i18n";
 import { num } from "./i18n/fmt";
 
@@ -15,9 +15,10 @@ export function onThisMachine(host = typeof location === "undefined" ? "" : loca
 }
 
 /** What taking a mark off does and does not do: said while a binding is marked and again once its mark is off. */
-export const unmarkFacts = (ledger: "ok" | "stopped" | "unknown" = "ok", before = false): string =>
+export const unmarkFacts = (ledger: "ok" | "stopped" | "unknown" = "ok", before = false, outside: OutsideSaid = 0): string =>
   ledger === "stopped" ? (before ? t("fxam.unmarkStoppedBefore") : t("fxam.unmarkStopped"))
-  : ledger === "unknown" ? `${t("fxam.unmarkFacts")}${t("fxam.unmarkUnknown")}` : t("fxam.unmarkFacts");
+  // Positions the record does not have (left at the broker after the ledger was made again, or opened outside) are said first: a signal does not close them.
+  : `${outside === "unknown" ? t("fxam.unmarkOutsideUnknown") : outside > 0 ? t("fxam.unmarkOutside", { n: outside }) : ""}${t("fxam.unmarkFacts")}${ledger === "unknown" ? t("fxam.unmarkUnknown") : ""}`;
 
 /** The mark in a few words for the table: the account, the size of each entry and how far the limit crosses (as saved, not changed), and the guard stop when set. */
 export function autoText(a: FxAuto, accountName?: string): string {
@@ -94,8 +95,8 @@ function AdverseNote({ pair, binding, guard }: { pair: string; binding: FxWatchR
  * The cell of a binding's mark: 自動 with its terms and a button to take it off, or a button to put it on (a dialog of the terms).
  * Elsewhere than this machine, the mark is shown and nothing can be pressed.
  */
-export function AutoCell({ pair, binding, name, busy, done, failed }: {
-  pair: string; binding: FxWatchRow; name: string; busy: boolean;
+export function AutoCell({ pair, binding, name, busy, done, failed, outsideOf }: {
+  pair: string; binding: FxWatchRow; name: string; busy: boolean; /** The positions of the pair the record does not have, by account (what is said after a mark is taken off is about the account it was for). */ outsideOf?: (account: string) => HeldOutside;
   done: (w: FxWatched) => void; failed: (message: string) => void;
 }) {
   const [open, setOpen] = useState(false);
@@ -106,7 +107,8 @@ export function AutoCell({ pair, binding, name, busy, done, failed }: {
   const auto = binding.auto ?? undefined;
   // The account the mark was for, kept after it is off: what is said of the ledger is about that account.
   const [wasFor, setWasFor] = useState<string>();
-  const ledger = useAutoLedger(auto ? [auto.account] : wasFor ? [wasFor] : []);
+  const account = auto?.account ?? wasFor;
+  const ledger = useAutoLedger(account ? [account] : []);
   const off = async () => {
     setSending(true);
     try { setWasFor(auto?.account); done(await fxViewApi.mark(pair, binding.strategy.id, null)); setTaken(true); } catch (e) { failed(e instanceof Error ? e.message : String(e)); }
@@ -117,7 +119,7 @@ export function AutoCell({ pair, binding, name, busy, done, failed }: {
     {auto
       ? <button type="button" className="link-button" disabled={busy || sending} aria-label={t("fxam.takeOffAria", { name })} onClick={off}>{t("fxam.takeOff")}</button>
       : <button ref={opener} type="button" className="link-button" disabled={busy || sending} aria-label={t("fxam.makeAutoAria", { name })} onClick={() => setOpen(true)}>{t("fxam.makeAuto")}</button>}
-    {taken && !auto && <small className="muted" role="status">{t("fxam.taken")}{unmarkFacts(ledger)}</small>}
+    {taken && !auto && <small className="muted" role="status">{t("fxam.taken")}{unmarkFacts(ledger, false, outsideSaid(outsideOf && account ? [outsideOf(account)] : [], "unknown"))}</small>}
     {open && <MarkDialog pair={pair} binding={binding} name={name} opener={opener.current} close={() => setOpen(false)}
       done={w => { setOpen(false); setTaken(false); done(w); }} />}
   </>;
