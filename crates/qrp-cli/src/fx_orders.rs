@@ -386,11 +386,54 @@ impl Ledger {
         }
     }
 
+    /// After the line that says an order is sent, and before it is: the month of `now` is a month of the ledger in the mark (it is
+    /// no longer `pending`), with the length the month file has now (it was synced with that line) as the least it is to have.
+    /// `pending`, and no file, can then be dropped as "nothing was sent for it". An error when that cannot be done.
+    fn seal(&self, now: i64) -> std::io::Result<()> {
+        if mark_of(&self.dir).is_none() {
+            return Ok(());
+        }
+        let month = month_of(now);
+        // The length is taken first and the file synced after it: lines written behind (by an append that holds no lock of the mark)
+        // are not synced yet, and a length taken after a sync could count one that a power cut takes away. What is held is never
+        // more than the file keeps.
+        let file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(self.dir.join(format!("{month}.ndjson")))?;
+        let length = file.metadata()?.len();
+        file.sync_data()?;
+        let _marks = lock(&MARKS);
+        let Some(mut mark) = mark_state(&self.dir)? else {
+            return Err(std::io::Error::other("the ledger has no mark"));
+        };
+        mark.pending.remove(&month);
+        let least = mark.months.entry(month).or_insert(0);
+        *least = (*least).max(length);
+        put_mark(&self.dir, &mark)
+    }
+
     fn written(&self, now: i64, mut line: Value) -> Result<(PathBuf, std::fs::File), Response> {
         line["at"] = json!(now);
+        // A ledger that was made and is gone (or a month of it) is not made again by a line written to it: that would take the stop
+        // away without the person's word (a mark of a binding is a line too). Only the person's restart makes it again. A ledger
+        // that was written or read here and is gone is not written to either (what it held is not known).
+        if let Err(error) = self.months() {
+            return Err(
+                if error.get_ref().is_some_and(|inner| inner.is::<Missing>()) {
+                    missing()
+                } else {
+                    unread(error)
+                },
+            );
+        }
+        // The first line of a month: the month is put in the mark as `pending` before the line (a stop between the two leaves a
+        // month with no line, which is dropped when it is found; nothing was sent for it), and made a month of the ledger after
+        // it. A mark that cannot be put there leaves no line for the looks to send from.
+        let month = month_of(now);
+        let first = announce_month(&self.dir, &month, now).map_err(not_written)?;
         std::fs::create_dir_all(&self.dir).map_err(not_written)?;
         lock(&KEEP).known.insert(self.dir.clone());
-        let path = self.dir.join(format!("{}.ndjson", month_of(now)));
+        let path = self.dir.join(format!("{month}.ndjson"));
         let mut file = std::fs::OpenOptions::new()
             .create(true)
             .read(true)
@@ -407,6 +450,10 @@ impl Ledger {
         };
         file.write_all(format!("{cut}{line}\n").as_bytes())
             .map_err(not_written)?;
+        if first {
+            // Not needed for the line or for any order: a failure here is made good when the mark is next looked at.
+            let _ = settle_month(&self.dir, &month);
+        }
         Ok((path, file))
     }
 
@@ -426,7 +473,13 @@ impl Ledger {
     /// directory of a ledger nothing was written to or read from in this process (the first start): once lines were written or
     /// read here, a directory that is gone is an error too.
     fn lines(&self) -> Result<Arc<Vec<Value>>, Response> {
-        let lines = self.read_lines().map_err(unread)?;
+        let lines = self.read_lines().map_err(|error| {
+            if error.get_ref().is_some_and(|inner| inner.is::<Missing>()) {
+                missing()
+            } else {
+                unread(error)
+            }
+        })?;
         READ_HERE.with(|read| read.borrow_mut().insert(self.dir.clone()));
         Ok(lines)
     }
@@ -440,16 +493,22 @@ impl Ledger {
         }
     }
 
-    /// The files of the months, in the order of the months.
+    /// The files of the months, in the order of the months. A month the mark says lines were written to, and whose file is not
+    /// there, makes the ledger [`Missing`] (a ledger whose mark is there and that has no month at all is the whole of it).
     fn months(&self) -> std::io::Result<Vec<PathBuf>> {
         let listing = match std::fs::read_dir(&self.dir) {
             Ok(listing) => listing,
-            // Never written: no month. Written or read here before: the ledger has been taken away.
-            Err(error)
-                if error.kind() == std::io::ErrorKind::NotFound
-                    && !lock(&KEEP).known(&self.dir) =>
-            {
-                return Ok(Vec::new());
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                // Not known in this process: made before (its mark is there), or never written (the first start). A mark that
+                // cannot be looked at is an error: it is not known which. Written or read here before: gone all the same.
+                let known = lock(&KEEP).known(&self.dir);
+                return match mark_state(&self.dir)? {
+                    Some(mark) if mark.legacy || !mark.months.is_empty() => Err(
+                        std::io::Error::other(Missing(mark.months.into_keys().collect())),
+                    ),
+                    _ if known => Err(error),
+                    _ => Ok(Vec::new()),
+                };
             }
             Err(error) => return Err(error),
         };
@@ -462,8 +521,306 @@ impl Ledger {
         }
         // "YYYY-MM.ndjson": the names sort as the months do.
         months.sort();
+        check_months(&self.dir, &months)?;
         Ok(months)
     }
+}
+
+/// What the mark of a ledger says (`ledger-made/<manual|auto>-<account>.json`): that it was made, and the months lines were
+/// written to (`months`), and the month a first line is being written to (`pending`). A mark of the form before months were
+/// kept (`legacy`) has no list.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+struct Mark {
+    made_at: i64,
+    /// The month, and the least its file is to be long (bytes; 0: not known to have more than nothing).
+    months: BTreeMap<String, u64>,
+    pending: BTreeSet<String>,
+    legacy: bool,
+}
+
+impl Mark {
+    fn json(&self) -> Value {
+        json!({"made_at": self.made_at, "months": self.months, "pending": self.pending})
+    }
+
+    fn parse(text: &str) -> Option<Mark> {
+        let value: Value = serde_json::from_str(text).ok()?;
+        let made_at = value["made_at"].as_i64()?;
+        let pending = match &value["pending"] {
+            Value::Null => BTreeSet::new(),
+            Value::Array(items) => items
+                .iter()
+                .map(|item| item.as_str().map(str::to_owned))
+                .collect::<Option<_>>()?,
+            _ => return None,
+        };
+        let months = match &value["months"] {
+            Value::Null => BTreeMap::new(),
+            Value::Object(items) => items
+                .iter()
+                .map(|(month, least)| Some((month.clone(), least.as_u64()?)))
+                .collect::<Option<_>>()?,
+            _ => return None,
+        };
+        Some(Mark {
+            made_at,
+            months,
+            pending,
+            legacy: value.get("months").is_none(),
+        })
+    }
+}
+
+/// The mark of a ledger of the Service's own: `<data root>/ledger-made/<manual|auto>-<account>.json`, outside `fx/` (where the
+/// ledgers are) so that a ledger's folder gone or put back from elsewhere does not take it. `None` for a ledger that is not one
+/// of the Service's own (a test's).
+fn mark_of(dir: &Path) -> Option<PathBuf> {
+    let account = dir.file_name()?.to_str()?;
+    let kind_dir = dir.parent()?;
+    let kind = kind_dir.file_name()?.to_str()?;
+    if !matches!(kind, "manual" | "auto") {
+        return None;
+    }
+    let fx = kind_dir.parent()?;
+    if fx.file_name()?.to_str()? != "fx" {
+        return None;
+    }
+    Some(
+        fx.parent()?
+            .join("ledger-made")
+            .join(format!("{kind}-{account}.json")),
+    )
+}
+
+/// Serialises the changes of the marks (not their reads).
+static MARKS: Mutex<()> = Mutex::new(());
+
+/// The mark of the ledger of `dir`: kept in memory once seen (a mark taken away while the Service runs does not make the ledger
+/// new), else read from the file. `None`: no mark (or not a ledger with one). An error when that cannot be looked at, and for a
+/// mark that cannot be read (it is not "no mark").
+fn mark_state(dir: &Path) -> std::io::Result<Option<Mark>> {
+    let Some(path) = mark_of(dir) else {
+        return Ok(None);
+    };
+    if let Some(mark) = lock(&KEEP).marks.get(dir) {
+        return Ok(Some(mark.clone()));
+    }
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // "Not found" is "not made" only where the folder of the marks is a folder or is not there: a file of that name
+            // answers "not found" for what is under it on Windows (and "not a directory" elsewhere), and that is not knowing.
+            return match path.parent().map(std::fs::metadata) {
+                Some(Ok(folder)) if !folder.is_dir() => Err(std::io::Error::other(
+                    "the place of the marks of the ledgers is not a folder",
+                )),
+                Some(Err(error)) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+                _ => Ok(None),
+            };
+        }
+        Err(error) => return Err(error),
+    };
+    let mark = Mark::parse(&text)
+        .ok_or_else(|| std::io::Error::other("the mark of the ledger cannot be read"))?;
+    lock(&KEEP).marks.insert(dir.to_owned(), mark.clone());
+    Ok(Some(mark))
+}
+
+/// Whether the ledger of `dir` was made (its mark is there). An error when that cannot be looked at.
+pub(crate) fn made(dir: &Path) -> std::io::Result<bool> {
+    mark_state(dir).map(|mark| mark.is_some())
+}
+
+/// How long a mark that another program holds open for a moment (a scan, an indexer) is waited for: tries, and the time between.
+const BUSY_TRIES: u32 = 7;
+const BUSY_WAIT: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// Whether the error is the file being held by another program for a moment (on Windows a rename of a file that is open without
+/// sharing for delete fails with "access denied" or a sharing violation).
+fn busy(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::PermissionDenied
+        || cfg!(windows) && matches!(error.raw_os_error(), Some(5 | 32))
+}
+
+/// Tries again, some 140 ms at most in all, while the error is [`busy`]; any other error, or the last one, is returned. The marks'
+/// lock is held meanwhile: nothing else of the marks goes on, and the plan waits for this mark (its time is the one it had, not moved
+/// by the wait; the plan's own two minutes are far longer than the wait).
+fn retried_while_busy<T>(
+    mut attempt: impl FnMut() -> std::io::Result<T>,
+    sleep: &dyn Fn(std::time::Duration),
+) -> std::io::Result<T> {
+    let mut tried = 1;
+    loop {
+        match attempt() {
+            Err(error) if busy(&error) && tried < BUSY_TRIES => {
+                tried += 1;
+                sleep(BUSY_WAIT);
+            }
+            other => return other,
+        }
+    }
+}
+
+/// Puts the mark in place of the one there (a temporary file, synced, then renamed over it: a stop in between leaves the one or
+/// the other whole), and in memory.
+fn put_mark(dir: &Path, mark: &Mark) -> std::io::Result<()> {
+    let Some(path) = mark_of(dir) else {
+        return Ok(());
+    };
+    if let Some(folder) = path.parent() {
+        std::fs::create_dir_all(folder)?;
+    }
+    let temporary = path.with_extension("json.tmp");
+    {
+        use std::io::Write;
+        let mut file = std::fs::File::create(&temporary)?;
+        file.write_all(format!("{}\n", mark.json()).as_bytes())?;
+        file.sync_all()?;
+    }
+    retried_while_busy(|| std::fs::rename(&temporary, &path), &|d| {
+        std::thread::sleep(d)
+    })?;
+    // The folder's entry too (a directory cannot be opened to be synced on Windows).
+    #[cfg(unix)]
+    if let Some(folder) = path.parent() {
+        std::fs::File::open(folder)?.sync_all()?;
+    }
+    lock(&KEEP).marks.insert(dir.to_owned(), mark.clone());
+    Ok(())
+}
+
+/// Before the first line of `month`: the month is `pending` in the mark (the mark is made if it is not there). `true` when
+/// that was done (the month is to be made one of the ledger's after the line, [`settle_month`]).
+fn announce_month(dir: &Path, month: &str, now: i64) -> std::io::Result<bool> {
+    if mark_of(dir).is_none() {
+        return Ok(false);
+    }
+    let _marks = lock(&MARKS);
+    let mut mark = mark_state(dir)?.unwrap_or(Mark {
+        made_at: now,
+        ..Mark::default()
+    });
+    if mark.months.contains_key(month) || mark.pending.contains(month) {
+        return Ok(false);
+    }
+    mark.pending.insert(month.to_owned());
+    put_mark(dir, &mark)?;
+    Ok(true)
+}
+
+/// After the first line of `month`: the month is one of the ledger's.
+fn settle_month(dir: &Path, month: &str) -> std::io::Result<()> {
+    let _marks = lock(&MARKS);
+    let Some(mut mark) = mark_state(dir)? else {
+        return Ok(());
+    };
+    if mark.pending.remove(month) {
+        mark.months.entry(month.to_owned()).or_insert(0);
+        put_mark(dir, &mark)?;
+    }
+    Ok(())
+}
+
+/// Sets the mark against the month files found: a month of the mark that has no file makes the ledger [`Missing`]; what is not
+/// in the mark is added (a ledger made before the mark, a month put back, a month whose first line was written and not settled),
+/// and a month that was only to be written (`pending`, no file) is dropped. The mark is only added to here: only the person's
+/// restart takes a month out.
+fn check_months(dir: &Path, files: &[PathBuf]) -> std::io::Result<()> {
+    // The mark is read and, when it is added to, put back under one hold of the lock: a change made at the same time (the
+    // length of a month after an order, a month made one) is not taken back to what was read before it.
+    let _marks = lock(&MARKS);
+    // A place of a month that is not a file (a folder) or cannot be looked at has no length to compare: it is not "short", it is not
+    // read (the lengths of a folder are 4096 here, about 64 on a Mac and 0 on Windows, and none of them is the length of a month).
+    let mut lengths: BTreeMap<String, u64> = BTreeMap::new();
+    let mut unreadable: Option<std::io::Error> = None;
+    for file in files {
+        let Some(month) = file.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        match std::fs::metadata(file) {
+            Ok(meta) if meta.is_file() => {
+                lengths.insert(month.to_owned(), meta.len());
+            }
+            Ok(_) => {
+                unreadable = Some(std::io::Error::other(format!(
+                    "{} is not a file",
+                    file.display()
+                )));
+            }
+            Err(error) => unreadable = Some(error),
+        }
+    }
+    let Some(mark) = mark_state(dir)? else {
+        // A ledger made before the marks were has its mark made now, from the months it has. Not being able to is not an error
+        // here (a line is not written without it).
+        if !files.is_empty() {
+            let found = Mark {
+                made_at: crate::clock::now_millis() as i64,
+                months: lengths.keys().map(|month| (month.clone(), 0)).collect(),
+                ..Mark::default()
+            };
+            let _ = put_mark(dir, &found);
+        }
+        return Ok(());
+    };
+    // With a mark, a month that is not a file (or cannot be looked at) is not read, and not "short" either.
+    if let Some(error) = unreadable {
+        return Err(error);
+    }
+    if mark.legacy {
+        // The form before months were kept: all it says is that the ledger was made.
+        if lengths.is_empty() {
+            return Err(std::io::Error::other(Missing(BTreeSet::new())));
+        }
+    } else {
+        // A month whose file is not there, or is shorter than it was known to be (a copy of an earlier time, a file emptied).
+        let gone: BTreeSet<String> = mark
+            .months
+            .iter()
+            .filter(|(month, least)| lengths.get(*month).is_none_or(|length| length < least))
+            .map(|(month, _)| month.clone())
+            .collect();
+        if !gone.is_empty() {
+            return Err(std::io::Error::other(Missing(gone)));
+        }
+    }
+    let mut next = mark.clone();
+    next.legacy = false;
+    for month in lengths.keys() {
+        next.months.entry(month.clone()).or_insert(0);
+    }
+    next.pending.clear();
+    if next != mark {
+        let _ = put_mark(dir, &next);
+    }
+    // Not missing: a restart that waited for a read of the broker is not waited for after this.
+    let mut reads = lock(&RESTART_READS);
+    if !reads.is_empty() {
+        reads.remove(dir);
+    }
+    Ok(())
+}
+
+/// The ledger was made and months of it (or all of it: none named) are gone.
+#[derive(Debug)]
+struct Missing(BTreeSet<String>);
+
+impl std::fmt::Display for Missing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the mark of the ledger is there and the ledger (or a month of it) is not")
+    }
+}
+
+impl std::error::Error for Missing {}
+
+/// The ledger was made and is not there: nothing is decided from it until the person has looked at the broker's positions and
+/// orders and made it again ([`restart`]).
+pub(crate) fn missing() -> Response {
+    refuse(
+        503,
+        "FX_LEDGER_MISSING",
+        "為替の注文の記録が見つかりません。記録があったはずなのに、いまは無いので、新しい注文も、決済や送った注文の見回りも止めています。取引先の画面で建玉と注文を確かめた後、QuantsDig の画面から記録を作り直して再開できます",
+    )
 }
 
 /// Whether the file has bytes and its last is not a newline.
@@ -512,6 +869,7 @@ static KEEP: Mutex<Keep> = Mutex::new(Keep {
     ledgers: BTreeMap::new(),
     reads: 0,
     known: BTreeSet::new(),
+    marks: BTreeMap::new(),
 });
 
 struct Keep {
@@ -522,6 +880,8 @@ struct Keep {
     /// unreadable, not a ledger nothing was written to. (Kept apart from `ledgers`, which lets go of a ledger that is too
     /// large; a few paths a ledger.)
     known: BTreeSet<PathBuf>,
+    /// The marks of the ledgers (by their folders) this process has seen there or put there.
+    marks: BTreeMap<PathBuf, Mark>,
 }
 
 struct Kept {
@@ -673,6 +1033,16 @@ pub(crate) fn forgotten(dir: &Path) {
     let mut keep = lock(&KEEP);
     keep.ledgers.remove(dir);
     keep.known.remove(dir);
+    keep.marks.remove(dir);
+}
+
+/// Nothing of the ledger of `dir` is kept in memory, and it is not known to have been there: as a Service started again would
+/// have it (the person has made the ledger again, [`restart`]).
+fn forget(dir: &Path) {
+    let mut keep = lock(&KEEP);
+    keep.ledgers.remove(dir);
+    keep.known.remove(dir);
+    keep.marks.remove(dir);
 }
 
 /// How long an account's ledger may stay unread, as the looks of the worker find it, before the person is told (once).
@@ -694,9 +1064,16 @@ struct Unreadable {
 /// Each ledger the worker looks at (by its key) that has been found unreadable, and not yet read again for long enough.
 static UNREAD_LOOKS: Mutex<BTreeMap<String, Unreadable>> = Mutex::new(BTreeMap::new());
 
+fn code_is(response: &Response, code: &str) -> bool {
+    serde_json::from_slice::<Value>(&response.body).is_ok_and(|body| body["error"]["code"] == code)
+}
+
 fn is_unread(response: &Response) -> bool {
-    serde_json::from_slice::<Value>(&response.body)
-        .is_ok_and(|body| body["error"]["code"] == "FX_LEDGER_UNREADABLE")
+    code_is(response, "FX_LEDGER_UNREADABLE")
+}
+
+fn is_missing(response: &Response) -> bool {
+    code_is(response, "FX_LEDGER_MISSING")
 }
 
 /// What a look of the worker found of a ledger.
@@ -706,6 +1083,8 @@ pub(crate) enum Found {
     Read,
     /// It could not be read.
     Unread,
+    /// It was made (its mark is there) and its lines are gone: it cannot be read either, and is told as another thing to the person.
+    Missing,
     /// The look failed for another reason (the broker not reached, a write): nothing is known of whether it was read.
     Unknown,
 }
@@ -728,6 +1107,7 @@ impl Found {
         match looked {
             Ok(_) => Found::Read,
             Err(response) if is_unread(response) => Found::Unread,
+            Err(response) if is_missing(response) => Found::Missing,
             Err(_) if READ_HERE.with(|read| read.borrow().contains(dir)) => Found::Read,
             Err(_) => Found::Unknown,
         }
@@ -738,7 +1118,7 @@ impl Found {
 /// readable is still open (so that the worker goes on looking). The time begins at the first look that finds it unreadable
 /// (`fx_ledger_unreadable`, state `begin`), and is over when the looks have read it for [`LEDGER_READ_AGAIN_MS`] with none
 /// finding it unreadable between (state `end`, `for_ms` up to the last look that could not read it). If it is still unreadable
-/// [`LEDGER_UNREAD_TELLS_MS`] after it began, `fx_ledger_unreadable_long` is said once for the whole time: it is what the
+/// [`LEDGER_UNREAD_TELLS_MS`] after it began, `fx_ledger_unreadable_long` (`fx_ledger_missing_long` for a ledger that was made and is gone) is said once for the whole time: it is what the
 /// person is told of, however many times it was read for a moment inside. A look that found nothing out (`Unknown`) counts
 /// for neither, and the looks that read it must follow one another (it sets that time back). Not one line at every look, and no account, pair or path in any: `key` tells the ledgers apart in the
 /// memory only. What orders and looks wait for while it is unread is in [`Ledger::lines`].
@@ -752,9 +1132,15 @@ pub(crate) fn ledger_look(key: &str, found: Found, now: i64) -> (Vec<Value>, boo
                 time.read_since = None;
             }
         }
-        Found::Unread => {
+        Found::Unread | Found::Missing => {
+            // The ledger was made and is gone (its mark is there), or it cannot be read: told apart in the log and to the person.
+            let gone = found == Found::Missing;
             let time = all.entry(key.to_owned()).or_insert_with(|| {
-                lines.push(json!({"event": "fx_ledger_unreadable", "state": "begin"}));
+                lines.push(if gone {
+                    json!({"event": "fx_ledger_unreadable", "state": "begin", "why": "missing"})
+                } else {
+                    json!({"event": "fx_ledger_unreadable", "state": "begin"})
+                });
                 Unreadable {
                     began: now,
                     last_unread: now,
@@ -766,7 +1152,7 @@ pub(crate) fn ledger_look(key: &str, found: Found, now: i64) -> (Vec<Value>, boo
             time.read_since = None;
             if !time.told && now - time.began >= LEDGER_UNREAD_TELLS_MS {
                 time.told = true;
-                lines.push(json!({"event": "fx_ledger_unreadable_long"}));
+                lines.push(json!({"event": if gone { "fx_ledger_missing_long" } else { "fx_ledger_unreadable_long" }}));
             }
         }
         Found::Read => {
@@ -2013,6 +2399,60 @@ fn closed_since(plans: &[PlanState], plan: &PlanState, position: &str) -> bool {
     closed >= wanted
 }
 
+/// What a plan that was stopped for a mark of the ledger that could not be written says: only said when nothing of the plan
+/// was sent to the broker (the mark is made before the first thing is sent, and a plan is stopped for it only then).
+fn mark_not_written(error: &std::io::Error) -> String {
+    format!(
+        "注文の記録の印を書けないので、何も送っていません（{error}）。取引先には何も出していません"
+    )
+}
+
+/// Whether any step of the plan was sent to the broker.
+fn sent_before(plan: &PlanState) -> bool {
+    plan.steps.iter().any(|s| !s["sent_at"].is_null())
+}
+
+/// The mark is made ready for what is sent now (the month of the ledger is in it, with the length written so far). Before the first
+/// thing a plan sends to the broker (a cancel is one) it is required: when it cannot be done nothing is sent and the plan is
+/// stopped (`Some`), so that no cancel goes out without the close that follows it. After that it is not (the month is in the mark
+/// since the first, and a close reads the broker's positions again before it is sent): a failure is said in the log and the
+/// person is told, and what the plan sends goes on (`None`).
+fn seal_for_send(
+    ledger: &Ledger,
+    plan: &mut PlanState,
+    n: u64,
+    now: i64,
+    first: bool,
+    log: &dyn Fn(Value),
+) -> Option<Result<(), Response>> {
+    match ledger.seal(now) {
+        Ok(()) => None,
+        Err(error) if first => Some((|| {
+            // The step may have its `SENT` line already (written before the mark is: the line first, so that what is sent is always
+            // in the ledger). Nothing was sent, and it is said in the ledger: a line after it settles the step as not sent (a step
+            // whose last line is `SENT` in a stopped plan is an order of which the result is not known, and holds the next one back).
+            set(
+                ledger,
+                plan,
+                n,
+                now,
+                json!({"state": "SKIPPED", "reason": "NOT_SENT_MARK_NOT_WRITTEN"}),
+            )?;
+            stop(
+                ledger,
+                plan,
+                now,
+                "LEDGER_MARK_NOT_WRITTEN",
+                &mark_not_written(&error),
+            )
+        })()),
+        Err(_) => {
+            log(json!({"event": "fx_ledger_mark_not_written"}));
+            None
+        }
+    }
+}
+
 fn stop(
     ledger: &Ledger,
     plan: &mut PlanState,
@@ -2645,6 +3085,12 @@ pub(crate) fn advance(
                     }
                 }
             }
+            // The mark before the first thing sent to the broker (a cancel is one): no cancel goes out that the close after it
+            // cannot follow.
+            let first = !sent_before(plan);
+            if let Some(stopped) = seal_for_send(ledger, plan, n, now, first, log) {
+                return stopped;
+            }
             let mut params = params_of(account);
             params["client_id"] = step["cancel"].clone();
             // Asking twice to cancel does no harm, so a call that was not handed over is made
@@ -2707,9 +3153,16 @@ pub(crate) fn advance(
             )?;
             return advance(account, ledger, venue, plan, now, log);
         }
+        let first = !sent_before(plan);
         changed["state"] = json!("SENT");
         changed["sent_at"] = json!(now);
         set(ledger, plan, n, now, changed)?;
+        // After the line that says it is sent (synced) and before it is sent: the mark has the month and the length of the month
+        // file as far as it is written. Required before the first thing the plan sends (see `seal_for_send`); the line that says
+        // SENT is then read as an order of which nothing is known, as one whose answer was lost.
+        if let Some(stopped) = seal_for_send(ledger, plan, n, now, first, log) {
+            return stopped;
+        }
         let mut order = order_of(account, &pair, &plan.steps[index], now);
         // This client_id was written SENT in the ledger just now and is never sent again (a
         // lost answer is looked up, not sent twice): the provider may skip asking the company
@@ -3703,6 +4156,17 @@ pub(crate) fn route(
             let of = |key: &str| query_of(query, key);
             book::read(data_root, &account, (of("from"), of("to")), of("pair"), now)
         }),
+        // Whether the ledgers of the account are there, and (when one that was made is gone) making it again.
+        ("GET", ["ledger"]) => account().map(|account| ledger_states(data_root, &account)),
+        ("POST", ["ledger", "restart"]) => account().and_then(|account| {
+            let venue = HubVenue {
+                hub,
+                live,
+                provider: &account.provider,
+                data_root,
+            };
+            ledger_restart(data_root, &account, &venue, body, now, &log)
+        }),
         ("GET", ["positions"]) => account().and_then(|account| {
             let venue = HubVenue {
                 hub,
@@ -3714,6 +4178,291 @@ pub(crate) fn route(
         }),
         _ => return None,
     })
+}
+
+/// `GET /api/fx/ledger?account=`: whether each ledger of the account (`manual`: pressed for by hand, `auto`: sent for the
+/// signals) is there. `OK`; `NEW` (none made yet: the first order makes it); `MISSING` (it was made, its mark is there, and its
+/// lines are gone, or the file of a month the mark says lines were written to: nothing is decided from it until
+/// [`ledger_restart`]; `missing_months` names the months, empty when the mark does not say which); `UNREADABLE` (it cannot be
+/// read for now: its mark, its folder, or the list of its months).
+fn ledger_states(data_root: &Path, account: &BoundAccount) -> Response {
+    // `since`: when the worker first found it so (ms), and `null` when it has not looked yet (or it is not so).
+    let state = |kind: &str, ledger: &Ledger| {
+        let mut missing_months = Vec::new();
+        let state = match ledger.months() {
+            Ok(months) if months.is_empty() => "NEW",
+            Ok(_) => "OK",
+            Err(error) => match error
+                .get_ref()
+                .and_then(|inner| inner.downcast_ref::<Missing>())
+            {
+                Some(Missing(months)) => {
+                    missing_months = months.iter().cloned().collect();
+                    "MISSING"
+                }
+                None => "UNREADABLE",
+            },
+        };
+        let since = matches!(state, "MISSING" | "UNREADABLE")
+            .then(|| {
+                let key = format!("{kind}/{}/{}", data_root.display(), account.account_id);
+                lock(&UNREAD_LOOKS).get(&key).map(|time| time.began)
+            })
+            .flatten();
+        let mut answer = json!({"state": state, "since": since});
+        if state == "MISSING" {
+            answer["missing_months"] = json!(missing_months);
+        }
+        answer
+    };
+    let manual = Ledger::new(data_root, &account.account_id);
+    let auto = auto::ledger(data_root, &account.account_id);
+    Response::json(
+        200,
+        &json!({"account": account.account_id,
+            "ledgers": {"manual": state("manual", &manual), "auto": state("auto", &auto)}}),
+    )
+}
+
+/// How long after the first read of the broker that went through since a ledger was found missing a restart may go through.
+const RESTART_AFTER_READ_MS: i64 = 30_000;
+
+/// For each ledger (by its folder) found missing: when a read of the broker first went through for a restart (memory only).
+static RESTART_READS: Mutex<BTreeMap<PathBuf, i64>> = Mutex::new(BTreeMap::new());
+
+/// What the broker holds now of the account: the positions and the orders that are open (`PENDING`, `PARTIALLY_FILLED`), as
+/// counts, the pairs and the ids. An error when either cannot be read. It is all that is known: an order sent and not yet at the
+/// broker, or a fill the broker no longer lists, is not seen.
+#[derive(Debug, PartialEq)]
+struct Holds {
+    positions: usize,
+    orders: usize,
+    pairs: Vec<String>,
+    /// `position:<id>` and `order:<client id>`, sorted.
+    ids: Vec<String>,
+}
+
+fn broker_holds(venue: &dyn Venue, account: &BoundAccount) -> Result<Holds, Response> {
+    let unread = || {
+        refuse(
+            503,
+            "FX_LEDGER_BROKER_UNREAD",
+            "取引先の建玉と注文を読めなかったので、記録を作り直しません。取引先に何も出していません",
+        )
+    };
+    let held = positions(venue, account).map_err(|_| unread())?;
+    // No day: the orders that are open, whichever day they were sent (what the provider answers for a call with no day is asked of it
+    // in `known-limits` R67: a provider that lists only the day's would not show an order left from before).
+    let Called::Ok(answer) = venue.call("orders.list", &params_of(account)) else {
+        return Err(unread());
+    };
+    let rows = answer["orders"].as_array().ok_or_else(unread)?;
+    let open: Vec<&Value> = rows
+        .iter()
+        .filter(|o| matches!(o["state"].as_str(), Some("PENDING" | "PARTIALLY_FILLED")))
+        .collect();
+    let mut pairs: Vec<String> = held
+        .iter()
+        .map(|p| p.pair.clone())
+        .chain(
+            open.iter()
+                .filter_map(|o| o["instrument"]["symbol"].as_str().map(str::to_owned)),
+        )
+        .collect();
+    pairs.sort();
+    pairs.dedup();
+    let mut ids: Vec<String> = held
+        .iter()
+        .map(|p| format!("position:{}", p.id))
+        .chain(open.iter().map(|o| {
+            let id = o["client_id"]
+                .as_str()
+                .or_else(|| o["order_id"].as_str())
+                .unwrap_or_default();
+            format!("order:{id}")
+        }))
+        .collect();
+    ids.sort();
+    Ok(Holds {
+        positions: held.len(),
+        orders: open.len(),
+        pairs,
+        ids,
+    })
+}
+
+/// What a person at the screen would say they had seen, as the broker holds it now (for the tests).
+#[cfg(test)]
+pub(crate) fn seen_now(venue: &dyn Venue, account: &BoundAccount) -> Value {
+    let holds = broker_holds(venue, account)
+        .ok()
+        .expect("the broker is read");
+    json!({"positions": holds.positions, "orders": holds.orders, "pairs": holds.pairs, "ids": holds.ids})
+}
+
+/// Whether what the person said they had seen (`accept_open: {positions, orders, pairs, ids?}`) is what the broker holds now. A
+/// count, a pair or (when given) an id that is not the same is not accepted: what was seen is not what is there.
+fn accepted(said: &Value, now: &Holds) -> bool {
+    let strings = |value: &Value| -> Option<Vec<String>> {
+        let mut all: Vec<String> = value
+            .as_array()?
+            .iter()
+            .map(|v| v.as_str().map(str::to_owned))
+            .collect::<Option<_>>()?;
+        all.sort();
+        all.dedup();
+        Some(all)
+    };
+    said["positions"].as_u64() == Some(now.positions as u64)
+        && said["orders"].as_u64() == Some(now.orders as u64)
+        && strings(&said["pairs"]).is_some_and(|pairs| pairs == now.pairs)
+        && (said["ids"].is_null() || strings(&said["ids"]).is_some_and(|ids| ids == now.ids))
+}
+
+/// `POST /api/fx/ledger/restart` `{account, kind: "manual"|"auto", human_confirmed: true, accept_open?: {positions, orders, pairs, ids?}}`: the person has looked
+/// at the broker's positions and orders, and has the ledger made again without its missing months. Only for a ledger that was made
+/// and is gone, or a month of it (`MISSING`). The Service reads the broker's positions and open orders first: not read, nothing is
+/// made again (503 `FX_LEDGER_BROKER_UNREAD`); some held and `accept_open` not naming what is held now, nothing is made again (409
+/// `FX_LEDGER_BROKER_HOLDS`, with the counts, pairs and ids: the person has seen them and says them again in `accept_open`); none held, or `accept_open` the same as what is held,
+/// the months that are gone are taken out of the mark (the lines of the other months stay; with every month gone the mark goes).
+/// What the broker holds from before is not the Service's to manage after this (no line of the ledger names it), and an automatic
+/// entry may be ordered again. What is known is only what the broker holds now.
+fn ledger_restart(
+    data_root: &Path,
+    account: &BoundAccount,
+    venue: &dyn Venue,
+    body: &Value,
+    now: i64,
+    log: &dyn Fn(Value),
+) -> Answer {
+    if body["human_confirmed"] != true {
+        return Err(invalid(
+            "記録を作り直して再開するには、本人の確かめ（human_confirmed）が要ります",
+        ));
+    }
+    let ledger = match body["kind"].as_str() {
+        Some("manual") => Ledger::new(data_root, &account.account_id),
+        Some("auto") => auto::ledger(data_root, &account.account_id),
+        _ => return Err(invalid("kind は manual か auto です")),
+    };
+    let not_missing = || {
+        refuse(
+            409,
+            "FX_LEDGER_NOT_MISSING",
+            "この記録は、見つからない状態ではないので、作り直しません",
+        )
+    };
+    let gone_of = |ledger: &Ledger| match ledger.months() {
+        Err(error) => error
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<Missing>())
+            .map(|Missing(months)| months.clone())
+            .ok_or_else(not_missing),
+        Ok(_) => Err(not_missing()),
+    };
+    if let Err(not) = gone_of(&ledger) {
+        lock(&RESTART_READS).remove(&ledger.dir);
+        return Err(not);
+    }
+    // What the person says they saw is a count, the pairs and the ids, not a yes: `true` does not say what it was.
+    if !matches!(body["accept_open"], Value::Null | Value::Object(_)) {
+        return Err(invalid(
+            "accept_open は、見せた建玉と注文の件数・ペア・識別（positions, orders, pairs, ids）を添えます",
+        ));
+    }
+    let holds = broker_holds(venue, account)?;
+    // Orders on their way to the broker are not seen by a read: a restart goes through only some time after a read of the broker
+    // went through after the stop (the first one is kept, the time counts from it).
+    let first = *lock(&RESTART_READS)
+        .entry(ledger.dir.clone())
+        .or_insert(now);
+    let ready_in_ms = (first + RESTART_AFTER_READ_MS - now).max(0);
+    let shown = |code: &str, message: &str| {
+        Response::json(
+            409,
+            &json!({"error": {"code": code, "message": message},
+                "positions": holds.positions, "orders": holds.orders, "pairs": holds.pairs,
+                "ids": holds.ids, "ready_in_ms": ready_in_ms}),
+        )
+    };
+    // Held, and what the person accepted is not what is held now (nothing accepted, or something more, less or other since they
+    // looked, the wait of the 30 seconds included): said again, with what is held now.
+    if holds.positions + holds.orders > 0 && !accepted(&body["accept_open"], &holds) {
+        return Err(shown(
+            "FX_LEDGER_BROKER_HOLDS",
+            "取引先に建玉または未約定の注文が残っています。作り直すと、これらは QuantsDig の管理から外れ、全自動は新しく注文を出す事があります。見せた件数と今の件数が同じ事を確かめた上で、accept_open にその件数を添えて、もう一度押してください",
+        ));
+    }
+    if ready_in_ms > 0 {
+        return Err(shown(
+            "FX_LEDGER_RESTART_WAIT",
+            "取引先の建玉と注文を読みました。送ったばかりの注文が取引先に届くのを待つため、しばらくしてからもう一度押してください",
+        ));
+    }
+    let (positions, orders) = (holds.positions, holds.orders);
+    let _work = lock(&WORK);
+    let gone = gone_of(&ledger)?;
+    let files = existing_months(&ledger.dir);
+    let _marks = lock(&MARKS);
+    match mark_state(&ledger.dir).map_err(not_written)? {
+        Some(mark) => {
+            if files.is_empty() {
+                if let Some(path) = mark_of(&ledger.dir) {
+                    std::fs::remove_file(path).map_err(not_written)?;
+                }
+            } else {
+                // Only the months that are gone go out, and a month that was shorter than it was known to be is taken as it is now;
+                // the other months stay as they were.
+                let kept = Mark {
+                    made_at: mark.made_at,
+                    months: files
+                        .iter()
+                        .map(|(month, length)| {
+                            let least = mark.months.get(month).copied().unwrap_or(0);
+                            (month.clone(), least.min(*length))
+                        })
+                        .collect(),
+                    pending: BTreeSet::new(),
+                    legacy: false,
+                };
+                put_mark(&ledger.dir, &kept).map_err(not_written)?;
+            }
+        }
+        None => return Err(not_missing()),
+    }
+    forget(&ledger.dir);
+    lock(&RESTART_READS).remove(&ledger.dir);
+    log(
+        json!({"event": "fx_ledger_restarted", "kind": body["kind"], "at": now,
+        "missing_months": gone, "positions": positions, "orders": orders,
+        "accept_open": body["accept_open"].is_object()}),
+    );
+    wake();
+    Ok(Response::json(
+        200,
+        &json!({"account": account.account_id, "kind": body["kind"], "restarted": true,
+            "missing_months": gone, "broker": {"positions": positions, "orders": orders},
+            "checked": "NOW_AT_BROKER_ONLY"}),
+    ))
+}
+
+/// The months of the ledger in `dir` that have a file, and how long each file is.
+fn existing_months(dir: &Path) -> BTreeMap<String, u64> {
+    let Ok(listing) = std::fs::read_dir(dir) else {
+        return BTreeMap::new();
+    };
+    listing
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|e| e == "ndjson"))
+        .filter_map(|path| {
+            let month = path.file_stem()?.to_str()?.to_owned();
+            let meta = std::fs::metadata(&path)
+                .ok()
+                .filter(std::fs::Metadata::is_file)?;
+            Some((month, meta.len()))
+        })
+        .collect()
 }
 
 /// A data root whose orders a worker looks at, the hub its accounts' providers are reached
@@ -3765,7 +4514,9 @@ fn look_at(
         let qrp_strategy::live::Account::Bound(account) = account else {
             continue;
         };
-        if !Ledger::new(data_root, &account.account_id).dir.is_dir() {
+        // A ledger that was made and is gone is looked at too (its mark is there): the look says it cannot be read.
+        let dir = Ledger::new(data_root, &account.account_id).dir.clone();
+        if !dir.is_dir() && !made(&dir).unwrap_or(true) {
             continue;
         }
         let venue = HubVenue {
@@ -3806,6 +4557,9 @@ fn look_account(
     for line in lines {
         if line["event"] == "fx_ledger_unreadable_long" {
             tell(auto::LEDGER_UNREAD_SUBJECT, auto::LEDGER_UNREAD_TEXT);
+        }
+        if line["event"] == "fx_ledger_missing_long" {
+            tell(auto::LEDGER_MISSING_SUBJECT, auto::LEDGER_MISSING_TEXT);
         }
         log(line);
     }

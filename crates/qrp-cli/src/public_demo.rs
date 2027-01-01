@@ -336,6 +336,8 @@ mod tests {
             ("GET", "fx/auto/outcomes"),
             ("GET", "fx/orders"),
             ("POST", "fx/orders"),
+            ("GET", "fx/ledger"),
+            ("POST", "fx/ledger/restart"),
             ("GET", "fx/positions"),
             ("POST", "fx/positions"),
             ("GET", "fx/book"),

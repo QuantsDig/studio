@@ -3415,3 +3415,408 @@ fn the_worker_says_in_the_log_when_a_ledger_cannot_be_read_and_when_it_can_again
     assert!(awake(), "the looks go on while that time is open");
     assert!(told.borrow().is_empty(), "not told for a short time");
 }
+
+/// What a month that is gone does to the signals of a marked binding, with no result unknown anywhere: the month with the entry
+/// of the position held is taken away. The exit and the next entry are not sent (the exit would not find its position, and the
+/// entry would be a second one), nothing the broker holds (the position, its stop and take-profit) is taken off, and the worker
+/// says the ledger is missing, once, and tells the person after a while.
+#[test]
+fn a_month_with_the_entry_of_a_held_position_gone_stops_the_exit_and_the_next_entry() {
+    let _one = super::super::auto::one_worker();
+    let m = Marked::new();
+    m.call(&mark(), &signal(true, T0));
+    assert!(m.look(), "a position is held");
+    assert_eq!(m.desk.fake.positions.borrow().len(), 1);
+    let sent = m.desk.fake.placed().len();
+    // The folder is moved (the month files with it).
+    let dir = ledger(m.desk.dir.path(), "a9").dir.clone();
+    let aside = dir.with_extension("aside");
+    std::fs::rename(&dir, &aside).unwrap();
+    let missing = |answer: Result<(), Response>| {
+        let (status, body) = body(Err(answer.expect_err("not sent")));
+        (status, body["error"]["code"].clone())
+    };
+    let try_call = |signal: &Signal| {
+        m.bind(Some(&mark()));
+        m.record.set(Some((signal.entry, signal.decided)));
+        called(
+            m.desk.dir.path(),
+            &m.desk.account,
+            &m.desk.fake,
+            &mark(),
+            signal,
+            &|_, _| m.record.get(),
+            &|line| m.log.borrow_mut().push(line),
+        )
+    };
+    m.desk.later(2 * BAR);
+    assert_eq!(
+        missing(try_call(&signal(false, T0 + 2 * BAR))),
+        (503, json!("FX_LEDGER_MISSING"))
+    );
+    m.desk.later(BAR);
+    assert_eq!(
+        missing(try_call(&signal(true, T0 + 3 * BAR))),
+        (503, json!("FX_LEDGER_MISSING"))
+    );
+    // Started again meanwhile: the same.
+    forgotten(&dir);
+    assert_eq!(
+        missing(try_call(&signal(true, T0 + 3 * BAR))),
+        (503, json!("FX_LEDGER_MISSING"))
+    );
+    assert_eq!(m.desk.fake.placed().len(), sent, "no order");
+    assert_eq!(m.methods("orders.cancel"), 0, "nothing taken off");
+    assert_eq!(
+        m.desk.fake.positions.borrow().len(),
+        1,
+        "the position stays"
+    );
+    // The worker's looks say so in the log once, and tell the person after a while.
+    let said = RefCell::new(Vec::<Value>::new());
+    let record = |_: &str, _: &str| m.record.get();
+    let key_now = m.desk.fake.now.get();
+    for n in 0..3 {
+        assert!(super::super::auto::tick_and_say(
+            m.desk.dir.path(),
+            &m.desk.account,
+            &m.desk.fake,
+            &record,
+            &|line| said.borrow_mut().push(line),
+            key_now + n * 30_000,
+        ));
+    }
+    let begun = said
+        .borrow()
+        .iter()
+        .filter(|l| l["event"] == "fx_ledger_unreadable" && l["why"] == "missing")
+        .count();
+    assert_eq!(begun, 1, "{said:?}");
+    assert!(super::super::auto::tick_and_say(
+        m.desk.dir.path(),
+        &m.desk.account,
+        &m.desk.fake,
+        &record,
+        &|line| said.borrow_mut().push(line),
+        key_now + LEDGER_UNREAD_TELLS_MS,
+    ));
+    let long: Vec<Value> = said
+        .borrow()
+        .iter()
+        .filter(|l| l["event"] == "fx_ledger_missing_long")
+        .cloned()
+        .collect();
+    assert_eq!(long.len(), 1);
+    assert_eq!(
+        told_of(&long[0]).map(|(subject, _)| subject),
+        Some(super::super::auto::LEDGER_MISSING_SUBJECT)
+    );
+    assert_eq!(m.desk.fake.placed().len(), sent);
+    // Put back: the exit closes the position it opened (and takes the resting stop off), as it would have.
+    std::fs::rename(&aside, &dir).unwrap();
+    forgotten(&dir);
+    assert!(try_call(&signal(false, T0 + 2 * BAR)).is_ok());
+    assert_eq!(m.methods("orders.cancel"), 1);
+    assert!(m.desk.fake.positions.borrow().is_empty());
+}
+
+/// While the auto ledger is gone (or cannot be read) the person can still take a mark off, and only that: no line is written, the
+/// ledger is not made again by it, the binding is stopped in the file of the watching, and it is said in the log. Put or changed
+/// is refused as before. After the person's restart the binding is still off.
+#[test]
+fn a_mark_can_be_taken_off_while_the_ledger_is_gone_or_unreadable_and_stays_off_after_the_restart()
+{
+    let _one = super::super::auto::one_worker();
+    for gone in [true, false] {
+        let m = Marked::new();
+        m.call(&mark(), &signal(true, T0));
+        assert!(m.look(), "a position is held");
+        let root = m.desk.dir.path();
+        let dir = ledger(root, "a9").dir.clone();
+        let aside = dir.with_extension("aside");
+        let before = m.lines("signal").len();
+        let kept = if gone {
+            std::fs::rename(&dir, &aside).unwrap();
+            forgotten(&dir);
+            None
+        } else {
+            Some(super::unread::unreadable(&ledger(root, "a9")))
+        };
+        if !gone {
+            forgotten(&dir);
+        }
+        let now = m.desk.fake.now.get();
+        // Put or changed: refused (the line of the mark cannot be written; the screen's route reads the account first, which this
+        // desk has not).
+        let adopt = || {
+            super::super::auto::adopted(
+                root,
+                "a9",
+                ("USD_JPY", &json!({"id": "s47"})),
+                Some(&mark()),
+                now,
+            )
+        };
+        let (status, refused) = body(Err(adopt().expect_err("refused")));
+        assert_eq!(status, 503, "{refused}");
+        // Off: let through.
+        let off = json!({"human_confirmed": true, "auto": null});
+        crate::fx_watch::mark(root, ("USD_JPY", "s47"), &off, now)
+            .unwrap_or_else(|_| panic!("taking a mark off is let through"));
+        let watch = crate::fx_watch::read_watch(root).ok().unwrap();
+        assert!(watch.pairs["USD_JPY"][0].auto.is_none(), "stopped");
+        let said = std::fs::read_dir(root.join("fx").join("log"))
+            .unwrap()
+            .map(|f| std::fs::read_to_string(f.unwrap().path()).unwrap())
+            .collect::<String>();
+        assert_eq!(
+            said.matches("fx_auto_mark_off_without_ledger").count(),
+            1,
+            "{said}"
+        );
+        assert!(
+            said.contains(if gone {
+                "\"missing\""
+            } else {
+                "\"unreadable\""
+            }),
+            "{said}"
+        );
+        // Nothing was written to the ledger, and the ledger was not made again.
+        match kept {
+            None => assert!(!dir.exists(), "not made again"),
+            Some(ref aside) => {
+                super::unread::readable(aside);
+                forgotten(&dir);
+            }
+        }
+        if gone {
+            // Still missing: not made again, and the mark still cannot be put.
+            assert!(adopt().is_err());
+            // The person's restart (the broker holds the position: said so).
+            let log = |_: Value| {};
+            let ask = |accept: bool| {
+                body(crate::fx_orders::ledger_restart(
+                    root,
+                    &m.desk.account,
+                    &m.desk.fake,
+                    &json!({"kind": "auto", "human_confirmed": true, "accept_open": if accept { crate::fx_orders::seen_now(&m.desk.fake, &m.desk.account) } else { Value::Null }}),
+                    m.desk.fake.now.get(),
+                    &log,
+                ))
+            };
+            assert_eq!(ask(false).1["error"]["code"], "FX_LEDGER_BROKER_HOLDS");
+            m.desk.later(31_000);
+            assert_eq!(ask(true).0, 200);
+            std::fs::rename(&aside, &dir).ok();
+        }
+        // After it: still off, and what the taking off let go of is not let go of by it.
+        let watch = crate::fx_watch::read_watch(root).ok().unwrap();
+        assert!(watch.pairs["USD_JPY"][0].auto.is_none(), "still off");
+        if !gone {
+            assert_eq!(m.lines("signal").len(), before);
+            assert!(m.lines("gone").is_empty(), "nothing was let go of");
+        }
+    }
+}
+
+/// An entry whose mark cannot be rewritten is not sent, and is not an entry of which nothing is known: the next call of the
+/// binding is not held back for it.
+#[test]
+fn an_entry_not_sent_for_its_mark_does_not_hold_back_the_next_one() {
+    let _one = super::super::auto::one_worker();
+    let m = Marked::new();
+    m.call(&mark(), &signal(true, T0));
+    assert_eq!(entries_sent(&m), 1);
+    // The exit closes it (no mark in the way yet).
+    m.desk.later(2 * BAR);
+    m.call(&mark(), &signal(false, T0 + 2 * BAR));
+    assert!(m.desk.fake.positions.borrow().is_empty());
+    let tmp = m
+        .desk
+        .dir
+        .path()
+        .join("ledger-made/auto-a9.json")
+        .with_extension("json.tmp");
+    std::fs::create_dir(&tmp).unwrap();
+    m.desk.later(BAR);
+    m.call(&mark(), &signal(true, T0 + 3 * BAR));
+    assert_eq!(entries_sent(&m), 1, "not sent");
+    let plans = m.lines("plan");
+    let last = plans.last().expect("the plan of the entry");
+    assert_eq!(
+        last["steps"][0]["state"],
+        json!("PLANNED"),
+        "the line before the SENT one"
+    );
+    std::fs::remove_dir(&tmp).unwrap();
+    m.desk.later(BAR);
+    m.call(&mark(), &signal(true, T0 + 4 * BAR));
+    assert_eq!(
+        entries_sent(&m),
+        2,
+        "not held back as one with no known result"
+    );
+}
+
+/// The exit of a position with a stop takes the stop off first and then closes. The mark that cannot be rewritten stops it before
+/// the cancel, so that no stop is taken off without the close; and once the cancel went out, a failure goes on to the close.
+#[test]
+fn an_exit_whose_mark_cannot_be_rewritten_is_not_started_and_is_not_cut_in_two() {
+    let _one = super::super::auto::one_worker();
+    for after_the_cancel in [false, true] {
+        let m = Marked::new();
+        m.call(&mark(), &signal(true, T0));
+        assert!(m.look(), "a position is held");
+        let sent = m.desk.fake.placed().len();
+        let tmp = std::path::Path::new(m.desk.dir.path())
+            .join("ledger-made/auto-a9.json")
+            .with_extension("json.tmp");
+        if after_the_cancel {
+            *m.desk.fake.block_after_cancel.borrow_mut() = Some(tmp.clone());
+        } else {
+            std::fs::create_dir(&tmp).unwrap();
+        }
+        m.desk.later(2 * BAR);
+        m.bind(Some(&mark()));
+        m.record.set(Some((false, T0 + 2 * BAR)));
+        let _ = called(
+            m.desk.dir.path(),
+            &m.desk.account,
+            &m.desk.fake,
+            &mark(),
+            &signal(false, T0 + 2 * BAR),
+            &|_, _| m.record.get(),
+            &|line| m.log.borrow_mut().push(line),
+        );
+        if after_the_cancel {
+            assert_eq!(m.methods("orders.cancel"), 1);
+            assert_eq!(m.desk.fake.placed().len(), sent + 1, "the close followed");
+            assert!(m.desk.fake.positions.borrow().is_empty());
+            assert!(
+                m.log
+                    .borrow()
+                    .iter()
+                    .any(|l| l["event"] == "fx_ledger_mark_not_written")
+            );
+        } else {
+            assert_eq!(m.methods("orders.cancel"), 0, "no stop was taken off");
+            assert_eq!(m.desk.fake.placed().len(), sent, "no close");
+            assert_eq!(m.desk.fake.positions.borrow().len(), 1);
+        }
+    }
+}
+
+/// A limit that rests when its month is gone: it is not taken off while the ledger is missing (nothing is sent, nothing is
+/// cancelled), and it is taken off when its time is over once the month is back. When the ledger is made again by the person
+/// instead, the limit is one of the orders the broker holds (the restart tells it and has it said again), and is not the
+/// Service's to take off any more.
+#[test]
+fn a_limit_that_rests_when_its_month_is_gone_is_not_taken_off_until_it_is_back() {
+    let _one = super::super::auto::one_worker();
+    let m = Marked::new();
+    m.desk.fake.rest_entries.set(1);
+    m.call(&mark(), &signal(true, T0));
+    assert_eq!(m.desk.fake.orders.borrow()[0]["state"], "PENDING");
+    let dir = ledger(m.desk.dir.path(), "a9").dir.clone();
+    let aside = dir.with_extension("aside");
+    std::fs::rename(&dir, &aside).unwrap();
+    forgotten(&dir);
+    // Its time is over; the ledger is missing: no cancel.
+    m.desk.later(BAR + 6_000);
+    let looked = tick(
+        m.desk.dir.path(),
+        &m.desk.account,
+        &m.desk.fake,
+        &|_, _| m.record.get(),
+        &|_| {},
+    );
+    assert_eq!(looked.err().map(|r| r.status), Some(503));
+    assert_eq!(m.methods("orders.cancel"), 0);
+    assert_eq!(m.desk.fake.orders.borrow()[0]["state"], "PENDING");
+    // The person makes it again without it coming back: the broker's open order is told, and counts as one that is held.
+    let restart = |accept: bool, kind: &str| {
+        let log = |_: Value| {};
+        body(ledger_restart(
+            m.desk.dir.path(),
+            &m.desk.account,
+            &m.desk.fake,
+            &json!({"kind": kind, "human_confirmed": true, "accept_open": if accept { crate::fx_orders::seen_now(&m.desk.fake, &m.desk.account) } else { Value::Null }}),
+            m.desk.fake.now.get(),
+            &log,
+        ))
+    };
+    let (status, answer) = restart(false, "auto");
+    assert_eq!(
+        (status, &answer["error"]["code"], &answer["orders"]),
+        (409, &json!("FX_LEDGER_BROKER_HOLDS"), &json!(1)),
+        "{answer}"
+    );
+    assert_eq!(answer["pairs"], json!(["USD_JPY"]));
+    // Back instead: taken off at the next look (its time is over).
+    std::fs::rename(&aside, &dir).unwrap();
+    forgotten(&dir);
+    m.look();
+    assert_eq!(m.methods("orders.cancel"), 1);
+    assert_eq!(m.desk.fake.orders.borrow()[0]["state"], "CANCELLED");
+}
+
+/// The lines after the one that says the entry was sent are gone (the answer, the fill): the month is not missing, and the
+/// entry reads as an order of which nothing is known: no second entry is sent for the next signal, and nothing is taken off.
+/// The same for a close: the exit that was sent and whose lines after it are gone is not sent again.
+#[test]
+fn lines_after_the_sent_line_gone_stop_the_next_entry_and_the_exit_is_not_sent_again() {
+    let _one = super::super::auto::one_worker();
+    let least_of = |m: &Marked| -> (u64, std::path::PathBuf) {
+        let text =
+            std::fs::read_to_string(m.desk.dir.path().join("ledger-made/auto-a9.json")).unwrap();
+        let mark: Value = serde_json::from_str(&text).unwrap();
+        let (month, least) = mark["months"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .next_back()
+            .map(|(k, v)| (k.clone(), v.as_u64().unwrap()))
+            .unwrap();
+        (
+            least,
+            ledger(m.desk.dir.path(), "a9")
+                .dir
+                .join(format!("{month}.ndjson")),
+        )
+    };
+    let cut_to_floor = |m: &Marked| {
+        let (least, file) = least_of(m);
+        let bytes = std::fs::read(&file).unwrap();
+        assert!(bytes.len() as u64 > least, "lines follow the sent line");
+        std::fs::write(&file, &bytes[..least as usize]).unwrap();
+        forgotten(&ledger(m.desk.dir.path(), "a9").dir);
+    };
+    // The entry.
+    let m = Marked::new();
+    m.call(&mark(), &signal(true, T0));
+    assert_eq!(m.desk.fake.placed().len(), 1);
+    cut_to_floor(&m);
+    m.desk.later(2 * BAR);
+    m.record.set(Some((true, T0 + 2 * BAR)));
+    m.call(&mark(), &signal(true, T0 + 2 * BAR));
+    assert_eq!(m.desk.fake.placed().len(), 1, "no second entry");
+    assert_eq!(m.methods("orders.cancel"), 0);
+    // The exit: its lines after the sent line are gone; it is not sent again.
+    let m = Marked::new();
+    m.call(&mark(), &signal(true, T0));
+    assert!(m.look());
+    m.desk.later(2 * BAR);
+    m.call(&mark(), &signal(false, T0 + 2 * BAR));
+    let sent = m.desk.fake.placed().len();
+    assert_eq!(sent, 2);
+    cut_to_floor(&m);
+    m.desk.later(BAR);
+    m.look();
+    m.record.set(Some((false, T0 + 2 * BAR)));
+    m.call(&mark(), &signal(false, T0 + 2 * BAR));
+    assert!(
+        m.desk.fake.placed().len() == sent,
+        "the close is not sent a second time over a position that is not known to be closed"
+    );
+}
