@@ -1643,10 +1643,18 @@ fn strangers_of(
     position: &Position,
     known: &BTreeSet<String>,
 ) -> Option<Strangers> {
+    Some(strangers_in(&open_orders(venue, account)?, position, known))
+}
+
+/// The orders the broker lists (no day: the open ones, whichever day they were sent); `None` when they cannot be read.
+fn open_orders(venue: &dyn Venue, account: &BoundAccount) -> Option<Vec<Value>> {
     let Called::Ok(answer) = venue.call("orders.list", &params_of(account)) else {
         return None;
     };
-    let rows = answer["orders"].as_array()?;
+    answer["orders"].as_array().cloned()
+}
+
+fn strangers_in(rows: &[Value], position: &Position, known: &BTreeSet<String>) -> Strangers {
     let mut found = Strangers::default();
     for record in rows {
         match stranger(record, position, known) {
@@ -1655,7 +1663,83 @@ fn strangers_of(
             None => {}
         }
     }
-    Some(found)
+    found
+}
+
+/// How long the counts read for the answer about positions are kept (a screen asks for the positions every few seconds, and a
+/// provider's list may take a request a page): one read for all the positions of an account.
+const ORDERS_KEPT_MS: i64 = 10_000;
+
+/// The most the kept counts take in memory, all accounts together, in bytes (an entry is the account's key and a number for each
+/// position: a few hundred bytes). What would take more is not kept (and is read again at the next answer). The rows of the list
+/// are not kept, only the counts.
+const ORDERS_KEPT_BYTES: usize = 64 * 1024;
+
+/// For each ledger (by its folder): when the counts were read, and for each position the closing orders that may be its own; `None`
+/// when the orders could not be read.
+type KeptCounts = BTreeMap<(PathBuf, String), (i64, Option<BTreeMap<String, usize>>)>;
+
+static KEPT_ORDERS: Mutex<KeptCounts> = Mutex::new(BTreeMap::new());
+
+fn kept_bytes(kept: &KeptCounts) -> usize {
+    kept.iter()
+        .map(|((dir, account), (_, counts))| {
+            dir.as_os_str().len()
+                + account.len()
+                + 32
+                + counts.as_ref().map_or(0, |counts| {
+                    counts.keys().map(|id| id.len() + 24).sum::<usize>()
+                })
+        })
+        .sum()
+}
+
+/// The kept counts are dropped (this Service sent something, or is about to: what it holds is no longer what the broker has).
+fn forget_orders(data_root: &Path, account: &BoundAccount) {
+    lock(&KEPT_ORDERS).remove(&(data_root.to_path_buf(), account.account_id.clone()));
+}
+
+/// How many closing orders of the broker's open orders may be `position`'s and are not in `known`; `None` when the orders could not
+/// be read. The orders are read once for all `positions` of the account and the counts kept for [`ORDERS_KEPT_MS`]; what is kept
+/// that is old is dropped whenever something is kept, and the whole is held to [`ORDERS_KEPT_BYTES`].
+fn closing_orders_of(
+    data_root: &Path,
+    account: &BoundAccount,
+    venue: &dyn Venue,
+    now: i64,
+    positions: &[Position],
+    known: &BTreeSet<String>,
+    position: &Position,
+) -> Option<usize> {
+    let key = (data_root.to_path_buf(), account.account_id.clone());
+    if let Some((at, counts)) = lock(&KEPT_ORDERS).get(&key)
+        && (0..ORDERS_KEPT_MS).contains(&(now - at))
+    {
+        // Not read at the time: not read again at once.
+        let counts = counts.as_ref()?;
+        if let Some(count) = counts.get(&position.id) {
+            return Some(*count);
+        }
+    }
+    let counts: Option<BTreeMap<String, usize>> = open_orders(venue, account).map(|rows| {
+        positions
+            .iter()
+            .map(|p| {
+                let found = strangers_in(&rows, p, known);
+                (p.id.clone(), found.of_position + found.maybe)
+            })
+            .collect()
+    });
+    let count = counts
+        .as_ref()
+        .and_then(|counts| counts.get(&position.id).copied());
+    let mut kept = lock(&KEPT_ORDERS);
+    kept.retain(|_, (at, _)| (0..ORDERS_KEPT_MS).contains(&(now - *at)));
+    kept.insert(key.clone(), (now, counts));
+    if kept_bytes(&kept) > ORDERS_KEPT_BYTES {
+        kept.remove(&key);
+    }
+    count
 }
 
 /// The client ids of every step of the plans.
@@ -3850,6 +3934,7 @@ pub(crate) fn post(
     log: &dyn Fn(Value),
 ) -> Answer {
     let ledger = Ledger::new(data_root, &account.account_id);
+    forget_orders(data_root, account);
     if body["dry_run"] == Value::Bool(true) {
         // What guards a position is read again before it is planned around; a new position
         // needs no such look (it is the fast path).
@@ -4228,7 +4313,13 @@ pub(crate) fn held(
         .filter(|f| f["origin"] == "qrp" && f["position_effect"] == "OPEN")
         .map(|f| &f["position"])
         .collect();
-    let rows: Vec<Value> = positions(venue, account)?
+    let known_ids = {
+        let mut ids = ids_of(&plans);
+        ids.extend(ids_of(&for_signals));
+        ids
+    };
+    let held_positions = positions(venue, account)?;
+    let rows: Vec<Value> = held_positions
         .iter()
         .map(|p| {
             // Opened for a signal: its guard is in the signals' ledger.
@@ -4291,6 +4382,32 @@ pub(crate) fn held(
             let to_yen = worth(venue, &p.pair, Decimal::ONE, p.avg_price)
                 .zip(venue.quote(&p.pair).map(|q| (q.bid + q.ask) / Decimal::from(2)))
                 .map(|(one, middle)| one / middle);
+            let origin = match by_signal {
+                Some(_) => "auto",
+                None if ours => "qrp",
+                None => "outside",
+            };
+            // Whether the ledger's word on the stop is the whole of it: a position that is not in the ledger (`outside`) with no stop
+            // in it may have one at the broker (`stop_known: false`; it is not "no stop"). Then the broker's open orders are read
+            // (once for all the positions, the counts kept for a few seconds) for the closing orders that may be this position's and that the
+            // ledger does not know: how many, or null when they could not be read.
+            let stop_known = !(origin == "outside"
+                && !protect
+                    .as_ref()
+                    .is_some_and(|protect| protect["covered"] == true));
+            let at_broker = (!stop_known)
+                .then(|| {
+                    closing_orders_of(
+                        data_root,
+                        account,
+                        venue,
+                        now,
+                        &held_positions,
+                        &known_ids,
+                        p,
+                    )
+                })
+                .flatten();
             json!({
                 "position": p.id, "pair": p.pair, "side": p.side, "size": text(p.size),
                 "avg_price": p.avg_price.map(text), "opened_at": ms_of(&p.opened_at),
@@ -4305,11 +4422,9 @@ pub(crate) fn held(
                     None => json!(protect.as_ref().map(|p| p["spread_warning"].clone())),
                 },
                 "guard_term": stage,
-                "origin": match by_signal {
-                    Some(_) => "auto",
-                    None if ours => "qrp",
-                    None => "outside",
-                },
+                "origin": origin,
+                "stop_known": stop_known,
+                "closing_orders_at_broker": at_broker,
                 // The Strategy whose call it was opened for (null unless `auto`).
                 "strategy": by_signal.map(|entry| entry.plan["auto"]["strategy"].clone()),
             })
