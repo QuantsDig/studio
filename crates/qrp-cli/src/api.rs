@@ -1108,6 +1108,20 @@ impl App {
                 )
                 .unwrap_or_else(|| Err(Response::error(404, "NOT_FOUND", "no such API")))
             }
+            // Whether the ledgers of an account are there, and making a ledger that was made and is gone again (this screen only).
+            (_, ["fx", "ledger"]) | (_, ["fx", "ledger", "restart"]) => {
+                let made_up = self.fx_orders_of(request, &body);
+                crate::fx_orders::route(
+                    made_up.as_ref().map_or(&self.data_root, |s| &s.place),
+                    made_up.as_ref().map_or(&self.hub, |s| &s.hub),
+                    &self.live,
+                    method,
+                    &segments[1..],
+                    &request.query,
+                    &body,
+                )
+                .unwrap_or_else(|| Err(Response::error(404, "NOT_FOUND", "no such API")))
+            }
             (_, ["fx", rest @ ("orders" | "positions" | "auto" | "book")]) => {
                 let made_up = self.fx_orders_of(request, &body);
                 crate::fx_orders::route(
@@ -3146,6 +3160,121 @@ mod tests {
         let history = std::fs::read_to_string(root.join("qql/history.jsonl")).unwrap_or_default();
         assert!(!history.contains("xtsjpy"), "{history}");
         assert!(!place.join("qql").exists());
+    }
+
+    /// The ledgers of an account are asked after and made again through the door of this machine's screen (the made-up venue's
+    /// account has a place of its own): the state, a ledger that was made and is gone told as such, the restart, and the answer
+    /// to a restart when the ledger is not gone. A LAN peer and the public demo do not reach it.
+    #[test]
+    fn the_ledgers_of_an_account_are_asked_after_and_made_again_at_the_screen() {
+        let (app, dir) = app(Some("192.168.1.0/24"));
+        let local = "127.0.0.1:8000";
+        let root = dir.path().join("data");
+        let first = qrp_data::Date::parse("2024-03-18").unwrap().0 as i64 * 86_400_000_000;
+        let bars: Vec<qrp_data::FxBar> = (0..180)
+            .map(|m| qrp_data::FxBar {
+                open_time: first + m * qrp_data::FX_MINUTE_MICROS,
+                bid: [150.0; 4],
+                ask: [150.002; 4],
+            })
+            .collect();
+        let plane = qrp_data::DataPlane::new(&root);
+        let mut ingest = plane.ingest().unwrap();
+        ingest.add_fx_bars("USD_JPY", &bars).unwrap();
+        ingest.publish().unwrap();
+        let on = Request {
+            body: json!({"on": true, "human_confirmed": true})
+                .to_string()
+                .into_bytes(),
+            ..request("127.0.0.1", "POST", "/api/fx/synthetic", local, None)
+        };
+        assert_eq!(app.handle(&on).status, 200);
+        let ask = |peer: &str, host: &str, method: &str, path: &str, body: Value| {
+            let response = app.handle(&Request {
+                body: body.to_string().into_bytes(),
+                ..request(peer, method, path, host, None)
+            });
+            (
+                response.status,
+                serde_json::from_slice::<Value>(&response.body).unwrap_or(Value::Null),
+            )
+        };
+        let get = || {
+            ask(
+                "127.0.0.1",
+                local,
+                "GET",
+                "/api/fx/ledger?account=x1",
+                json!({}),
+            )
+        };
+        let restart = |kind: &str| {
+            ask(
+                "127.0.0.1",
+                local,
+                "POST",
+                "/api/fx/ledger/restart",
+                json!({"account": "x1", "kind": kind, "human_confirmed": true}),
+            )
+        };
+        // Reached (not "no such API"): nothing was made yet.
+        let (status, answer) = get();
+        assert_eq!(status, 200, "{answer}");
+        assert_eq!(answer["ledgers"]["manual"]["state"], "NEW");
+        assert_eq!(answer["ledgers"]["auto"]["state"], "NEW");
+        // An account that does not exist is asked for by name, as the orders are.
+        assert_eq!(
+            ask(
+                "127.0.0.1",
+                local,
+                "GET",
+                "/api/fx/ledger?account=a1",
+                json!({})
+            )
+            .1["error"]["code"],
+            "ACCOUNT_NOT_FOUND"
+        );
+        // A ledger that was made (its mark is there) and is gone: told as missing, and made again by the restart alone.
+        let place = crate::fx_synthetic::dir(&root);
+        std::fs::create_dir_all(place.join("ledger-made")).unwrap();
+        std::fs::write(
+            place.join("ledger-made/manual-x1.json"),
+            b"{\"made_at\": 1}\n",
+        )
+        .unwrap();
+        assert_eq!(get().1["ledgers"]["manual"]["state"], "MISSING");
+        assert_eq!(get().1["ledgers"]["auto"]["state"], "NEW");
+        assert_eq!(restart("auto").1["error"]["code"], "FX_LEDGER_NOT_MISSING");
+        // Made again only after the broker is read (here it is not: the made-up venue has no process behind it in this test): not
+        // read, nothing is made again, and the ledger is still told as missing.
+        let (status, answer) = restart("manual");
+        assert_eq!(
+            (status, &answer["error"]["code"]),
+            (503, &json!("FX_LEDGER_BROKER_UNREAD")),
+            "{answer}"
+        );
+        assert_eq!(get().1["ledgers"]["manual"]["state"], "MISSING");
+        assert_eq!(get().1["ledgers"]["manual"]["missing_months"], json!([]));
+        // (The restart that goes through is tried in `fx_orders_tests.rs` against a venue that answers.)
+        std::fs::remove_file(place.join("ledger-made/manual-x1.json")).unwrap();
+        crate::fx_orders::forgotten(&place.join("fx/manual/x1"));
+        assert_eq!(get().1["ledgers"]["manual"]["state"], "NEW");
+        assert_eq!(
+            restart("manual").1["error"]["code"],
+            "FX_LEDGER_NOT_MISSING"
+        );
+        // Not at the door of a LAN peer, and not the public demo's.
+        for (method, path) in [
+            ("GET", "/api/fx/ledger?account=x1"),
+            ("POST", "/api/fx/ledger/restart"),
+        ] {
+            let (status, answer) = ask("192.168.1.20", "192.168.1.5:8000", method, path, json!({}));
+            assert_eq!(
+                (status, &answer["error"]["code"]),
+                (403, &json!("LAN_LOCAL_ONLY")),
+                "{method} {path}"
+            );
+        }
     }
 
     /// The made-up currency pair beside the real ones (runtime.md §1.6.2): turned on and off at
@@ -5674,6 +5803,9 @@ mod tests {
             ("GET", "/api/fx/positions?account=a1", false),
             ("GET", "/api/fx/auto?account=a1", false),
             ("GET", "/api/fx/auto/outcomes?account=a1", false),
+            // Whether the ledgers are there, and making one again: this machine's screen only.
+            ("GET", "/api/fx/ledger?account=a1", false),
+            ("POST", "/api/fx/ledger/restart", false),
             ("PUT", "/api/fx/watch/USD_JPY/s1/auto", false),
             ("PUT", "/api/fx/ticks/capture", false),
             ("GET", "/api/fx/ticks/capture", false),
@@ -5729,7 +5861,9 @@ mod tests {
             );
             let name = path.split('?').next().unwrap_or(path);
             let segments: Vec<&str> = name.trim_start_matches("/api/").split('/').collect();
-            if segments[..2] == ["fx", "orders"] || segments[..2] == ["fx", "positions"] {
+            if [["fx", "orders"], ["fx", "positions"], ["fx", "ledger"]]
+                .contains(&[segments[0], segments[1]])
+            {
                 assert!(!crate::remote::allows(method, &segments), "{path}");
             }
         }

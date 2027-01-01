@@ -66,6 +66,9 @@ struct Fake {
     refuse_markets: Cell<u32>,
     /// The next cancels of the legs of a filled order are taken and not finished at once.
     slow_cancels: Cell<u32>,
+    /// When the next cancel is taken, this folder is made (a place the mark is rewritten through, taken by a folder): the mark
+    /// cannot be rewritten for what is sent after the cancel.
+    block_after_cancel: RefCell<Option<std::path::PathBuf>>,
 }
 
 impl Fake {
@@ -101,6 +104,7 @@ impl Fake {
             rest_entries: Cell::new(0),
             refuse_markets: Cell::new(0),
             slow_cancels: Cell::new(0),
+            block_after_cancel: RefCell::new(None),
         };
         fake.rate("USD_JPY", "150.000", "150.004", T0);
         fake
@@ -357,6 +361,9 @@ impl Venue for Fake {
                 read_call(method, params, wire)
             }
             "orders.cancel" => {
+                if let Some(path) = self.block_after_cancel.borrow_mut().take() {
+                    std::fs::create_dir(path).unwrap();
+                }
                 let mut orders = self.orders.borrow_mut();
                 let legs_rest = |o: &Value| {
                     o["x-legs"].as_array().is_some_and(|legs| {
@@ -487,6 +494,17 @@ impl Desk {
         for quote in quotes.values_mut() {
             quote.at = self.fake.now.get();
         }
+    }
+
+    fn tick_fails(&self) -> bool {
+        tick(
+            self.dir.path(),
+            &self.account,
+            &self.fake,
+            self.fake.now.get(),
+            &none,
+        )
+        .is_err()
     }
 
     fn tick(&self) -> bool {
@@ -2187,6 +2205,7 @@ fn the_lines_kept_have_a_most() {
         ledgers: BTreeMap::new(),
         reads: 0,
         known: BTreeSet::new(),
+        marks: BTreeMap::new(),
     };
     let read = |keep: &mut Keep, ledger: &Ledger| {
         keep.read(&ledger.dir, &ledger.months().unwrap()).unwrap()
@@ -3820,6 +3839,946 @@ mod unread {
     }
 }
 
+/// 2026-12-31: a ledger whose mark ("it was made") is there and whose lines are gone is not an empty ledger, in a Service that was
+/// started again either: nothing is sent or judged from it until the person has made it again.
+mod made {
+    use super::*;
+
+    fn code(answer: (u16, Value)) -> (u16, Value) {
+        (answer.0, answer.1["error"]["code"].clone())
+    }
+
+    fn mark(desk: &Desk, kind: &str) -> PathBuf {
+        desk.dir
+            .path()
+            .join("ledger-made")
+            .join(format!("{kind}-{}.json", desk.account.account_id))
+    }
+
+    fn states(desk: &Desk) -> Value {
+        let answer = ledger_states(desk.dir.path(), &desk.account);
+        serde_json::from_slice::<Value>(&answer.body).unwrap()["ledgers"].clone()
+    }
+
+    fn restart_with(desk: &Desk, kind: &str, confirmed: bool, accept_open: bool) -> (u16, Value) {
+        let log = |_: Value| {};
+        body(ledger_restart(
+            desk.dir.path(),
+            &desk.account,
+            &desk.fake,
+            &json!({"kind": kind, "human_confirmed": confirmed, "accept_open": if accept_open { crate::fx_orders::seen_now(&desk.fake, &desk.account) } else { Value::Null }}),
+            desk.fake.now.get(),
+            &log,
+        ))
+    }
+
+    fn restart(desk: &Desk, kind: &str, confirmed: bool) -> (u16, Value) {
+        restart_with(desk, kind, confirmed, false)
+    }
+
+    /// The restart as a person makes it: the first press reads the broker and is told to wait, the next after the wait goes through.
+    fn restart_after_wait(desk: &Desk, kind: &str, accept_open: bool) -> (u16, Value) {
+        let first = restart_with(desk, kind, true, accept_open);
+        assert!([409, 200].contains(&first.0), "{first:?}");
+        if first.0 == 200 {
+            return first;
+        }
+        desk.later(RESTART_AFTER_READ_MS + 1);
+        restart_with(desk, kind, true, accept_open)
+    }
+
+    /// The folder `fx/` is taken away, and the process is started again (it remembers nothing).
+    fn gone(desk: &Desk) {
+        std::fs::remove_dir_all(desk.dir.path().join("fx")).unwrap();
+        forgotten(&Ledger::new(desk.dir.path(), &desk.account.account_id).dir);
+    }
+
+    /// QV scenario 4: the result of the first order is not known, the Service is started again, the ledger is gone, and a second
+    /// order is pressed: it is not sent, as it is not while the ledger is there.
+    #[test]
+    fn a_made_ledger_that_is_gone_after_a_restart_stops_the_orders() {
+        let desk = Desk::new();
+        desk.fake.lose_answer.set(true);
+        let (_, first) = desk.arm(buy(None));
+        let (_, second) = desk.arm(buy(None));
+        // Not made yet: no mark, and new.
+        assert_eq!(states(&desk)["manual"]["state"], "NEW");
+        assert!(!mark(&desk, "manual").exists());
+        desk.press(&first);
+        assert_eq!(desk.fake.placed().len(), 1);
+        assert!(
+            mark(&desk, "manual").exists(),
+            "the mark is written with the first line"
+        );
+        assert_eq!(states(&desk)["manual"]["state"], "OK");
+        gone(&desk);
+        assert_eq!(states(&desk)["manual"]["state"], "MISSING");
+        assert!(
+            states(&desk)["manual"]["since"].is_null(),
+            "the worker has not looked yet"
+        );
+        // The worker looks: when it first found it so is told.
+        let seen = std::cell::RefCell::new(Vec::<Value>::new());
+        let write = |line: Value| seen.borrow_mut().push(line);
+        let tell = |_: &str, _: &str| {};
+        let at = desk.fake.now.get();
+        assert!(look_account(
+            desk.dir.path(),
+            &desk.account,
+            &desk.fake,
+            at,
+            &tell,
+            &write
+        ));
+        assert!(
+            seen.borrow()
+                .iter()
+                .any(|l| l["event"] == "fx_ledger_unreadable" && l["why"] == "missing"),
+            "{seen:?}"
+        );
+        assert_eq!(states(&desk)["manual"]["since"], json!(at));
+        assert_eq!(code(desk.press(&second)), (503, json!("FX_LEDGER_MISSING")));
+        assert_eq!(code(desk.arm(buy(None))), (503, json!("FX_LEDGER_MISSING")));
+        assert!(
+            desk.tick_fails(),
+            "the look does not judge from a gone ledger"
+        );
+        assert_eq!(desk.fake.placed().len(), 1, "no second order");
+    }
+
+    /// The folder is there and has no month (emptied): the same.
+    #[test]
+    fn a_made_ledger_whose_folder_was_emptied_is_missing_too() {
+        let desk = Desk::new();
+        let (_, plan) = desk.arm(buy(None));
+        desk.press(&plan);
+        let ledger = Ledger::new(desk.dir.path(), &desk.account.account_id);
+        for month in ledger.months().unwrap() {
+            std::fs::remove_file(month).unwrap();
+        }
+        forgotten(&ledger.dir);
+        assert_eq!(states(&desk)["manual"]["state"], "MISSING");
+        assert_eq!(code(desk.arm(buy(None))), (503, json!("FX_LEDGER_MISSING")));
+    }
+
+    /// A ledger made before the marks were has its mark made at the first look, and nothing is stopped for it.
+    #[test]
+    fn a_ledger_made_before_the_marks_gets_its_mark_and_is_not_stopped() {
+        let desk = Desk::new();
+        let (_, plan) = desk.arm(buy(None));
+        desk.press(&plan);
+        std::fs::remove_dir_all(desk.dir.path().join("ledger-made")).unwrap();
+        forgotten(&Ledger::new(desk.dir.path(), &desk.account.account_id).dir);
+        assert_eq!(states(&desk)["manual"]["state"], "OK");
+        assert!(mark(&desk, "manual").exists());
+        // And now it is gone: stopped.
+        gone(&desk);
+        assert_eq!(states(&desk)["manual"]["state"], "MISSING");
+    }
+
+    /// A mark that cannot be written stops the order before it is sent: the folder of the marks is a file here.
+    #[test]
+    fn no_order_is_sent_when_the_mark_cannot_be_written() {
+        let desk = Desk::new();
+        std::fs::write(desk.dir.path().join("ledger-made"), b"in the way").unwrap();
+        let (status, _) = desk.arm(buy(None));
+        assert_ne!(status, 200, "not even a plan is written");
+        assert_eq!(desk.fake.placed().len(), 0);
+        // The mark is put before the line: no line is left that a look could send from.
+        let ledger = Ledger::new(desk.dir.path(), &desk.account.account_id);
+        assert!(!ledger.dir.exists(), "no line was written");
+        // Nor by the person's mark of a binding (a line of the ledger as well).
+        let adopt = super::super::auto::adopted(
+            desk.dir.path(),
+            &desk.account.account_id,
+            ("USD_JPY", &json!({"id": "s1"})),
+            None,
+            T0,
+        );
+        assert!(adopt.is_err());
+        assert!(!ledger.dir.exists());
+        // The ledger is not found "not made" where the place of the marks cannot be looked at (on Windows a file of that name
+        // answers "not found" for what is under it): it is an error, not a first start.
+        assert!(made(&ledger.dir).is_err());
+        assert!(ledger.months().is_err());
+        // Put right: nothing stands in the way of the next plan, and it is sent (no plan was left behind to hold it).
+        std::fs::remove_file(desk.dir.path().join("ledger-made")).unwrap();
+        let (status, plan) = desk.arm(buy(None));
+        assert_eq!(status, 200, "{plan}");
+        assert_eq!(desk.press(&plan).0, 200);
+        assert_eq!(desk.fake.placed().len(), 1);
+    }
+
+    /// A line is not written to a ledger that was made and is gone, and no ledger is made again by it: the person's mark of a
+    /// binding (put, changed, taken off) writes a line before it reads the ledger, and that must not take the stop away.
+    #[test]
+    fn a_line_does_not_make_a_gone_ledger_again() {
+        let desk = Desk::new();
+        let id = desk.account.account_id.clone();
+        let auto = super::super::auto::ledger(desk.dir.path(), &id);
+        auto.append(T0, json!({"kind": "note", "n": 1}))
+            .ok()
+            .unwrap();
+        std::fs::remove_dir_all(&auto.dir).unwrap();
+        forgotten(&auto.dir);
+        let strategy = json!({"id": "s1", "version": 1});
+        let put: super::super::auto::Auto = serde_json::from_value(
+            json!({"account": id, "size": "100", "cross_pips": "0.3", "marked_at": 1}),
+        )
+        .unwrap();
+        for mark in [Some(&put), None] {
+            let answer =
+                super::super::auto::adopted(desk.dir.path(), &id, ("USD_JPY", &strategy), mark, T0);
+            let (status, answer) = body(Err(answer.expect_err("refused")));
+            assert_eq!(
+                (status, &answer["error"]["code"]),
+                (503, &json!("FX_LEDGER_MISSING"))
+            );
+            assert!(
+                answer["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("作り直")
+            );
+            assert!(!auto.dir.exists(), "the folder was not made again");
+            assert!(mark_of(&auto.dir).unwrap().exists(), "the mark stays");
+            assert_eq!(states(&desk)["auto"]["state"], "MISSING");
+        }
+        // The same for a ledger that was written to or read here and is taken away meanwhile.
+        let manual = Ledger::new(desk.dir.path(), &id);
+        manual
+            .append(T0, json!({"kind": "note", "n": 1}))
+            .ok()
+            .unwrap();
+        std::fs::remove_dir_all(&manual.dir).unwrap();
+        assert_eq!(
+            manual
+                .append(T0, json!({"kind": "note", "n": 2}))
+                .err()
+                .map(|r| r.status),
+            Some(503)
+        );
+        assert!(!manual.dir.exists());
+    }
+
+    /// The person made it again: the ledger starts empty, orders go on, and the mark is made again with the first line. Not
+    /// while the ledger is there, and not without the person's word.
+    #[test]
+    fn the_ledger_is_made_again_only_when_it_is_missing_and_the_person_says_so() {
+        let desk = Desk::new();
+        let (_, plan) = desk.arm(buy(None));
+        desk.press(&plan);
+        // There: not made again.
+        let (status, answer) = restart(&desk, "manual", true);
+        assert_eq!(
+            (status, &answer["error"]["code"]),
+            (409, &json!("FX_LEDGER_NOT_MISSING"))
+        );
+        assert!(mark(&desk, "manual").exists());
+        gone(&desk);
+        // Not said by the person.
+        assert_eq!(restart(&desk, "manual", false).0, 400);
+        assert_eq!(restart(&desk, "other", true).0, 400);
+        assert_eq!(states(&desk)["manual"]["state"], "MISSING");
+        // The other ledger (auto) was never made: it is not stopped, and cannot be made again.
+        assert_eq!(states(&desk)["auto"]["state"], "NEW");
+        assert_eq!(restart(&desk, "auto", true).0, 409);
+        // The broker is read. What it holds is told first (the first order made a position there).
+        let (status, answer) = restart(&desk, "manual", true);
+        assert_eq!(
+            (status, &answer["error"]["code"]),
+            (409, &json!("FX_LEDGER_BROKER_HOLDS"))
+        );
+        assert!(answer["positions"].as_u64().unwrap() + answer["orders"].as_u64().unwrap() > 0);
+        assert_eq!(states(&desk)["manual"]["state"], "MISSING");
+        // Said again with the held known: a restart waits for what is on its way to the broker, and says how long.
+        let (status, answer) = restart_with(&desk, "manual", true, true);
+        assert_eq!(
+            (status, &answer["error"]["code"]),
+            (409, &json!("FX_LEDGER_RESTART_WAIT"))
+        );
+        assert_eq!(answer["ready_in_ms"], json!(RESTART_AFTER_READ_MS));
+        desk.later(RESTART_AFTER_READ_MS - 1_000);
+        assert_eq!(
+            restart_with(&desk, "manual", true, true).1["ready_in_ms"],
+            json!(1_000)
+        );
+        desk.later(1_000);
+        let (status, answer) = restart_with(&desk, "manual", true, true);
+        assert_eq!(
+            (status, &answer["restarted"]),
+            (200, &json!(true)),
+            "{answer}"
+        );
+        assert_eq!(answer["checked"], "NOW_AT_BROKER_ONLY");
+        assert!(!mark(&desk, "manual").exists());
+        assert_eq!(states(&desk)["manual"]["state"], "NEW");
+        // Lines go on, from an empty ledger, and make the mark again. (Not a plan armed here: the clock was moved 30 seconds, and
+        // arming prunes the plans other tests have armed, which share the table of plans.)
+        let ledger = Ledger::new(desk.dir.path(), &desk.account.account_id);
+        ledger
+            .append(desk.fake.now.get(), json!({"kind": "note", "n": 1}))
+            .ok()
+            .unwrap();
+        assert!(mark(&desk, "manual").exists());
+        assert_eq!(states(&desk)["manual"]["state"], "OK");
+    }
+
+    /// The manual and the auto ledger have a mark each: one gone does not stop the other, and the names of the marks carry the
+    /// kind and the account (characters a file name allows on every system).
+    #[test]
+    fn the_manual_and_the_auto_ledger_have_a_mark_each() {
+        let desk = Desk::new();
+        let id = desk.account.account_id.clone();
+        let manual = Ledger::new(desk.dir.path(), &id);
+        let auto = super::super::auto::ledger(desk.dir.path(), &id);
+        manual
+            .append(T0, json!({"kind": "note", "n": 1}))
+            .ok()
+            .unwrap();
+        auto.append(T0, json!({"kind": "note", "n": 1}))
+            .ok()
+            .unwrap();
+        assert!(mark(&desk, "manual").exists() && mark(&desk, "auto").exists());
+        let name = mark(&desk, "auto")
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            !name.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|']),
+            "{name}"
+        );
+        std::fs::remove_dir_all(&auto.dir).unwrap();
+        forgotten(&auto.dir);
+        assert_eq!(states(&desk)["auto"]["state"], "MISSING");
+        assert_eq!(states(&desk)["manual"]["state"], "OK");
+        assert!(manual.lines().is_ok());
+        assert_eq!(auto.lines().err().map(|r| r.status), Some(503));
+    }
+
+    /// The position is in one month's file and the close sent for it in the next month's: the next month's file cannot be read,
+    /// and the whole ledger is unread (not the position alone, which would show no close). Nothing is sent meanwhile.
+    #[test]
+    fn a_month_that_cannot_be_read_makes_the_whole_ledger_unread() {
+        let desk = Desk::new();
+        let ledger = Ledger::new(desk.dir.path(), &desk.account.account_id);
+        let later = T0 + 40 * 86_400_000;
+        ledger
+            .append(T0, json!({"kind": "note", "n": 1}))
+            .ok()
+            .unwrap();
+        ledger
+            .append(later, json!({"kind": "note", "n": 2}))
+            .ok()
+            .unwrap();
+        let months = ledger.months().unwrap();
+        assert_eq!(months.len(), 2, "{months:?}");
+        let file = months[1].clone();
+        let aside = file.with_extension("aside");
+        std::fs::rename(&file, &aside).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        forgotten(&ledger.dir);
+        let error = ledger.lines().expect_err("the ledger is not read");
+        assert_eq!(body(Err(error)).1["error"]["code"], "FX_LEDGER_UNREADABLE");
+        // Readable again: all the lines, both months.
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::rename(&aside, &file).unwrap();
+        assert_eq!(ledger.lines().ok().unwrap().len(), 2);
+    }
+
+    /// One month's file taken away while another month's is there: the ledger is missing (the mark names the months lines were
+    /// written to). Put back, it is read again; and a restart that goes through takes the month that is gone out and keeps the
+    /// other.
+    #[test]
+    fn one_month_taken_away_while_another_is_there_makes_the_ledger_missing() {
+        let desk = Desk::new();
+        let ledger = Ledger::new(desk.dir.path(), &desk.account.account_id);
+        let later = T0 + 40 * 86_400_000;
+        ledger
+            .append(T0, json!({"kind": "note", "n": 1}))
+            .ok()
+            .unwrap();
+        ledger
+            .append(later, json!({"kind": "note", "n": 2}))
+            .ok()
+            .unwrap();
+        let months = ledger.months().unwrap();
+        let (first, kept) = (months[0].clone(), std::fs::read(&months[0]).unwrap());
+        std::fs::remove_file(&first).unwrap();
+        forgotten(&ledger.dir);
+        assert_eq!(states(&desk)["manual"]["state"], "MISSING");
+        assert_eq!(
+            states(&desk)["manual"]["missing_months"],
+            json!([month_of(T0)])
+        );
+        assert_eq!(ledger.lines().err().map(|r| r.status), Some(503));
+        // Put back: read again, all of it.
+        std::fs::write(&first, &kept).unwrap();
+        assert_eq!(states(&desk)["manual"]["state"], "OK");
+        assert_eq!(ledger.lines().ok().unwrap().len(), 2);
+        // Gone again, and made again by the person (nothing at the broker): the other month stays, the gone one goes out.
+        std::fs::remove_file(&first).unwrap();
+        forgotten(&ledger.dir);
+        let (status, answer) = restart_after_wait(&desk, "manual", false);
+        assert_eq!(
+            (status, &answer["restarted"]),
+            (200, &json!(true)),
+            "{answer}"
+        );
+        assert_eq!(answer["missing_months"], json!([month_of(T0)]));
+        assert_eq!(states(&desk)["manual"]["state"], "OK");
+        assert_eq!(ledger.lines().ok().unwrap().len(), 1);
+    }
+
+    fn mark_text(desk: &Desk, kind: &str) -> String {
+        std::fs::read_to_string(mark(desk, kind)).unwrap()
+    }
+
+    /// The least length the mark says the month file has, and the month file.
+    fn floor_of(desk: &Desk) -> (u64, PathBuf) {
+        let mark: Value = serde_json::from_str(&mark_text(desk, "manual")).unwrap();
+        let (month, least) = mark["months"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .next_back()
+            .map(|(m, l)| (m.clone(), l.as_u64().unwrap()))
+            .unwrap();
+        let file = desk
+            .dir
+            .path()
+            .join("fx/manual")
+            .join(&desk.account.account_id)
+            .join(format!("{month}.ndjson"));
+        (least, file)
+    }
+
+    /// The least length is the month file as it was when the line that says the order is sent was synced, and the lines after it
+    /// (the answer, the fills) are not in it.
+    #[test]
+    fn the_mark_has_the_length_of_the_month_file_when_the_order_was_sent() {
+        let desk = Desk::new();
+        let (_, plan) = desk.arm(buy(None));
+        let pressed = desk.press(&plan);
+        assert_eq!(pressed.0, 200, "{pressed:?}");
+        let (least, file) = floor_of(&desk);
+        let length = std::fs::metadata(&file).unwrap().len();
+        assert!(least > 0 && least < length, "{least} < {length}");
+        // The line that says it is sent is the last the floor holds.
+        let text = std::fs::read_to_string(&file).unwrap();
+        let held: Vec<Value> = text[..least as usize]
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(held.last().unwrap()["set"]["state"], "SENT", "{held:?}");
+    }
+
+    /// The lines after the one that says the order is sent are gone (a copy of the file from just then): the month is not
+    /// missing (the floor is held), and the order reads as one whose answer is not known: no second order is sent.
+    #[test]
+    fn lines_after_the_sent_line_gone_leave_an_order_that_is_not_known_and_stop_the_next() {
+        let desk = Desk::new();
+        let (_, first) = desk.arm(buy(None));
+        let (_, second) = desk.arm(buy(None));
+        desk.press(&first);
+        assert_eq!(desk.fake.placed().len(), 1);
+        let (least, file) = floor_of(&desk);
+        let bytes = std::fs::read(&file).unwrap();
+        std::fs::write(&file, &bytes[..least as usize]).unwrap();
+        forgotten(&Ledger::new(desk.dir.path(), &desk.account.account_id).dir);
+        assert_eq!(states(&desk)["manual"]["state"], "OK");
+        let (status, answer) = desk.press(&second);
+        assert_ne!(status, 200, "{answer}");
+        assert_eq!(desk.fake.placed().len(), 1, "no second order");
+    }
+
+    /// Shorter than the floor (even empty, a file of no bytes) is missing; longer is not.
+    #[test]
+    fn a_month_file_shorter_than_its_floor_is_missing_and_a_longer_one_is_not() {
+        let desk = Desk::new();
+        let (_, plan) = desk.arm(buy(None));
+        desk.press(&plan);
+        let (least, file) = floor_of(&desk);
+        let bytes = std::fs::read(&file).unwrap();
+        let restart_of = |bytes: &[u8]| {
+            std::fs::write(&file, bytes).unwrap();
+            forgotten(&Ledger::new(desk.dir.path(), &desk.account.account_id).dir);
+            states(&desk)["manual"].clone()
+        };
+        assert_eq!(restart_of(&bytes[..least as usize - 1])["state"], "MISSING");
+        let empty = restart_of(&[]);
+        assert_eq!(empty["state"], "MISSING");
+        assert_eq!(empty["missing_months"].as_array().unwrap().len(), 1);
+        assert_eq!(restart_of(&bytes[..least as usize])["state"], "OK");
+        let mut longer = bytes.clone();
+        longer.extend_from_slice(b"{\"kind\":\"note\",\"at\":1}\n");
+        assert_eq!(restart_of(&longer)["state"], "OK");
+        // The whole of it, as it was: read again.
+        assert_eq!(restart_of(&bytes)["state"], "OK");
+    }
+
+    /// A month's place that is a folder has no length to compare with the floor: it is not read, not "short". (A folder is 4096 bytes
+    /// here, about 64 on a Mac, 0 on Windows: the floor is made larger than all of them so that the length of a folder cannot pass
+    /// as a month here and cannot fail there.)
+    #[test]
+    fn a_folder_in_place_of_a_month_is_unreadable_whatever_its_length_is() {
+        let desk = Desk::new();
+        let (_, plan) = desk.arm(buy(None));
+        desk.press(&plan);
+        let ledger = Ledger::new(desk.dir.path(), &desk.account.account_id);
+        let original = mark_text(&desk, "manual");
+        for floor in [0u64, 1, 100_000] {
+            let mut text: Value = serde_json::from_str(&original).unwrap();
+            let month = text["months"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .next()
+                .unwrap()
+                .clone();
+            text["months"][&month] = json!(floor);
+            std::fs::write(mark(&desk, "manual"), text.to_string()).unwrap();
+            let aside = super::unread::unreadable(&ledger);
+            forgotten(&ledger.dir);
+            assert_eq!(states(&desk)["manual"]["state"], "UNREADABLE", "{floor}");
+            assert_eq!(
+                code(desk.arm(buy(None))),
+                (503, json!("FX_LEDGER_UNREADABLE"))
+            );
+            // Not a ledger to be made again: it is not missing.
+            assert_eq!(
+                code(restart(&desk, "manual", true)),
+                (409, json!("FX_LEDGER_NOT_MISSING"))
+            );
+            super::unread::readable(&aside);
+            std::fs::write(mark(&desk, "manual"), &original).unwrap();
+            forgotten(&ledger.dir);
+            assert_eq!(states(&desk)["manual"]["state"], "OK");
+        }
+    }
+
+    /// A wait for a restart that began when the ledger was missing does not carry over to the next time it is missing.
+    #[test]
+    fn the_wait_of_a_restart_is_forgotten_when_the_ledger_is_not_missing_any_more() {
+        let desk = Desk::new();
+        let (_, plan) = desk.arm(buy(None));
+        desk.press(&plan);
+        let ledger = Ledger::new(desk.dir.path(), &desk.account.account_id);
+        let fx = desk.dir.path().join("fx");
+        let aside = desk.dir.path().join("fx.aside");
+        std::fs::rename(&fx, &aside).unwrap();
+        forgotten(&ledger.dir);
+        let first = restart_with(&desk, "manual", true, true);
+        assert_eq!(
+            code(first.clone()),
+            (409, json!("FX_LEDGER_RESTART_WAIT")),
+            "{first:?}"
+        );
+        // It is back (a disk that was not mounted), and looked at: not missing.
+        std::fs::rename(&aside, &fx).unwrap();
+        forgotten(&ledger.dir);
+        assert_eq!(states(&desk)["manual"]["state"], "OK");
+        // Long after, it is gone again: the wait is not counted from the read of the time before.
+        desk.later(10 * RESTART_AFTER_READ_MS);
+        std::fs::rename(&fx, &aside).unwrap();
+        forgotten(&ledger.dir);
+        assert_eq!(
+            code(restart_with(&desk, "manual", true, true)),
+            (409, json!("FX_LEDGER_RESTART_WAIT"))
+        );
+        // And one that went through leaves nothing behind either.
+        desk.later(RESTART_AFTER_READ_MS + 1);
+        assert_eq!(restart_with(&desk, "manual", true, true).0, 200);
+        assert!(lock(&RESTART_READS).get(&ledger.dir).is_none());
+    }
+
+    /// What the person accepted is what they were shown: a position that came in during the wait of 30 seconds, one that went, or a
+    /// "yes" with no count brings the HOLDS answer again, with what is held now, and nothing is made again.
+    #[test]
+    fn an_accepted_restart_is_only_for_what_was_shown() {
+        let desk = Desk::new();
+        let (_, plan) = desk.arm(buy(None));
+        desk.press(&plan);
+        gone(&desk);
+        let ask = |accept: Value| {
+            body(ledger_restart(
+                desk.dir.path(),
+                &desk.account,
+                &desk.fake,
+                &json!({"kind": "manual", "human_confirmed": true, "accept_open": accept}),
+                desk.fake.now.get(),
+                &|_: Value| {},
+            ))
+        };
+        let (status, shown) = ask(Value::Null);
+        assert_eq!(
+            (status, &shown["error"]["code"]),
+            (409, &json!("FX_LEDGER_BROKER_HOLDS"))
+        );
+        assert_eq!(shown["positions"], 1);
+        let seen = json!({"positions": shown["positions"], "orders": shown["orders"],
+            "pairs": shown["pairs"], "ids": shown["ids"]});
+        // A "yes" that names nothing is not taken.
+        assert_eq!(ask(json!(true)).0, 400);
+        assert_eq!(ask(json!({"positions": 1})).0, 409);
+        // Accepted as shown: the wait.
+        let (status, wait) = ask(seen.clone());
+        assert_eq!(
+            (status, &wait["error"]["code"]),
+            (409, &json!("FX_LEDGER_RESTART_WAIT"))
+        );
+        // Another position came in meanwhile: the HOLDS again, with the one more.
+        desk.later(RESTART_AFTER_READ_MS + 1);
+        desk.fake.holds("p9", "EUR_JPY", "BUY", "100", "160.000");
+        let (status, again) = ask(seen.clone());
+        assert_eq!(
+            (status, &again["error"]["code"]),
+            (409, &json!("FX_LEDGER_BROKER_HOLDS"))
+        );
+        assert_eq!(again["positions"], 2);
+        assert_eq!(
+            states(&desk)["manual"]["state"],
+            "MISSING",
+            "not made again"
+        );
+        // One of the same count but another is not what was shown either.
+        desk.fake.positions.borrow_mut().remove(0);
+        let (status, other) = ask(seen.clone());
+        assert_eq!(
+            (status, &other["error"]["code"]),
+            (409, &json!("FX_LEDGER_BROKER_HOLDS"))
+        );
+        // Shown what is held now, and said: through.
+        let now_seen = json!({"positions": other["positions"], "orders": other["orders"],
+            "pairs": other["pairs"], "ids": other["ids"]});
+        assert_eq!(ask(now_seen).0, 200);
+    }
+
+    /// The orders the broker holds are asked for with no day: one left from an earlier day is open too.
+    #[test]
+    fn the_orders_held_are_asked_for_with_no_day() {
+        let desk = Desk::new();
+        let (_, plan) = desk.arm(buy(None));
+        desk.press(&plan);
+        gone(&desk);
+        let _ = restart(&desk, "manual", true);
+        let calls = desk.fake.calls.borrow();
+        let lists: Vec<&Value> = calls
+            .iter()
+            .filter(|(m, _)| m == "orders.list")
+            .map(|(_, p)| p)
+            .collect();
+        assert!(!lists.is_empty());
+        assert!(lists.iter().all(|p| p["day"].is_null()), "{lists:?}");
+    }
+
+    /// The first line of a month that was being written when the Service stopped: the month is `pending`. With no file nothing
+    /// was written for it (nothing was sent), so it is dropped and the ledger goes on; with a file it is a month of the ledger.
+    #[test]
+    fn a_month_that_was_being_started_when_the_service_stopped_is_dropped_or_kept() {
+        let desk = Desk::new();
+        let id = desk.account.account_id.clone();
+        let ledger = Ledger::new(desk.dir.path(), &id);
+        std::fs::create_dir_all(desk.dir.path().join("ledger-made")).unwrap();
+        // Stopped after the mark and before the line, the first line of all: a new ledger.
+        std::fs::write(
+            mark(&desk, "manual"),
+            br#"{"made_at":1,"months":{},"pending":["2026-12"]}"#,
+        )
+        .unwrap();
+        assert_eq!(states(&desk)["manual"]["state"], "NEW");
+        let (status, plan) = desk.arm(buy(None));
+        assert_eq!(status, 200, "{plan}");
+        assert_eq!(desk.press(&plan).0, 200);
+        // Stopped after the line of a month and before the mark settled it.
+        ledger
+            .append(T0 + 40 * 86_400_000, json!({"kind": "note", "n": 1}))
+            .ok()
+            .unwrap();
+        let mut text: Value = serde_json::from_str(&mark_text(&desk, "manual")).unwrap();
+        let months = text["months"].as_object_mut().unwrap();
+        let later = months.keys().next_back().unwrap().clone();
+        months.remove(&later);
+        text["pending"] = json!([later]);
+        std::fs::write(mark(&desk, "manual"), text.to_string()).unwrap();
+        forgotten(&ledger.dir);
+        assert_eq!(states(&desk)["manual"]["state"], "OK");
+        let settled: Value = serde_json::from_str(&mark_text(&desk, "manual")).unwrap();
+        assert!(settled["months"][&later].is_u64(), "{settled}");
+        assert_eq!(settled["pending"], json!([]));
+        // And that month's file taken away now is missing.
+        std::fs::remove_file(ledger.dir.join(format!("{later}.ndjson"))).unwrap();
+        forgotten(&ledger.dir);
+        assert_eq!(states(&desk)["manual"]["state"], "MISSING");
+    }
+
+    /// The form of the mark before months were kept: read as "made", and given the months it has; with none, missing. A mark
+    /// that cannot be read stops the ledger (it is not "no mark").
+    #[test]
+    fn a_mark_of_the_form_before_months_is_taken_up_and_a_broken_mark_stops() {
+        let desk = Desk::new();
+        let (_, plan) = desk.arm(buy(None));
+        desk.press(&plan);
+        let ledger = Ledger::new(desk.dir.path(), &desk.account.account_id);
+        std::fs::write(mark(&desk, "manual"), br#"{"made_at": 5}"#).unwrap();
+        forgotten(&ledger.dir);
+        assert_eq!(states(&desk)["manual"]["state"], "OK");
+        let taken: Value = serde_json::from_str(&mark_text(&desk, "manual")).unwrap();
+        assert_eq!(taken["months"].as_object().unwrap().len(), 1);
+        // No month at all: missing, as before.
+        std::fs::write(mark(&desk, "manual"), br#"{"made_at": 5}"#).unwrap();
+        std::fs::remove_dir_all(desk.dir.path().join("fx")).unwrap();
+        forgotten(&ledger.dir);
+        assert_eq!(states(&desk)["manual"]["state"], "MISSING");
+        // Broken: not "no mark", and nothing is sent or written.
+        for broken in [&b""[..], b"{", b"[]", br#"{"made_at":"x"}"#] {
+            std::fs::write(mark(&desk, "manual"), broken).unwrap();
+            forgotten(&ledger.dir);
+            assert_eq!(states(&desk)["manual"]["state"], "UNREADABLE", "{broken:?}");
+            assert_eq!(
+                code(desk.arm(buy(None))),
+                (503, json!("FX_LEDGER_UNREADABLE"))
+            );
+        }
+        assert_eq!(desk.fake.placed().len(), 1);
+    }
+
+    /// The mark cannot be rewritten when the order is to be sent: it is not sent, the plan is stopped (not left waiting), and once
+    /// what was in the way is gone the next order goes.
+    #[test]
+    fn an_order_is_not_sent_when_the_mark_cannot_be_rewritten_and_the_plan_is_stopped() {
+        let desk = Desk::new();
+        let (_, first) = desk.arm(buy(None));
+        let (_, plan) = desk.arm(buy(None));
+        assert_eq!(desk.press(&first).0, 200);
+        assert_eq!(desk.fake.placed().len(), 1);
+        // The place the mark is rewritten through is taken by a folder.
+        let tmp = mark(&desk, "manual").with_extension("json.tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        let (status, pressed) = desk.press(&plan);
+        assert_eq!(status, 200, "{pressed}");
+        assert_eq!(pressed["state"], "STOPPED", "{pressed}");
+        assert_eq!(pressed["stopped"]["code"], "LEDGER_MARK_NOT_WRITTEN");
+        // The step has its SENT line (written before the mark) and a line after it that says it was not sent: in the state it
+        // returns and in the ledger it is not an order of which nothing is known.
+        assert_eq!(pressed["steps"][0]["state"], "SKIPPED", "{pressed}");
+        assert_eq!(pressed["steps"][0]["reason"], "NOT_SENT_MARK_NOT_WRITTEN");
+        assert_eq!(desk.fake.placed().len(), 1, "nothing more was sent");
+        std::fs::remove_dir(&tmp).unwrap();
+        let (status, plan) = desk.arm(buy(None));
+        assert_eq!(status, 200, "{plan}");
+        assert_eq!(desk.press(&plan).0, 200);
+        assert_eq!(desk.fake.placed().len(), 2);
+    }
+
+    /// A close takes the stop off first (a cancel) and then closes. The mark is needed before the cancel: when it cannot be written
+    /// nothing goes out, so the position keeps its stop and no close is left half done.
+    #[test]
+    fn a_close_whose_mark_cannot_be_written_sends_nothing_and_leaves_the_stop() {
+        let desk = Desk::new();
+        let (_, plan) = desk.arm(buy(Some("20")));
+        desk.press(&plan);
+        desk.later(1_000);
+        let (_, plan) = desk
+            .arm(json!({"pair": "USD_JPY", "action": "close", "position": "p0", "size": "100"}));
+        let tmp = mark(&desk, "manual").with_extension("json.tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        let (status, pressed) = desk.press(&plan);
+        assert_eq!(status, 200, "{pressed}");
+        assert_eq!(pressed["stopped"]["code"], "LEDGER_MARK_NOT_WRITTEN");
+        assert_eq!(calls_of(&desk, "orders.cancel"), 0, "no cancel went out");
+        assert_eq!(closes_placed(&desk), 0);
+        assert!(
+            pressed["stopped"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("取引先には何も出していません")
+        );
+        assert!(
+            desk.fake
+                .orders
+                .borrow()
+                .iter()
+                .any(|o| o["state"] == "PENDING"),
+            "the stop still rests"
+        );
+        // Put right: the next close goes through whole.
+        std::fs::remove_dir(&tmp).unwrap();
+        desk.later(1_000);
+        let (_, plan) = desk
+            .arm(json!({"pair": "USD_JPY", "action": "close", "position": "p0", "size": "100"}));
+        let (_, done) = desk.press(&plan);
+        assert_eq!(done["state"], "DONE", "{done}");
+        assert_eq!(closes_placed(&desk), 1);
+    }
+
+    /// After the first thing a plan sent, a mark that cannot be rewritten does not stop the rest: the close follows the cancel (a
+    /// position without its stop is the worse of the two), it is said in the log, and what the plan says is not "nothing was sent".
+    #[test]
+    fn a_close_goes_on_when_the_mark_fails_only_after_its_cancel() {
+        let desk = Desk::new();
+        let (_, plan) = desk.arm(buy(Some("20")));
+        desk.press(&plan);
+        desk.later(1_000);
+        let (_, plan) = desk
+            .arm(json!({"pair": "USD_JPY", "action": "close", "position": "p0", "size": "100"}));
+        let tmp = mark(&desk, "manual").with_extension("json.tmp");
+        *desk.fake.block_after_cancel.borrow_mut() = Some(tmp.clone());
+        let lines = std::cell::RefCell::new(Vec::<Value>::new());
+        let (status, pressed) = body(post(
+            desk.dir.path(),
+            &desk.account,
+            &desk.fake,
+            &json!({"plan_id": plan["plan_id"], "human_confirmed": true,
+                "pressed_at": desk.fake.now.get() - 20}),
+            desk.fake.now.get(),
+            &|line| lines.borrow_mut().push(line),
+        ));
+        assert_eq!(status, 200, "{pressed}");
+        assert_eq!(pressed["state"], "DONE", "{pressed}");
+        assert_eq!(calls_of(&desk, "orders.cancel"), 1);
+        assert_eq!(closes_placed(&desk), 1, "the close followed the cancel");
+        assert!(
+            lines
+                .borrow()
+                .iter()
+                .any(|l| l["event"] == "fx_ledger_mark_not_written"),
+            "{:?}",
+            lines.borrow()
+        );
+    }
+
+    /// A mark held open by another program for a moment is waited for a little, and anything else (or too long) is an error.
+    #[test]
+    fn a_mark_held_for_a_moment_is_waited_for_and_no_other_error_is_tried_again() {
+        let slept = std::cell::Cell::new(0u32);
+        let sleep = |_: std::time::Duration| slept.set(slept.get() + 1);
+        let denied = || std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        let mut left = 3;
+        let done = retried_while_busy(
+            || {
+                if left > 0 {
+                    left -= 1;
+                    Err(denied())
+                } else {
+                    Ok(7)
+                }
+            },
+            &sleep,
+        );
+        assert_eq!(done.unwrap(), 7);
+        assert_eq!(slept.get(), 3);
+        // Held for good: it gives up with the error, after the tries (some 140 ms of waits, not more).
+        slept.set(0);
+        let tries = std::cell::Cell::new(0u32);
+        let held: std::io::Result<()> = retried_while_busy(
+            || {
+                tries.set(tries.get() + 1);
+                Err(denied())
+            },
+            &sleep,
+        );
+        assert!(held.is_err());
+        assert_eq!(tries.get(), BUSY_TRIES);
+        assert!(BUSY_WAIT * (BUSY_TRIES - 1) <= std::time::Duration::from_millis(200));
+        // Another error is not tried again.
+        slept.set(0);
+        let other: std::io::Result<()> = retried_while_busy(
+            || Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
+            &sleep,
+        );
+        assert!(other.is_err());
+        assert_eq!(slept.get(), 0);
+    }
+
+    /// While a month is missing, no line is written, the binding's mark included, and the mark of the ledger stays as it was.
+    #[test]
+    fn a_month_that_is_missing_is_not_made_up_by_a_line_and_the_mark_stays() {
+        let desk = Desk::new();
+        let id = desk.account.account_id.clone();
+        let auto = super::super::auto::ledger(desk.dir.path(), &id);
+        auto.append(T0, json!({"kind": "note", "n": 1}))
+            .ok()
+            .unwrap();
+        auto.append(T0 + 40 * 86_400_000, json!({"kind": "note", "n": 2}))
+            .ok()
+            .unwrap();
+        let before = mark_text(&desk, "auto");
+        let first = auto.months().unwrap().remove(0);
+        std::fs::remove_file(first).unwrap();
+        forgotten(&auto.dir);
+        let strategy = json!({"id": "s1", "version": 1});
+        for _ in 0..2 {
+            let answer = super::super::auto::adopted(
+                desk.dir.path(),
+                &id,
+                ("USD_JPY", &strategy),
+                None,
+                T0 + 40 * 86_400_000,
+            );
+            assert_eq!(
+                body(Err(answer.expect_err("refused"))).1["error"]["code"],
+                "FX_LEDGER_MISSING"
+            );
+            assert_eq!(mark_text(&desk, "auto"), before, "the mark is as it was");
+        }
+        assert_eq!(states(&desk)["auto"]["state"], "MISSING");
+    }
+
+    /// What the mark adds to one order, measured (`cargo test --release -- --ignored --nocapture what_the_mark_adds`): the rewrite
+    /// before an order is sent (`seal`), and the check of the months at each read (`months`), with a ledger of some size.
+    #[test]
+    #[ignore]
+    fn what_the_mark_adds_to_an_order() {
+        let desk = Desk::new();
+        let id = desk.account.account_id.clone();
+        let ledger = Ledger::new(desk.dir.path(), &id);
+        let line = json!({"kind": "note", "text": "x".repeat(200)});
+        for n in 0..4_000 {
+            ledger.append_behind(T0 + n, line.clone()).ok().unwrap();
+        }
+        ledger.append(T0 + 4_000, line.clone()).ok().unwrap();
+        let stats = |mut times: Vec<f64>| {
+            times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            (times[times.len() / 2], times[times.len() - 1])
+        };
+        let mut seals = Vec::new();
+        let mut appends = Vec::new();
+        let mut months = Vec::new();
+        for n in 0..300 {
+            let at = T0 + 5_000 + n;
+            let started = std::time::Instant::now();
+            ledger.append(at, line.clone()).ok().unwrap();
+            appends.push(started.elapsed().as_secs_f64() * 1e3);
+            let started = std::time::Instant::now();
+            ledger.seal(at).unwrap();
+            seals.push(started.elapsed().as_secs_f64() * 1e3);
+            let started = std::time::Instant::now();
+            ledger.months().unwrap();
+            months.push(started.elapsed().as_secs_f64() * 1e3);
+        }
+        let ((am, ax), (sm, sx), (mm, mx)) = (stats(appends), stats(seals), stats(months));
+        eprintln!("append (synced line): median {am:.3} ms, max {ax:.3} ms");
+        eprintln!("seal (mark rewrite): median {sm:.3} ms, max {sx:.3} ms");
+        eprintln!("months (listing + mark check): median {mm:.3} ms, max {mx:.3} ms");
+    }
+
+    /// A ledger that is not one of the Service's own (a test's, a copy) has no mark and behaves as before.
+    #[test]
+    fn a_ledger_in_another_place_has_no_mark() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Ledger::at(dir.path().join("ledger"), "q");
+        assert!(mark_of(&ledger.dir).is_none());
+        ledger
+            .append(T0, json!({"kind": "note", "n": 1}))
+            .ok()
+            .unwrap();
+        assert!(!dir.path().join("ledger-made").exists());
+    }
+}
+
 /// The ledger cannot be read when the words about the stop are made: the note of the stop is written all the same, and the words say
 /// that whether another stop rests on the position is not known (they do not say it is none, and they do not say nothing).
 #[test]
@@ -3856,18 +4815,20 @@ fn the_words_about_the_stop_say_when_the_ledger_could_not_be_read() {
         protect_not_put(None, &waiting),
         protect_not_put(Some(&[]), &waiting)
     );
-    // `stop` with the ledger gone (known to have been there): the note is written, and the words are those of the unread ledger.
+    // `stop` with the ledger unread (a month file that cannot be read): the note is written, and the words are those of the unread
+    // ledger. (A ledger that is gone is not written to: see `a_line_does_not_make_a_gone_ledger_again`.)
     let dir = tempfile::tempdir().unwrap();
     let ledger = Ledger::at(dir.path().join("ledger"), "q");
     assert!(ledger.append(T0, json!({"kind": "note", "n": 1})).is_ok());
     assert_eq!(ledger.lines().ok().unwrap().len(), 1);
-    std::fs::remove_dir_all(&ledger.dir).unwrap();
+    let aside = unread::unreadable(&ledger);
     let mut plan = plan;
     assert!(
         stop(
             &ledger,
             &mut plan,
-            T0,
+            // (A later month: the month that cannot be read cannot be written either.)
+            T0 + 40 * 86_400_000,
             "ORDER_UNKNOWN",
             "結果が分かりません"
         )
@@ -3881,9 +4842,10 @@ fn the_words_about_the_stop_say_when_the_ledger_could_not_be_read() {
         message.starts_with("結果が分かりません。台帳を読めないので"),
         "{message}"
     );
+    unread::readable(&aside);
     assert_eq!(
         ledger.lines().ok().unwrap().len(),
-        1,
+        2,
         "the note is in the ledger"
     );
     // The plan's JSON carries the code of those words (a screen in another language says them); nothing is stored for it.

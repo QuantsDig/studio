@@ -488,6 +488,24 @@ fn code_of(response: &Response) -> String {
         .unwrap_or_else(|| "ERROR".to_owned())
 }
 
+/// Whether the auto ledger of the account is one that cannot be written to now: a ledger that was made and is gone (`missing`) or
+/// one that cannot be read (`unreadable`). Nothing is written to either (a line would take the stop away, or be lost), but the
+/// person's taking a mark off is let through without a line ([`crate::fx_watch::mark`]): the binding is stopped by that, and the
+/// restart that follows does not give an automatic entry back.
+pub(crate) fn why_not_written(data_root: &Path, account_id: &str) -> Option<&'static str> {
+    let error = ledger(data_root, account_id).months().err()?;
+    Some(
+        if error
+            .get_ref()
+            .is_some_and(|inner| inner.is::<super::Missing>())
+        {
+            "missing"
+        } else {
+            "unreadable"
+        },
+    )
+}
+
 /// A person marked a binding, changed its mark or took it off (`auto: None`): one line of the
 /// account's ledger, so that what was sent can be read beside what was set then.
 pub(crate) fn adopted(
@@ -2079,6 +2097,8 @@ pub(crate) const PART_OVER_AUTO_TEXT: &str = "規則の一部決済の数量が�
 /// is decided from it, new orders and the looks at plans, is stopped meanwhile.
 pub(crate) const LEDGER_UNREAD_SUBJECT: &str = "QuantsDig 為替の注文の記録を読めていません";
 pub(crate) const LEDGER_UNREAD_TEXT: &str = "為替の注文の記録を、しばらく読めていません。読めるまで、新しい注文も、決済や送った注文の見回りも止めています。読めない間、QuantsDig は、取引先に置いた損切り・利確の注文を取り消しも付け直しもしません。損切りの無い建玉があるかもしれないので、取引先の画面で、建玉と注文を確かめてください。";
+pub(crate) const LEDGER_MISSING_SUBJECT: &str = "QuantsDig 為替の注文の記録が見つかりません";
+pub(crate) const LEDGER_MISSING_TEXT: &str = "為替の注文の記録が、あったはずなのに見つかりません。見つかるまで、新しい注文も、決済や送った注文の見回りも止めています。止めている間、QuantsDig は、取引先に置いた損切り・利確の注文を取り消しも付け直しもしません。損切りの無い建玉があるかもしれないので、取引先の画面で、建玉と注文を確かめてください。確かめた後、QuantsDig の画面で、記録を作り直して再開できます。";
 pub(crate) const UNREAD_AUTO_SUBJECT: &str =
     "QuantsDig 為替の自動の注文で、建玉を確認できていません";
 pub(crate) const UNREAD_AUTO_TEXT: &str = "為替の自動の新規の注文の結果が分からないまま、取引先の建玉を、しばらく確認できていません。その新規が建っていると、規則の損切りや手じまいは出ません。同じ結び付けの新しい新規は送りません。QuantsDig を動かしている機械の画面で、建玉と注文を確かめてください。";
@@ -2093,6 +2113,7 @@ pub(crate) fn told_of(line: &Value) -> Option<(&'static str, &'static str)> {
         Some("fx_auto_unsettled_position") => Some((UNSETTLED_AUTO_SUBJECT, UNSETTLED_AUTO_TEXT)),
         Some("fx_auto_unsettled_unread") => Some((UNREAD_AUTO_SUBJECT, UNREAD_AUTO_TEXT)),
         Some("fx_ledger_unreadable_long") => Some((LEDGER_UNREAD_SUBJECT, LEDGER_UNREAD_TEXT)),
+        Some("fx_ledger_missing_long") => Some((LEDGER_MISSING_SUBJECT, LEDGER_MISSING_TEXT)),
         Some("fx_auto_exit_unsettled") => {
             Some((CLOSE_UNSETTLED_AUTO_SUBJECT, CLOSE_UNSETTLED_AUTO_TEXT))
         }
@@ -2164,7 +2185,9 @@ fn look_at(
         let qrp_strategy::live::Account::Bound(account) = account else {
             continue;
         };
-        if !ledger(data_root, &account.account_id).dir.is_dir() {
+        // A ledger that was made and is gone is looked at too (its mark is there): the look says it cannot be read.
+        let dir = ledger(data_root, &account.account_id).dir.clone();
+        if !dir.is_dir() && !super::made(&dir).unwrap_or(true) {
             continue;
         }
         let venue = HubVenue {

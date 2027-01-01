@@ -561,18 +561,36 @@ pub fn mark(data_root: &Path, (pair, id): (&str, &str), body: &Value, now: i64) 
     binding.auto = auto.clone();
     binding.changed = now;
     let strategy = json!(binding.strategy);
-    // The ledger first: a mark is never in force without its line.
-    for (account, auto) in [
+    // The mark taken off while the account's ledger cannot be written to (a ledger that was made and is gone, or one that cannot be
+    // read): let through with no line and no letting go, in the file of the watching only, and said in the log. It is the one way to
+    // stop the binding before the ledger is made again by the person (a restart would let it order at once). A mark put or changed is
+    // refused as before.
+    let unwritten = if auto.is_none() {
         before
             .as_ref()
-            .filter(|b| auto.as_ref().is_none_or(|a| a.account != b.account))
-            .map(|b| (b.account.as_str(), None)),
-        auto.as_ref().map(|a| (a.account.as_str(), Some(a))),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        crate::fx_orders::auto::adopted(data_root, account, (pair, &strategy), auto, now)?;
+            .and_then(|b| crate::fx_orders::auto::why_not_written(data_root, &b.account))
+    } else {
+        None
+    };
+    if let Some(why) = unwritten {
+        crate::fx_view::fx_log(
+            data_root,
+            json!({"event": "fx_auto_mark_off_without_ledger", "why": why, "at": now}),
+        );
+    } else {
+        // The ledger first: a mark is never in force without its line.
+        for (account, auto) in [
+            before
+                .as_ref()
+                .filter(|b| auto.as_ref().is_none_or(|a| a.account != b.account))
+                .map(|b| (b.account.as_str(), None)),
+            auto.as_ref().map(|a| (a.account.as_str(), Some(a))),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            crate::fx_orders::auto::adopted(data_root, account, (pair, &strategy), auto, now)?;
+        }
     }
     write_watch(data_root, &watch)?;
     drop(writing);
@@ -582,6 +600,7 @@ pub fn mark(data_root: &Path, (pair, id): (&str, &str), body: &Value, now: i64) 
     // this file.
     if let Some(before) = before
         .as_ref()
+        .filter(|_| unwritten.is_none())
         .filter(|b| auto.as_ref().is_none_or(|a| a.account != b.account))
     {
         crate::fx_orders::auto::released(data_root, &before.account, (pair, id), now)?;
