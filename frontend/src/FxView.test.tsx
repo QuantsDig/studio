@@ -2,12 +2,13 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterEach, expect, it, vi } from "vitest";
 import FxView, { MarkKey, fxSecondBarsNote, clampSpan, paramFrom, secondsEnd, zoomAtLatest } from "./FxView";
 import { DAY, MINI_LEAST, MINUTE, faintOf, midOf, miniSpan, spreadFaint, type Kept } from "./fxViewLogic";
-import { resetScreenBridge, runScreenAction } from "./screenBridge";
+import { resetScreenBridge, runScreenAction, screenHandle } from "./screenBridge";
+import { fxViewApi, strategyApi } from "./api";
 import { ShowcaseContext, SyntheticContext } from "./showcase";
 import { setLang } from "./i18n";
 import { rawKeysIn } from "./i18n/rawKeys";
 
-afterEach(() => { vi.unstubAllGlobals(); localStorage.clear(); ticksHeld = null; autoStanding = undefined; setLang("ja"); });
+afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); localStorage.clear(); ticksHeld = null; autoStanding = undefined; setLang("ja"); });
 
 const end = Date.UTC(2026, 10, 24, 22, 0);
 const pairs = [
@@ -1293,6 +1294,107 @@ it("answers the AI's change of frame with the Strategy laid over and its calls, 
     const answer = await runScreenAction({ ticket: "t", action: "set_frame", args: { frame: "h1" } }, () => "/fx") as { screen: { view: Record<string, unknown> } };
     expect(answer.screen.view).toMatchObject({ bars_frame: "h1", strategy: { id: "s50", version: 2, bound: true }, calls: [{ strategy: { id: "s50", version: 2 } }], trial: { label: "直近1年" } });
   } finally { strategiesDelay = 0; }
+});
+
+it("does not take the Strategies for read before the screen has drawn them (an answer to the AI would say that no Strategy is laid over, and its trial would be missing)", async () => {
+  resetScreenBridge();
+  serve({ USD_JPY: { strategy: { id: "s50", version: 2 }, signal: true, since: end, changed: end, checked: end, last_bar: null, error: null, calls: [], total_calls: 0 } });
+  // The list is held until the test lets it go, so that the moment between its answer and the screen's render is not left to timers.
+  let release!: (list: Awaited<ReturnType<typeof strategyApi.list>>) => void;
+  const held = new Promise<Awaited<ReturnType<typeof strategyApi.list>>>(done => { release = done; });
+  vi.spyOn(strategyApi, "list").mockReturnValue(held);
+  render(<FxView />);
+  await screen.findByText(/最後の1分足 /);
+  const settled = screenHandle()!.actions!.find(a => a.name === "set_frame")!.settled!;
+  expect(settled()).toBe(false);
+  const list = await (await fetch("/api/strategies")).json() as Awaited<ReturnType<typeof strategyApi.list>>;
+  const env = globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean };
+  const was = env.IS_REACT_ACT_ENVIRONMENT;
+  env.IS_REACT_ACT_ENVIRONMENT = false;
+  try {
+    // The list has answered (the screen's own callback ran first) and React has not drawn it yet: not settled.
+    release(list);
+    await held;
+    expect(settled()).toBe(false);
+  } finally { env.IS_REACT_ACT_ENVIRONMENT = was; }
+  await waitFor(() => expect(settled()).toBe(true), { timeout: 5000 });
+  // Settled means the Strategy is laid over and its trial is there.
+  const view = screenHandle()!.view;
+  expect(typeof view === "function" ? view() : view).toMatchObject({ strategy: { id: "s50" }, trial: { label: "直近1年" } });
+});
+
+it("does not take \"no Strategy is bound\" for known before the bound Strategies were asked for (the answer to the AI would have no Strategy and no calls)", async () => {
+  resetScreenBridge();
+  localStorage.clear();
+  serve({ USD_JPY: { strategy: { id: "s50", version: 2 }, signal: true, since: end, changed: end, checked: end, last_bar: null, error: null, calls: [], total_calls: 0 } });
+  // The bound Strategies are held until the test lets them go; the list of Strategies answers at once.
+  type Watched = Awaited<ReturnType<typeof fxViewApi.watch>>;
+  let release!: (w: Watched) => void;
+  const held = new Promise<Watched>(done => { release = done; });
+  vi.spyOn(fxViewApi, "watch").mockReturnValue(held);
+  render(<FxView />);
+  await screen.findByText(/最後の1分足 /);
+  const settled = screenHandle()!.actions!.find(a => a.name === "set_frame")!.settled!;
+  // The Strategies are read and nothing is known of what is bound: not settled, however long the bars and the list took.
+  await new Promise(done => setTimeout(done, 300));
+  expect(settled()).toBe(false);
+  const watched = await (await fetch("/api/fx/watch")).json() as Watched;
+  const env = globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean };
+  const was = env.IS_REACT_ACT_ENVIRONMENT;
+  env.IS_REACT_ACT_ENVIRONMENT = false;
+  try {
+    release(watched);
+    await held;
+    expect(settled()).toBe(false);
+  } finally { env.IS_REACT_ACT_ENVIRONMENT = was; }
+  await waitFor(() => expect(settled()).toBe(true), { timeout: 5000 });
+  const view = screenHandle()!.view;
+  expect(typeof view === "function" ? view() : view).toMatchObject({ strategy: { id: "s50", bound: true }, calls: [{ strategy: { id: "s50" } }], trial: { label: "直近1年" } });
+});
+
+it("ends the wait after \"no Strategy\" was chosen on a pair that has a binding (on the screen or by the AI), and on a pair opened after it", async () => {
+  resetScreenBridge();
+  localStorage.clear();
+  serve({ USD_JPY: { strategy: { id: "s50", version: 2 }, signal: true, since: end, changed: end, checked: end, last_bar: null, error: null, calls: [], total_calls: 0 } });
+  render(<FxView />);
+  await screen.findByText(/最後の1分足 /);
+  const pick = await screen.findByLabelText("Strategy") as HTMLSelectElement;
+  await waitFor(() => expect(pick.value).toBe("s50"));
+  // The AI takes the Strategy off: the screen shows none, and a change of frame after it is answered at once (not at the limit of the wait), with no trial.
+  const off = await runScreenAction({ ticket: "t1", action: "overlay_trial", args: { strategy: "" } }, () => "/fx", 4000) as { screen?: { view: Record<string, unknown> } };
+  expect(off.screen?.view.action_running).toBeUndefined();
+  await waitFor(() => expect(pick.value).toBe(""));
+  const started = Date.now();
+  const framed = await runScreenAction({ ticket: "t2", action: "set_frame", args: { frame: "h1" } }, () => "/fx", 4000) as { screen: { view: Record<string, unknown> } };
+  expect(Date.now() - started).toBeLessThan(3500);
+  expect(framed.screen.view.action_running).toBeUndefined();
+  expect(framed.screen.view).toMatchObject({ bars_frame: "h1", trial: null });
+  // The same by hand: chosen again, then off with the select.
+  fireEvent.change(pick, { target: { value: "s50" } });
+  await waitFor(() => expect(pick.value).toBe("s50"));
+  fireEvent.change(pick, { target: { value: "" } });
+  const again = await runScreenAction({ ticket: "t3", action: "set_frame", args: { frame: "m15" } }, () => "/fx", 4000) as { screen: { view: Record<string, unknown> } };
+  expect(again.screen.view.action_running).toBeUndefined();
+  // A pair opened after it (another pair, and back to the bound one) is a new screen of the chart: the first bound Strategy is put in again and the wait ends with its trial.
+  const table = screen.getByRole("table", { name: "通貨ペア" });
+  fireEvent.click(within(table).getByRole("button", { name: "EUR/JPY" }));
+  expect(await screen.findByText(/EUR\/JPY の足はまだありません/)).toBeInTheDocument();
+  fireEvent.click(within(table).getByRole("button", { name: "USD/JPY" }));
+  await screen.findByText(/最後の1分足 /);
+  const back = await runScreenAction({ ticket: "t4", action: "set_frame", args: { frame: "h1" } }, () => "/fx", 8000) as { screen: { view: Record<string, unknown> } };
+  expect(back.screen.view.action_running).toBeUndefined();
+  expect(back.screen.view).toMatchObject({ strategy: { id: "s50", bound: true }, trial: { label: "直近1年" } });
+});
+
+it("ends the wait when the bound Strategies cannot be read (nothing is known of them, and the screen says so by having none)", async () => {
+  resetScreenBridge();
+  localStorage.clear();
+  serve();
+  vi.spyOn(fxViewApi, "watch").mockRejectedValue(new Error("down"));
+  render(<FxView />);
+  await screen.findByText(/最後の1分足 /);
+  const settled = screenHandle()!.actions!.find(a => a.name === "set_frame")!.settled!;
+  await waitFor(() => expect(settled()).toBe(true), { timeout: 5000 });
 });
 
 it("offers bars of seconds over the rates written down, reads them from the ticks API and says they are not the venue's", async () => {

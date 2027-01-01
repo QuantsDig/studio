@@ -121,10 +121,12 @@ export default function FxView() {
   const [gaveUp, setGaveUp] = useState(false);
   // 段3: the Strategies bound to each pair (up to four, in the order bound) and their signals, kept by the Service.
   const [watch, setWatch] = useState<Record<string, FxWatchRow[]>>({});
+  // Whether the bound Strategies were asked for once (answered or failed): until then "no Strategy is bound" is not known, and the AI's wait for the Strategy laid over does not end.
+  const [watchRead, setWatchRead] = useState(false);
   // Read again every 20 s while the page is in view, so a call written down after a new bar shows in the list and on the chart.
   useEffect(() => {
     const ask = new AbortController();
-    const read = () => { if (document.visibilityState !== "hidden") fxViewApi.watch(ask.signal).then(r => setWatch(boundOf(r)), () => {}); };
+    const read = () => { if (document.visibilityState !== "hidden") fxViewApi.watch(ask.signal).then(r => { setWatch(boundOf(r)); setWatchRead(true); }, () => { if (!ask.signal.aborted) setWatchRead(true); }); };
     read();
     const every = setInterval(read, 20_000);
     return () => { ask.abort(); clearInterval(every); };
@@ -281,7 +283,7 @@ export default function FxView() {
     {making && <p role="status" className="fx-view-none">{t("fxv.making")}</p>}
     {none && gaveUp && synthetic && !publicDemo && <p role="status" className="fx-view-none">{t("fxv.gaveUp")}</p>}
     {none && !making && !(gaveUp && synthetic && !publicDemo) && <p role="status" className="fx-view-none">{tn("fxv.none", { providers: <a href="/setup#setup-providers">{t("fxv.none.providers")}</a>, pairs: <a href="/setup#setup-fx-follow">{t("fxv.none.pairs")}</a> })}</p>}
-    {rows && !none && layout === "grid" && <Grid lostNote={lostNote} rows={rows} picked={picked} choose={choose} watch={watch} setWatch={setWatch} overlay={overlay} setOverlay={setOverlay} view={view} setView={setView} quoteOf={quoteOf} liveOf={pair => liveState.lives?.[pair]} quoteMs={quotes?.ms} liveMs={lives?.ms} liveWay={liveState.way} liveEvents={liveState.events} />}
+    {rows && !none && layout === "grid" && <Grid lostNote={lostNote} rows={rows} picked={picked} choose={choose} watch={watch} watchRead={watchRead} setWatch={setWatch} overlay={overlay} setOverlay={setOverlay} view={view} setView={setView} quoteOf={quoteOf} liveOf={pair => liveState.lives?.[pair]} quoteMs={quotes?.ms} liveMs={lives?.ms} liveWay={liveState.way} liveEvents={liveState.events} />}
     {rows && !none && layout === "one" && <div className="fx-view-layout">
       <div className="fx-view-list table-scroll">
         <table className="qql-table" aria-label={t("fxv.table.aria")}>
@@ -307,7 +309,7 @@ export default function FxView() {
         <p className="muted fx-view-note">{t("fxv.table.note")}</p>
       </div>
       <div className="fx-view-chart" ref={chartAt}>
-        {picked?.held ? <PairChart key={picked.pair} row={picked} watch={watch[picked.pair]} setWatch={setWatch} overlay={overlay} setOverlay={setOverlay} quote={quoteOf(picked.pair)} live={liveState.lives?.[picked.pair]} /> : picked ? <p className="muted">{tn("fxv.nobars.pair", { pair: pairText(picked.pair), providers: <a href="/setup#setup-providers">{t("fxv.none.providers")}</a> })}</p> : null}
+        {picked?.held ? <PairChart key={picked.pair} row={picked} watch={watch[picked.pair]} watchRead={watchRead} setWatch={setWatch} overlay={overlay} setOverlay={setOverlay} quote={quoteOf(picked.pair)} live={liveState.lives?.[picked.pair]} /> : picked ? <p className="muted">{tn("fxv.nobars.pair", { pair: pairText(picked.pair), providers: <a href="/setup#setup-providers">{t("fxv.none.providers")}</a> })}</p> : null}
         {lostNote}
       </div>
     </div>}
@@ -330,11 +332,11 @@ export function opensText(at: number): string {
 export type Quote = { now: FxQuote; seen: FxQuote[]; live?: FxLive };
 
 /** The chart of one pair: the frame chosen by the span (自動) or by hand, the range buttons, the wheel, the drag and the pinch. */
-function PairChart({ row, watch, setWatch, overlay, setOverlay, onView, onTiming, quote, live }: {
+function PairChart({ row, watch, watchRead, setWatch, overlay, setOverlay, onView, onTiming, quote, live }: {
   quote?: Quote;
   /** The pair's live minutes, read as the list reads them (its end the same as the list's, also while closed). */
   live?: FxLive;
-  row: FxPairRow; watch?: FxWatchRow[]; setWatch: (w: Record<string, FxWatchRow[]>) => void;
+  row: FxPairRow; watch?: FxWatchRow[]; watchRead: boolean; setWatch: (w: Record<string, FxWatchRow[]>) => void;
   overlay: Overlay; setOverlay: (o: Overlay) => void;
   /** The frame, span and side shown, for the small charts laid out beside it. */
   onView?: (v: View) => void;
@@ -451,7 +453,13 @@ function PairChart({ row, watch, setWatch, overlay, setOverlay, onView, onTiming
   // 段2: one FX Strategy of this pair (or of no pair: it trades any) laid over the bars, its trades of the last year as marks (remembered on this device, nothing saved).
   const [choices, setChoices] = useState<StrategyVersion[]>([]);
   // Whether the Strategies offered were read (an action of the AI answers the screen only after: 12-09 本番, strategy and calls empty).
-  const choicesRead = useRef(false);
+  // The Strategies are read once the screen has drawn them: set with the list in one render, and read through a ref by the AI's wait (`overlaySettled`). A flag set
+  // when the list answered, before the render, said "read" while no Strategy was drawn yet, so an answer could leave with the Strategy laid over missing its trial.
+  const [choicesRead, setChoicesRead] = useState(false);
+  const choicesReadNow = useRef(false);
+  choicesReadNow.current = choicesRead;
+  const watchReadNow = useRef(false);
+  watchReadNow.current = watchRead;
   // Every version of those Strategies, for the one bound to the pair (its calls are judged by that version, not the newest).
   const [versions, setVersions] = useState<Record<string, StrategyVersion[]>>({});
   const strategyKey = `qrp.fx-view.strategy.${row.pair}`;
@@ -485,13 +493,16 @@ function PairChart({ row, watch, setWatch, overlay, setOverlay, onView, onTiming
         return market && (market.pair === null || market.pair === row.pair || madeUp) ? [{ latest: latest!, all: x.versions }] : [];
       });
       setChoices(mine.map(m => m.latest));
-      choicesRead.current = true;
       setVersions(Object.fromEntries(mine.map(m => [m.latest.strategy_id, m.all])));
-    }, () => { choicesRead.current = true; });
+      setChoicesRead(true);
+    }, () => { setChoicesRead(true); });
     return () => { live = false; };
   }, [row.pair]);
   const firstId = bindings[0]?.strategy.id;
-  useEffect(() => { if (firstId) setStrategyId(was => was ?? firstId); }, [firstId]);
+  // Whether the first bound Strategy was put in (or the person or the AI chose, "no Strategy" too): until then a Strategy that is bound and not shown yet is coming. Kept apart from
+  // `strategyId`, which is undefined also when "no Strategy" was chosen on a pair that has a binding.
+  const [pickTaken, setPickTaken] = useState(false);
+  useEffect(() => { if (firstId) { setStrategyId(was => was ?? firstId); setPickTaken(true); } }, [firstId]);
   const chosen = choices.find(c => c.strategy_id === strategyId);
   // The binding of the Strategy shown, when it is bound to the pair.
   const bound = chosen ? bindings.find(b => b.strategy.id === chosen.strategy_id) : undefined;
@@ -527,7 +538,7 @@ function PairChart({ row, watch, setWatch, overlay, setOverlay, onView, onTiming
       }, e => { if (live) setTrialNote(messageOf(e)); });
     return () => { live = false; };
   }, [drawn?.strategy_id, drawn?.version, row.pair]);
-  const pickStrategy = (id: string) => { setStrategyId(id || undefined); write(strategyKey, id); };
+  const pickStrategy = (id: string) => { setStrategyId(id || undefined); setPickTaken(true); write(strategyKey, id); };
   // The trial and its note as they are now, for an action of the AI waiting for its outcome (overlay_trial).
   const overlayAsked = useRef<string | undefined>(undefined);
   const trialNow = useRef(trial);
@@ -537,7 +548,10 @@ function PairChart({ row, watch, setWatch, overlay, setOverlay, onView, onTiming
   // The Strategy laid over is there as the screen shows it: the Strategies read, and its trial back (or failed with a note).
   const drawnNow = useRef(drawn?.strategy_id);
   drawnNow.current = drawn?.strategy_id;
-  overlaySettled.current = () => choicesRead.current && (drawnNow.current === undefined || trialNow.current?.id === drawnNow.current
+  // A Strategy is bound and not yet the one shown (the effect above sets it after the render that has the bindings): not settled, its trial is not asked for yet.
+  const pickPending = useRef(false);
+  pickPending.current = !pickTaken && strategyId === undefined && firstId !== undefined;
+  overlaySettled.current = () => watchReadNow.current && !pickPending.current && choicesReadNow.current && (drawnNow.current === undefined || trialNow.current?.id === drawnNow.current
     || (trialNoteNow.current !== "" && trialNoteNow.current !== t("fxv.trial.running")));
   // What this chart shows, for the AI beside the screen (design 2026-12-09-ai-page-aware): the pair, the frame and span, the last
   // bars in view (mid prices), the quote, and the Strategy's trial laid over it with its totals. Nothing is changed by it.
@@ -1014,11 +1028,11 @@ export function useBars<F extends ChartFrameId>(pair: string, frame: F, span: { 
 }
 
 /** 並べる: the picked pair large, the other pairs with bars small under it, and the load of the whole (each read and drawing, and the time until all are drawn). */
-function Grid({ lostNote, rows, picked, choose, watch, setWatch, overlay, setOverlay, view, setView, quoteOf, liveOf, quoteMs, liveMs, liveWay, liveEvents }: {
+function Grid({ lostNote, rows, picked, choose, watch, watchRead, setWatch, overlay, setOverlay, view, setView, quoteOf, liveOf, quoteMs, liveMs, liveWay, liveEvents }: {
   /** The note that the pushed rates have stopped coming (under the large chart). */
   lostNote?: ReactNode;
   quoteOf: (pair: string) => Quote | undefined; liveOf: (pair: string) => FxLive | undefined; quoteMs?: number; liveMs?: number; liveWay?: string; liveEvents?: number;
-  rows: FxPairRow[]; picked?: FxPairRow; choose: (pair: string) => void; watch: Record<string, FxWatchRow[]>; setWatch: (w: Record<string, FxWatchRow[]>) => void;
+  rows: FxPairRow[]; picked?: FxPairRow; choose: (pair: string) => void; watch: Record<string, FxWatchRow[]>; watchRead: boolean; setWatch: (w: Record<string, FxWatchRow[]>) => void;
   overlay: Overlay; setOverlay: (o: Overlay) => void; view?: View; setView: (v: View) => void;
 }) {
   useLang();
@@ -1054,7 +1068,7 @@ function Grid({ lostNote, rows, picked, choose, watch, setWatch, overlay, setOve
   const smallFresh = [...loads.current.entries()].filter(([p, t]) => p !== large?.pair && names.has(p) && t.at >= changed.current.at).length;
   const until = smallFresh === charts - 1 && charts > 1 ? Math.round(Math.max(...fresh.map(t => t.at)) - changed.current.at) : undefined;
   return <div className="fx-grid">
-    {large && <PairChart key={large.pair} row={large} watch={watch[large.pair]} setWatch={setWatch} overlay={overlay} setOverlay={setOverlay} onView={setView} onTiming={t => report(large.pair, t)} quote={quoteOf(large.pair)} live={liveOf(large.pair)} />}
+    {large && <PairChart key={large.pair} row={large} watch={watch[large.pair]} watchRead={watchRead} setWatch={setWatch} overlay={overlay} setOverlay={setOverlay} onView={setView} onTiming={t => report(large.pair, t)} quote={quoteOf(large.pair)} live={liveOf(large.pair)} />}
     {lostNote}
     {/* The load of the charts laid out, folded: its times change at every frame (2026-11-28, the user: ちらつきひどい). */}
     <details className="fx-view-note"><summary className="muted">{t("fxv.load.summary")}</summary>
