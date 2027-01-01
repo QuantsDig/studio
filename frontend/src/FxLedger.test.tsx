@@ -36,7 +36,7 @@ it("says a ledger that cannot be found over the screen, asks twice (with the two
   expect(band.textContent).toContain("から止まっています");
   fireEvent.click(screen.getByRole("button", { name: "記録を作り直して再開する" }));
   const dialog = await screen.findByRole("dialog", { hidden: true });
-  expect(dialog.textContent).toContain("残っている建玉は QuantsDig の管理から外れます");
+  expect(dialog.textContent).toContain("見つからない記録にあった建玉は、QuantsDig の管理から外れます");
   expect(dialog.textContent).toContain("全自動は新しく注文を出すことがあります");
   expect(dialog.textContent).toContain("結び付けの「自動」の印を外してください");
   // Nothing was sent by the first press.
@@ -56,7 +56,7 @@ it("says the same in English, and says a ledger already made again when the Serv
   expect(screen.getByRole("alert").textContent).toContain("Checked at");
   fireEvent.click(screen.getByRole("button", { name: "Recreate ledger and resume" }));
   const dialog = await screen.findByRole("dialog", { hidden: true });
-  expect(dialog.textContent).toContain("Positions that remain at the broker will no longer be managed by QuantsDig.");
+  expect(dialog.textContent).toContain("Positions that were in the ledger that cannot be found will no longer be managed by QuantsDig.");
   expect(dialog.textContent).toContain("Automatic trading may place new orders.");
   fireEvent.click(Array.from(dialog.querySelectorAll("button")).find(b => b.textContent === "Recreate ledger and resume")!);
   await waitFor(() => expect(screen.getByText("It has already been resumed.")).toBeTruthy());
@@ -110,7 +110,7 @@ it("when the broker still holds something, shows the count and the pairs and sen
   await waitFor(() => expect(document.querySelector("dialog")!.textContent).toContain("取引先に、建玉が2件、まだ約定していない注文が1件残っています。銘柄: USD_JPY, EUR_JPY。"));
   expect(calls).toHaveLength(1);
   expect(calls[0].body).toEqual({ account: "a1", kind: "manual", human_confirmed: true });
-  expect(document.querySelector("dialog")!.textContent).toContain("残っている建玉は QuantsDig の管理から外れます");
+  expect(document.querySelector("dialog")!.textContent).toContain("見つからない記録にあった建玉は、QuantsDig の管理から外れます");
   pressConfirm("了承して再開する");
   await waitFor(() => expect(calls).toHaveLength(2));
   expect(calls[1].body).toEqual({ account: "a1", kind: "manual", human_confirmed: true, accept_open: { positions: 2, orders: 1, pairs: ["USD_JPY", "EUR_JPY"] } });
@@ -186,4 +186,58 @@ it("tells whether the automatic orders' ledger of the accounts a mark is for is 
   // Another account's ledger is not this mark's.
   expect(autoLedgerOf({ facts: [f({ account: "a2" })], read: () => true }, ["a1"])).toBe("ok");
   expect(autoLedgerOf({ facts: [], read: a => a === "a1" }, ["a1", "a2"])).toBe("unknown");
+});
+
+it("for the automatic orders' ledger says what happens to what is left at the broker (only what is there) and where to go first; for the manual one only where to go", async () => {
+  const holds = (positions: number, orders: number) => json(409, { error: { code: "FX_LEDGER_BROKER_HOLDS", message: "x" }, positions, orders, pairs: ["XTS_JPY"], ids: ["p1"], ready_in_ms: 0 });
+  const ask = async (kind: "auto" | "manual", positions: number, orders: number) => {
+    cleanup(); serveRestart(() => holds(positions, orders));
+    render(<LedgerBand facts={[fact({ kind })]} refresh={() => {}} />);
+    fireEvent.click(document.querySelector<HTMLElement>("[data-ledger] button")!);
+    await screen.findByRole("dialog", { hidden: true });
+    fireEvent.click(document.querySelector<HTMLElement>("dialog .actions button:last-child")!);
+    await waitFor(() => expect(document.querySelector("dialog .actions button:last-child")!.textContent).toMatch(/了承して再開する|I understand/));
+    return document.querySelector("dialog")!.textContent!;
+  };
+  const posOnly = await ask("auto", 1, 0);
+  expect(posOnly).toContain("この件数は口座全体の物で、どれが見つからない記録にあった物かは、この画面では分かりません。もう一方の記録(手動の注文)と、見つかっている月の物は、今までどおり管理されます。");
+  expect(posOnly).toContain("合図が決済を言っても決済されません。次の新規の合図で、建玉が2つになることがあります。");
+  expect(posOnly).not.toContain("生きている注文が2つになる");
+  expect(posOnly).toContain("見つからない記録にあった物は、先に取引先の画面で決済・取消をするか、為替のチャートで結び付けの「自動」の印を外してから、再開してください。");
+  const ordOnly = await ask("auto", 0, 1);
+  expect(ordOnly).toContain("見つからない記録にあった待っている指値は、取り消されません。次の新規の合図で、生きている注文が2つになることがあります。");
+  expect(ordOnly).not.toContain("建玉が2つになることがあります");
+  const both = await ask("auto", 1, 1);
+  expect(both).toContain("建玉が2つになることがあります");
+  expect(both).toContain("生きている注文が2つになることがあります");
+  const manual = await ask("manual", 1, 1);
+  expect(manual).toContain("見つからない記録にあった建玉の決済と、待っている注文の取消は、取引先の画面でしてください。");
+  expect(manual).not.toContain("2つになる");
+  expect(manual).toContain("もう一方の記録(全自動の注文)と");
+  setLang("en");
+  const en = await ask("auto", 1, 1);
+  expect(en).toContain("will not be closed after the restart, even when a signal says to close. A new entry signal can then make two positions.");
+  expect(en).toContain("will not be cancelled. A new entry signal can then leave two live orders.");
+  expect(en).toContain("take the “自動” (Auto) mark of the binding off on the FX chart, and then resume.");
+});
+
+it("says after the restart that what the broker holds changed since it was shown, only when it did", async () => {
+  const run = async (restarted: { positions: number; orders: number }) => {
+    cleanup(); let n = 0;
+    serveRestart(() => ++n === 1
+      ? json(409, { error: { code: "FX_LEDGER_BROKER_HOLDS", message: "x" }, positions: 1, orders: 0, pairs: ["XTS_JPY"], ids: ["p1"], ready_in_ms: 0 })
+      : json(200, { account: "a1", kind: "auto", restarted: true, missing_months: ["2026-12"], broker: restarted, checked: "NOW_AT_BROKER_ONLY" }));
+    render(<LedgerBand facts={[fact({ kind: "auto" })]} refresh={() => {}} />);
+    fireEvent.click(document.querySelector<HTMLElement>("[data-ledger] button")!);
+    await screen.findByRole("dialog", { hidden: true });
+    fireEvent.click(document.querySelector<HTMLElement>("dialog .actions button:last-child")!);
+    await waitFor(() => expect(document.querySelector("dialog .actions button:last-child")!.textContent).toMatch(/了承して再開する|I understand/));
+    fireEvent.click(document.querySelector<HTMLElement>("dialog .actions button:last-child")!);
+    await waitFor(() => expect(document.querySelector("[data-ledger-note]")).toBeTruthy());
+    return document.querySelector("[data-ledger-note]")!.textContent!;
+  };
+  expect(await run({ positions: 0, orders: 0 })).toContain("取引先に残っている物は、見せた時から変わりました。");
+  expect(await run({ positions: 1, orders: 0 })).not.toContain("見せた時から変わりました");
+  setLang("en");
+  expect(await run({ positions: 0, orders: 0 })).toContain("What the broker holds has changed since it was shown.");
 });
