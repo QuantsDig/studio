@@ -1,5 +1,6 @@
 import { enFx } from "./en.fx";
 import { enOrder } from "./en.order";
+import { enLedger } from "./en.ledger";
 import type { MessageKey } from "./index";
 
 /**
@@ -3193,6 +3194,7 @@ export const en: Partial<Record<MessageKey, string>> = {
   "curve.lost": "loss",
   ...enFx,
   ...enOrder,
+  ...enLedger,
   "ind.sma.help": "Simple moving average of the close.",
   "ind.sma2.name": "SMA (2nd)",
   "ind.sma2.help": "A second simple moving average (for watching a cross of a long and a short one).",
@@ -3325,6 +3327,9 @@ export const en: Partial<Record<MessageKey, string>> = {
   "fxam.makeAuto": "Make automatic",
   "fxam.makeAutoAria": "Make {name} automatic",
   "fxam.taken": "The mark was taken off. ",
+  "fxam.unmarkStopped": "It stays off after the ledger is recreated and orders resume. While the ledger of automatic orders of this account cannot be found (or read), no close is sent either. Check positions and orders on the broker's screen.",
+  "fxam.unmarkStoppedBefore": "A mark taken off stays off after the ledger is recreated and orders resume. While the ledger of automatic orders of this account cannot be found (or read), no close is sent even with the mark off. Check positions and orders on the broker's screen.",
+  "fxam.unmarkUnknown": " The state of the ledger of automatic orders has not been checked yet. While it cannot be found or read, the closes above are not sent.",
   "fxam.title": "Make {name} automatic",
   "fxam.intro": "From the signals of {name} ({id} version {version}), orders are sent to the account you choose. Taking the mark off stops new entries. Open positions are settled when the signal says to close.",
   "fxam.madeUp": "Synthetic (made-up fills): orders go to the simulated account of the made-up pair. They do not reach a real broker, and the open positions disappear when QuantsDig is restarted.",

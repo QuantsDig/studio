@@ -2235,6 +2235,45 @@ function recentPairs(signal?: AbortSignal): Promise<FxPairs> {
 /** For tests: the next read of the pairs asks the Service. */
 export function forgetPairs() { pairsRead = undefined; }
 
+/** The ledgers of FX orders of one QRP account (GET /api/fx/ledger): `manual` the orders pressed on the screen, `auto` the automatic ones. */
+export type FxLedgerState = "OK" | "NEW" | "MISSING" | "UNREADABLE";
+export type FxLedgerOf = { state: FxLedgerState; since?: number | null; /** The months of the ledger that are gone (MISSING), e.g. ["2026-12"]. */ missing_months?: string[] };
+export type FxLedgers = { account: string; ledgers: { manual?: FxLedgerOf; auto?: FxLedgerOf } };
+/** What the broker holds when a ledger is made again (a count: the answer's number, or the length of a list it gives). */
+export type FxBrokerHolds = { positions: number; orders: number; pairs: string[]; ids: string[]; readyInMs: number | null };
+/** The answer of a restart: made again (with what the broker showed), or not yet (the broker holds something and the person has not said it is known; a just-sent order is waited for). */
+export type FxLedgerRestartAnswer =
+  | { kind: "restarted"; missingMonths: string[]; broker: FxBrokerHolds | null }
+  | { kind: "holds" | "wait"; broker: FxBrokerHolds };
+const countOf = (v: unknown) => Array.isArray(v) ? v.length : typeof v === "number" ? v : 0;
+function brokerOf(v: unknown): FxBrokerHolds | null {
+  if (!v || typeof v !== "object") return null;
+  const o = v as Record<string, unknown>;
+  return { positions: countOf(o.positions), orders: countOf(o.orders), pairs: Array.isArray(o.pairs) ? o.pairs.filter((p): p is string => typeof p === "string") : [], ids: Array.isArray(o.ids) ? o.ids.filter(i => typeof i === "string" || typeof i === "number").map(String) : [], readyInMs: typeof o.ready_in_ms === "number" ? o.ready_in_ms : null };
+}
+export const fxLedgerApi = {
+  /** MISSING: the ledger was made before and cannot be found (orders and the checks stand still); UNREADABLE: it cannot be read now. `since`: when the checks first found it so (UTC ms), null when they have not looked yet. */
+  get: (account: string, signal?: AbortSignal) => request<FxLedgers>("GET", `/api/fx/ledger?account=${encodeURIComponent(account)}`, undefined, signal),
+  /**
+   * Makes the ledger again and lets the orders and the checks go on; only while it is MISSING (409 FX_LEDGER_NOT_MISSING otherwise). The Service reads what the broker
+   * holds first: 409 FX_LEDGER_BROKER_HOLDS (positions or unfilled orders remain: sent again with `accept` (what was shown: positions, orders, pairs, ids) once the person has said it is known; if what the broker holds differs by then the Service answers HOLDS again with the present values), 409 FX_LEDGER_RESTART_WAIT
+   * (a just-sent order is waited for: pressed again after `readyInMs`), 503 FX_LEDGER_BROKER_UNREAD (the broker was not read: nothing was done). This machine's screen only.
+   */
+  async restart(account: string, kind: "manual" | "auto", accept: FxBrokerHolds | null = null): Promise<FxLedgerRestartAnswer> {
+    const response = await reach(() => fetch("/api/fx/ledger/restart", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ account, kind, human_confirmed: true, ...(accept ? { accept_open: { positions: accept.positions, orders: accept.orders, pairs: accept.pairs, ...(accept.ids.length > 0 ? { ids: accept.ids } : {}) } } : {}) }) }));
+    const value = await response.json().catch(() => null) as Record<string, unknown> | null;
+    const error = value?.error as { code?: string; message?: string; details?: unknown } | undefined;
+    if (response.ok) return { kind: "restarted", missingMonths: Array.isArray(value?.missing_months) ? (value.missing_months as unknown[]).filter((m): m is string => typeof m === "string") : [], broker: brokerOf(value?.broker) };
+    if (response.status === 409 && (error?.code === "FX_LEDGER_BROKER_HOLDS" || error?.code === "FX_LEDGER_RESTART_WAIT")) {
+      // The counts are beside the error in the body (positions, orders, pairs, ready_in_ms); `error.details` is read too, should a form carry them there.
+      const broker = brokerOf(error.details) ?? brokerOf(value);
+      if (broker) return { kind: error.code === "FX_LEDGER_BROKER_HOLDS" ? "holds" : "wait", broker };
+    }
+    const code = error?.code, message = error?.message ?? UNREACHABLE;
+    throw new ApiError(response.status, code ? `${message}（${code}）` : message, code, error?.details);
+  },
+};
+
 export const fxViewApi = {
   watch: (signal?: AbortSignal) => request<FxWatched>("GET", "/api/fx/watch", undefined, signal),
   /** Binds that version of the Strategy `id` to the pair beside the others bound, turns its signals on or off, or (`version: null`) unbinds it. */

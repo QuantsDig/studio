@@ -888,3 +888,20 @@ it("shows the marked sentence in English in the red boxes of a stopped plan and 
   // A plan without the mark is shown as the Service said it.
   expect(unmarked).toContain(LEDGER_UNREAD_WORDS);
 });
+
+it("never reads a plan that stopped because the ledger's mark could not be written as sent: its steps that were not sent say 送らず, and the heading says it stopped", async () => {
+  const stopped = { ...planOf("open", [
+    { n: 1, kind: "MARKET", position_effect: "OPEN", side: "BUY", size: "100", state: "SKIPPED", text: "成行で 100 通貨を買う" },
+    { n: 2, kind: "STOP", position_effect: "CLOSE", state: "SKIPPED", when: "AFTER_FILL", text: "損切りを置く" },
+  ], "STOPPED"), stopped: { code: "LEDGER_MARK_NOT_WRITTEN", message: "注文の記録の印を書けないので、送りませんでした。" } };
+  serve({ orders: ordersAnswer({ plans: [stopped as never] }) });
+  render(<Desk />);
+  await screen.findByRole("table", { name: "建玉" });
+  fireEvent.click(screen.getByText(/注文と建玉/));
+  const line = await screen.findByText(/USD\/JPY 新規（/);
+  expect(line.textContent).toContain("（止まった）");
+  expect(line.textContent).not.toMatch(/送信済み|済み/);
+  const box = line.closest("li, tr, div")!.parentElement!;
+  expect(box.textContent).toContain("送らず");
+  expect(box.textContent).not.toContain("送信中");
+});

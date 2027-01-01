@@ -1,0 +1,152 @@
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { ApiError, accountApi, fxLedgerApi, isBound, madeUpAccount, type FxBrokerHolds, type FxLedgers, type FxWatchRow } from "./api";
+import { t, useLang } from "./i18n";
+import { jstText } from "./fxViewLogic";
+import Modal from "./Modal";
+
+/**
+ * The ledger of FX orders of an account (the record the Service keeps of the orders it sent, and by which it tells an order whose result is
+ * not known from none): one that was made before and cannot be found (MISSING) or cannot be read now (UNREADABLE). While it is so, the Service
+ * sends no new order and does no check of closes and sent orders, so the screen says it over everything, as it says an unsettled entry.
+ */
+export type LedgerKind = "manual" | "auto";
+export type LedgerFact = { account: string; name: string; kind: LedgerKind; state: "MISSING" | "UNREADABLE"; since: number | null; checkedAt: number; months: string[] };
+
+const EVERY_MS = 20_000, PROVIDER = "gmo-fx";
+
+/** What the screen knows of the ledgers: the ones that cannot be found or read, and whether an account's ledgers were read at all yet. Outside the FX screen everything is taken as read and fine. */
+export type LedgerContextValue = { facts: LedgerFact[]; read: (account: string) => boolean };
+export const LedgerContext = createContext<LedgerContextValue>({ facts: [], read: () => true });
+/** Whether the automatic orders' ledger of these accounts cannot be found or read (`stopped`), was not read yet (`unknown`), or is fine (`ok`). */
+export function autoLedgerOf(ctx: LedgerContextValue, accounts: string[]): "ok" | "stopped" | "unknown" {
+  if (accounts.some(a => ctx.facts.some(f => f.account === a && f.kind === "auto"))) return "stopped";
+  return accounts.every(a => ctx.read(a)) ? "ok" : "unknown";
+}
+export const useAutoLedger = (accounts: string[]) => autoLedgerOf(useContext(LedgerContext), accounts);
+
+/** The facts of one answer: the ledgers that are MISSING or UNREADABLE (OK, NEW and states not known are not said). */
+export function ledgerFactsOf(name: string, answer: FxLedgers, checkedAt: number): LedgerFact[] {
+  const out: LedgerFact[] = [];
+  for (const kind of ["manual", "auto"] as const) {
+    const l = answer.ledgers?.[kind];
+    if (l && (l.state === "MISSING" || l.state === "UNREADABLE")) out.push({ account: answer.account, name, kind, state: l.state, since: typeof l.since === "number" ? l.since : null, checkedAt, months: Array.isArray(l.missing_months) ? l.missing_months.filter(m => typeof m === "string") : [] });
+  }
+  return out;
+}
+
+/**
+ * The accounts the bindings are marked for and the gmo-fx accounts that send orders (stage 2 and up), asked about every 20 s while the page is in
+ * view. A read that fails keeps what was read before (a warning is not taken away by a read that did not come). `off`: the public demo has no such account.
+ */
+export function useLedgerFacts(watch: Record<string, FxWatchRow[]>, off = false): { facts: LedgerFact[]; refresh: () => void; context: LedgerContextValue } {
+  const marked = useMemo(() => [...new Set(Object.values(watch).flat().flatMap(b => b.auto ? [b.auto.account] : []))].sort().join("\n"), [watch]);
+  const [names, setNames] = useState<Record<string, string>>({});
+  const [orders, setOrders] = useState<string[]>([]);
+  const [by, setBy] = useState<Record<string, LedgerFact[]>>({});
+  const [bump, setBump] = useState(0);
+  useEffect(() => {
+    if (off) return;
+    let live = true;
+    // The made-up venue's account (synthetic data on) has a ledger as a real one has: it is asked about the same way.
+    Promise.all([
+      accountApi.list().then(r => (Array.isArray(r?.accounts) ? r.accounts : []).filter(isBound).filter(a => a.provider === PROVIDER && a.stage >= 2).map(a => ({ id: a.account_id, name: a.name })), () => []),
+      madeUpAccount().then(a => a ? [a] : [], () => []),
+    ]).then(([gmo, made]) => {
+      if (!live) return;
+      const all = [...gmo, ...made];
+      setNames(Object.fromEntries(all.map(a => [a.id, a.name])));
+      setOrders(all.map(a => a.id));
+    });
+    return () => { live = false; };
+  }, [off]);
+  const key = useMemo(() => [...new Set([...(marked === "" ? [] : marked.split("\n")), ...orders])].sort().join("\n"), [marked, orders]);
+  useEffect(() => {
+    if (off) return;
+    const accounts = key === "" ? [] : key.split("\n");
+    setBy(was => Object.fromEntries(Object.entries(was).filter(([a]) => accounts.includes(a))));
+    if (accounts.length === 0) return;
+    const ask = new AbortController();
+    const read = () => {
+      if (document.visibilityState === "hidden") return;
+      for (const account of accounts) fxLedgerApi.get(account, ask.signal).then(r => setBy(was => ({ ...was, [account]: ledgerFactsOf(names[account] ?? account, r, Date.now()) })), () => { /* keeps what was read */ });
+    };
+    read();
+    const every = setInterval(read, EVERY_MS);
+    return () => { ask.abort(); clearInterval(every); };
+  }, [key, names, off, bump]);
+  const refresh = useCallback(() => setBump(n => n + 1), []);
+  const facts = useMemo(() => Object.values(by).flat(), [by]);
+  const context = useMemo<LedgerContextValue>(() => ({ facts, read: account => account in by }), [facts, by]);
+  return { facts, refresh, context };
+}
+
+/** The refusal of an order press, in the language of the screen when it is the ledger's (503 FX_LEDGER_MISSING, FX_LEDGER_UNREADABLE); else the Service's words. */
+export function refusalText(e: unknown): string {
+  if (e instanceof ApiError && e.code === "FX_LEDGER_MISSING") return t("fxl.refused.missing");
+  if (e instanceof ApiError && e.code === "FX_LEDGER_UNREADABLE") return t("fxl.refused.unreadable");
+  return e instanceof Error ? e.message : String(e);
+}
+
+const kindText = (k: LedgerKind) => k === "manual" ? t("fxl.kind.manual") : t("fxl.kind.auto");
+
+/** Where the confirmation is: asking, the broker holds something (the person says it is known), a just-sent order is waited for, or the broker was not read. */
+type Step = { kind: "ask" } | { kind: "holds"; broker: FxBrokerHolds; changed?: boolean } | { kind: "wait"; broker: FxBrokerHolds; accepted: FxBrokerHolds | null } | { kind: "unread" };
+
+const brokerLines = (b: FxBrokerHolds) => b.positions + b.orders === 0
+  ? <p>{t("fxl.holds.none")}</p>
+  : <p>{t("fxl.holds.lead", { positions: String(b.positions), orders: String(b.orders) })}{b.pairs.length > 0 ? t("fxl.holds.pairs", { pairs: b.pairs.join(", ") }) : ""}</p>;
+
+/** Over the screen: one band for each ledger that cannot be found (with the button that makes it again, after a confirmation) or cannot be read (nothing to press: it is waited for). */
+export function LedgerBand({ facts, refresh }: { facts: LedgerFact[]; refresh: () => void }) {
+  useLang();
+  const [asking, setAsking] = useState<LedgerFact>();
+  const [step, setStep] = useState<Step>({ kind: "ask" });
+  const opener = useRef<HTMLElement | null>(null);
+  const [note, setNote] = useState("");
+  const [busy, setBusy] = useState(false);
+  if (facts.length === 0 && note === "") return null;
+  const open = (f: LedgerFact, e: HTMLElement) => { opener.current = e; setStep({ kind: "ask" }); setAsking(f); };
+  const close = () => { setAsking(undefined); setStep({ kind: "ask" }); };
+  /** One press of the button of the confirmation: nothing is sent before it, and the Service reads the broker first. */
+  const go = async (f: LedgerFact, accept: FxBrokerHolds | null) => {
+    setBusy(true);
+    try {
+      const answer = await fxLedgerApi.restart(f.account, f.kind, accept);
+      if (answer.kind === "restarted") {
+        setNote([t("fxl.done"), ...(answer.broker ? [t("fxl.done.seen", { positions: String(answer.broker.positions), orders: String(answer.broker.orders) })] : []), t("fxl.confirm.brokerOnly")].join(""));
+        close(); refresh();
+      } else if (answer.kind === "wait") setStep({ kind: "wait", broker: answer.broker, accepted: accept });
+      else setStep({ kind: "holds", broker: answer.broker, ...(accept ? { changed: true } : {}) });
+    } catch (e) {
+      if (e instanceof ApiError && e.code === "FX_LEDGER_BROKER_UNREAD") setStep({ kind: "unread" });
+      else { setNote(e instanceof ApiError && e.code === "FX_LEDGER_NOT_MISSING" ? t("fxl.already") : refusalText(e)); close(); refresh(); }
+    }
+    setBusy(false);
+  };
+  return <>
+    {facts.map(f => <div key={`${f.account}\n${f.kind}`} className="fx-unsettled-band" role={f.state === "MISSING" ? "alert" : "status"} data-ledger={f.state} data-kind={f.kind}>
+      <p>{f.state === "MISSING" ? t("fxl.band.missing", { account: f.name, kind: kindText(f.kind) }) : t("fxl.band.unreadable", { account: f.name, kind: kindText(f.kind) })}</p>
+      {f.state === "MISSING" && f.months.length > 0 && <p>{t("fxl.months", { months: f.months.join(", ") })}</p>}
+      <p>{f.since !== null ? t("fxl.since", { time: jstText(f.since) }) : t("fxl.checked", { time: jstText(f.checkedAt) })}</p>
+      {f.state === "MISSING" && <button type="button" className="secondary" onClick={e => open(f, e.currentTarget)}>{t("fxl.restart")}</button>}
+    </div>)}
+    {note !== "" && <p className="fx-unsettled-band" role="status" data-ledger-note="true">{note}</p>}
+    {asking && <Modal title={t("fxl.confirm.title")} close={close} opener={opener.current}>
+      <p>{t("fxl.confirm.lead", { account: asking.name, kind: kindText(asking.kind) })}</p>
+      {step.kind === "holds" && step.changed && <p role="status"><strong>{t("fxl.holds.changed")}</strong></p>}
+      {(step.kind === "holds" || step.kind === "wait") && brokerLines(step.broker)}
+      {step.kind === "wait" && <p role="status">{t("fxl.wait", { seconds: String(Math.max(1, Math.ceil((step.broker.readyInMs ?? 30_000) / 1000))) })}</p>}
+      {step.kind === "unread" && <p role="status">{t("fxl.unread")}</p>}
+      <ul>
+        <li>{t("fxl.confirm.leave")}</li>
+        <li>{t("fxl.confirm.auto")}</li>
+      </ul>
+      <p>{t("fxl.confirm.brokerOnly")}</p>
+      <p>{t("fxl.confirm.stopAuto")}</p>
+      <div className="actions">
+        <button type="button" className="secondary" onClick={close}>{t("fxl.confirm.cancel")}</button>
+        <button type="button" disabled={busy} onClick={() => void go(asking, step.kind === "holds" ? step.broker : step.kind === "wait" ? step.accepted : null)}>{step.kind === "holds" ? t("fxl.holds.go") : step.kind === "wait" ? t("fxl.wait.go") : t("fxl.confirm.go")}</button>
+      </div>
+    </Modal>}
+  </>;
+}
