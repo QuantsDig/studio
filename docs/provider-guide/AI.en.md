@@ -1,4 +1,4 @@
-<!-- i18n: source=AI.md sha256=9540105aacbb -->
+<!-- i18n: source=AI.md sha256=c912f8c09832 -->
 # Document to hand to an AI: build a QuantsDig provider
 
 English edition of [AI.md](AI.md). The Japanese text is the original; `node scripts/i18n-sync.mjs check` reports when the Japanese changed after this text was written.
@@ -7,7 +7,9 @@ The user hands this document as it is to an AI (Claude Code, ChatGPT and others)
 
 ## 0. What to ask the user first
 
-Do not start writing without knowing the following.
+**If the user only wants to supply a local file (such as a CSV) as a series**, replace questions 1–4 with these checks. Ask where the file is, what each column means, whether the publication time is known for each row, and whether the source permits storage. Also ask question 5 (the OS and language). No account or API is needed. Follow the precautions in section 1 and use `examples/provider-series/` at the start of section 5.
+
+**For an external API**, confirm the following before writing code.
 
 1. What it connects to (the company and the name of its API), and where that API's official documentation is. **Do not call, by guessing, an endpoint the documentation does not have.**
 2. What the user wants: reads only, market data too, or orders as well. **Build only the reads first.** Add orders only after the user has confirmed the reads are right and only when the user asks for them clearly.
@@ -109,7 +111,7 @@ Without `provider.name`, `protocol`, `kind` (always `"external"` for an outside 
 
 ## 5. The order of work
 
-**If the user only wants to pass data (a series), start from `examples/provider-series/`, not from the template that reads accounts** (replace the `SOURCE` (10 lines) of `provider.py` with code that reads the user's data; for the check, run `pit_check.py` as well as `conformance.py --readonly` in 4. below). **If you know the time at which the source published a row, put it in `published_at` (a UTC RFC 3339 time); if you do not, do not guess one** (leave it out). Past data with no publication time is stored, but does not show up in a read at a given point in time. Tell the user this ([the guide](README.md) section 2, "Passing a file of your own"). The name of the sample is `my_series_provider`. When you copy it and give it the user's name (for example `my_daily`; no `-`), make these the same name: `name` in `provider.json`, `NAME` in `provider.py`, the folder name, the path in `command` of `provider.json`, and the name of the place the rows are taken into, `my_daily.<dataset id>.v1` (the same characters in `"relation"` of QQL and in `import alt my_daily.<dataset id>.v1 key <key> max_age none as f`) ([the guide](README.md) section 3). Steps 1. and 2. below are for a provider that reads accounts.
+**If the user only wants to pass data (a series), start from `examples/provider-series/`, not from the template that reads accounts** (replace the `SOURCE` (10 lines) of `provider.py` with code that reads the user's data; for the check, run `pit_check.py` as well as `conformance.py --readonly` in 4. below). **If you know the time at which the source published a row, put it in `published_at` (a UTC RFC 3339 time); if you do not, do not guess one** (leave it out). Past data with no publication time is stored, but does not show up in a read at a given point in time. Tell the user this ([the guide](README.en.md) section 2, "Passing a file of your own"). The name of the sample is `my_series_provider`. When you copy it and give it the user's name (for example `my_daily`; no `-`), make these the same name: `name` in `provider.json`, `NAME` in `provider.py`, the folder name, the path in `command` of `provider.json`, and the name of the place the rows are taken into, `my_daily.<dataset id>.v1` (the same characters in `"relation"` of QQL and in `import alt my_daily.<dataset id>.v1 key <key> max_age none as f`) ([the guide](README.en.md) section 3). For a series alone, skip steps 1., 2. and 6. Test the conversion with made-up rows in step 3. The check in step 4. also sends the account calls, but the `provider-series` sample only returns a made-up account (`demo-0001`, balance 0, no positions) and does not read the user's account (as long as the account part of the sample is not changed, the notice "I will read the account" is not needed).
 
 1. Start from `examples/provider-template/provider.py` (for another language, copy the same behavior).
 2. Replace `read_accounts`, `read_balance` and `read_positions` with code that calls the company's API. Use only the calls in the official documentation, and keep the company's limits (the number of calls) inside the provider (QuantsDig does not know each company's limits).
@@ -120,7 +122,7 @@ Without `provider.name`, `protocol`, `kind` (always `"external"` for an outside 
    python3 examples/provider-mock/conformance.py --readonly -- <start command>
    ```
 
-   Fix until it prints the pass line (the tool prints in Japanese by default: `適合: 落ちた検査なし`; with `--lang en` it prints `Conformance: no check failed`). This check really reads the account, so **before you run it, tell the user "I will read the account. I will not send orders", and run it only after the user says yes.**
+   Fix until it prints the pass line (the tool prints in Japanese by default: `適合: 落ちた検査なし`; with `--lang en` it prints `Conformance: no check failed`). If the provider supports account reads, this check actually reads the account, so **before you run it, tell the user "I will read the account. I will not send orders", and run it only after the user says yes.**
    If the user reads English, add `--lang en` to the checking tool (`conformance.py --lang en --readonly -- <start command>`; the sentences become English, and the order of the lines and the exit code are the same; the default is Japanese).
 5. Write `provider.json`, and tell the user where to put it and how to approve it (4. of `docs/provider-guide/README.en.md`).
 6. After it connects, have the user compare the balance and positions on the QuantsDig screen with the company's screen.
