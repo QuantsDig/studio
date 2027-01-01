@@ -1,6 +1,7 @@
 import { enFx } from "./en.fx";
 import { enOrder } from "./en.order";
 import { enLedger } from "./en.ledger";
+import { enSkips } from "./en.skips";
 import type { MessageKey } from "./index";
 
 /**
@@ -3195,6 +3196,7 @@ export const en: Partial<Record<MessageKey, string>> = {
   ...enFx,
   ...enOrder,
   ...enLedger,
+  ...enSkips,
   "ind.sma.help": "Simple moving average of the close.",
   "ind.sma2.name": "SMA (2nd)",
   "ind.sma2.help": "A second simple moving average (for watching a cross of a long and a short one).",

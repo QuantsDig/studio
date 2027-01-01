@@ -2,6 +2,7 @@ import { createContext, useContext, useEffect, useMemo, useState } from "react";
 import { fxViewApi, strategyApi, type FxExitUnsettled, type FxStanding, type FxWatchRow } from "./api";
 import { t, useLang } from "./i18n";
 import { ago, jstText } from "./fxViewLogic";
+import { skipsOf, type SkipFact } from "./FxSkips";
 
 /** An entry whose result is not known (stands UNSETTLED), as the screen says it. */
 export type Unsettled = {
@@ -91,7 +92,7 @@ export function unsettledFor(list: Unsettled[], pair: string, id: string): Unset
 const EVERY_MS = 20_000;
 
 /** What the rows of the accounts say: the entries whose result is not known, and the closes that are not known or were stopped. */
-export type UnsettledFacts = { entries: Unsettled[]; exits: ExitFact[] };
+export type UnsettledFacts = { entries: Unsettled[]; exits: ExitFact[]; skips: SkipFact[] };
 
 /**
  * The unsettled entries and closes of every account some binding is marked for, read again every 20 s while the page is in view. A read that fails keeps
@@ -107,13 +108,13 @@ export function useUnsettledFacts(watch: Record<string, FxWatchRow[]>): Unsettle
     const ask = new AbortController();
     const read = () => {
       if (document.visibilityState === "hidden") return;
-      for (const account of accounts) fxViewApi.auto(account, ask.signal).then(r => setBy(was => ({ ...was, [account]: { entries: unsettledOf(account, r.standing), exits: exitUnsettledOf(account, r.standing) } })), () => {});
+      for (const account of accounts) fxViewApi.auto(account, ask.signal).then(r => setBy(was => ({ ...was, [account]: { entries: unsettledOf(account, r.standing), exits: exitUnsettledOf(account, r.standing), skips: skipsOf(account, r) } })), () => {});
     };
     read();
     const every = setInterval(read, EVERY_MS);
     return () => { ask.abort(); clearInterval(every); };
   }, [key]);
-  return useMemo(() => ({ entries: Object.values(by).flatMap(f => f.entries), exits: Object.values(by).flatMap(f => f.exits) }), [by]);
+  return useMemo(() => ({ entries: Object.values(by).flatMap(f => f.entries), exits: Object.values(by).flatMap(f => f.exits), skips: Object.values(by).flatMap(f => f.skips) }), [by]);
 }
 /** The entries alone (the older shape of the hook). */
 export function useUnsettled(watch: Record<string, FxWatchRow[]>): Unsettled[] { return useUnsettledFacts(watch).entries; }

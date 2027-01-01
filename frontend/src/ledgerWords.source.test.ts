@@ -1,7 +1,8 @@
 import { expect, it } from "vitest";
-import { GUARD_WORDS, guardWords } from "./FxLedger";
+import { BEHIND_WORDS, GUARD_WORDS, guardWords } from "./FxLedger";
 import { LEDGER_UNREAD_WORDS, wordsOf } from "./FxOrderTicket";
 import { setLang } from "./i18n";
+import { en } from "./i18n/en";
 import { ja } from "./i18n/ja";
 
 // @ts-expect-error node:fs has no types here
@@ -69,4 +70,44 @@ it("has the Japanese sentence of each of those codes, word for word, as the scre
   // A code the screen does not know is shown as said, in English too.
   setLang("en");
   try { expect(guardWords("別の文", "OTHER_CODE", {})).toBe("別の文"); } finally { setLang("ja"); }
+});
+
+// The words of a new order that was not sent because the ledgers and the broker were not compared (R67), and the mark that says which (fx_orders_behind.rs).
+const behind = () => fs.readFileSync("../crates/qrp-cli/src/fx_orders_behind.rs", "utf8");
+const behindSentence = (): string => {
+  const m = /format!\(\s*"([^"]*説明できない物があるため[^"]*)"/.exec(behind());
+  expect(m, "fx_orders_behind.rs no longer has the format!(\"…\") sentence of LEDGER_BEHIND where this test reads it").not.toBeNull();
+  return m![1];
+};
+
+it("has the codes of the words of a new order not sent for the check of the ledgers as the Service says them, with the values the screen reads", () => {
+  const said = [...behind().matchAll(/\("(LEDGER_[A-Z_]+)", (?:message|UNREAD_MESSAGE)/g)].map(m => m[1]);
+  expect([...new Set(said)].sort()).toEqual(Object.keys(BEHIND_WORDS).sort());
+  // The counts of LEDGER_BEHIND, named as the screen reads them; LEDGER_CHECK_UNREAD has none.
+  expect(behind()).toContain('json!({"positions": p, "orders": o, "executions": e})');
+  expect(behind()).toContain('json!({"words_code": code, "words_values": values})');
+  // The reasons of the steps, and the answers of the button 「確かめた」 (the screen reads the counts and ids beside the error).
+  for (const word of ["NOT_SENT_LEDGER_BEHIND", "NOT_SENT_LEDGER_CHECK_UNREAD", '"code": "FX_LEDGER_BROKER_HOLDS"', '"ids": {"positions"', '"complete"', '"lasts_until": "SERVICE_STOPPED"', "accept_open", "human_confirmed"]) expect(behind(), word).toContain(word);
+});
+
+it("has the Japanese sentences of those codes, word for word, as the screen keeps them (counts named as the screen names them), and the English has the same places", () => {
+  const rs = behind();
+  const theJa = (key: string) => (ja as Record<string, string>)[key];
+  const unread = /const UNREAD_MESSAGE: &str = "([^"]*)";/.exec(rs)![1];
+  expect(theJa("fxl.behind.unread")).toBe(unread);
+  expect(theJa("fxl.behind.words").replaceAll("{positions}", "{p}").replaceAll("{orders}", "{o}").replaceAll("{executions}", "{e}")).toBe(behindSentence());
+  // The sentence tells the person to press the button by its name on the screen.
+  expect(theJa("fxl.behind.words")).toContain(`「${theJa("fxl.checked.go")}」`);
+  const values = { positions: 3, orders: 2, executions: 7 };
+  setLang("en");
+  try {
+    const words = guardWords(theJa("fxl.behind.words"), "LEDGER_BEHIND", values);
+    expect(words.replace(/“[^”]*”/g, "")).not.toMatch(/[ぁ-んァ-ン一-龥]/);
+    expect(words).toContain("3 position(s), 2 unfilled new order(s), 7 fill(s)");
+    expect(words).toContain(`“${(en as Record<string, string>)["fxl.checked.go"]}”`);
+    expect(guardWords(theJa("fxl.behind.words"), "LEDGER_BEHIND", {})).not.toContain("{");
+    expect(guardWords(unread, "LEDGER_CHECK_UNREAD", {})).not.toMatch(/[ぁ-んァ-ン一-龥]/);
+  } finally { setLang("ja"); }
+  // Japanese: the Service's words, as said.
+  expect(guardWords(theJa("fxl.behind.words"), "LEDGER_BEHIND", values)).toBe(theJa("fxl.behind.words"));
 });

@@ -2134,7 +2134,13 @@ export type FxStanding = {
   exit_unsettled?: FxExitUnsettled | null;
 };
 /** `GET /api/fx/auto?account=`: what the signals' orders of the account stand at (the day's signals, plans and reasons are not used by the screen). */
-export type FxAutoBook = { account: string; standing: FxStanding[] };
+export type FxAutoBook = {
+  account: string; standing: FxStanding[];
+  /** The day's (UTC) signals and the signals the automatic orders passed over, with the reason (`at`: when it was written, UTC ms). Absent from an older Service. */
+  day?: string;
+  signals?: { id: string; pair: string; strategy: { id: string; version: number }; side: "BUY" | "SELL"; decided: number }[];
+  skips?: { id: string; reason: string; at: number }[];
+};
 /** `GET /api/fx/watch`: the Strategies bound to each pair (4 at most, in the order bound), each judged and written down apart. */
 export type FxWatched = { pairs: Record<string, { bindings: FxWatchRow[] }> };
 
@@ -2254,6 +2260,12 @@ function brokerOf(v: unknown): FxBrokerHolds | null {
   const o = v as Record<string, unknown>;
   return { positions: countOf(o.positions), orders: countOf(o.orders), pairs: Array.isArray(o.pairs) ? o.pairs.filter((p): p is string => typeof p === "string") : [], ids: Array.isArray(o.ids) ? o.ids.filter(i => typeof i === "string" || typeof i === "number").map(String) : [], readyInMs: typeof o.ready_in_ms === "number" ? o.ready_in_ms : null, ...(typeof o.guards === "number" ? { guards: o.guards } : {}) };
 }
+/** What the broker holds that the ledgers do not explain (`POST /api/fx/ledger/checked`, 409 FX_LEDGER_BROKER_HOLDS): the counts, and the ids beside them. `complete` false: the fills of the last day were not all read. */
+export type FxUnexplained = { positions: number; orders: number; executions: number; ids: { positions: string[]; orders: string[]; executions: string[] }; complete: boolean | null };
+/** The answer of "checked": accepted (until the Service is stopped), or the broker holds something the ledgers do not explain and the person has not said it is known. */
+export type FxLedgerCheckedAnswer = { kind: "checked"; found: { positions: number; orders: number; executions: number } | null } | { kind: "holds"; found: FxUnexplained };
+const idList = (v: unknown): string[] => Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
+const heldCount = (v: unknown): number => typeof v === "number" && Number.isFinite(v) ? v : 0;
 export const fxLedgerApi = {
   /** MISSING: the ledger was made before and cannot be found (orders and the checks stand still); UNREADABLE: it cannot be read now. `since`: when the checks first found it so (UTC ms), null when they have not looked yet. */
   get: (account: string, signal?: AbortSignal) => request<FxLedgers>("GET", `/api/fx/ledger?account=${encodeURIComponent(account)}`, undefined, signal),
@@ -2271,6 +2283,26 @@ export const fxLedgerApi = {
       // The counts are beside the error in the body (positions, orders, pairs, ready_in_ms); `error.details` is read too, should a form carry them there.
       const broker = brokerOf(error.details) ?? brokerOf(value);
       if (broker) return { kind: error.code === "FX_LEDGER_BROKER_HOLDS" ? "holds" : "wait", broker };
+    }
+    const code = error?.code, message = error?.message ?? UNREACHABLE;
+    throw new ApiError(response.status, code ? `${message}（${code}）` : message, code, error?.details);
+  },
+  /**
+   * The person has compared the broker with the ledgers (after a plan stopped with LEDGER_BEHIND): the new orders of the account are sent from now on, until the Service is stopped or started again (nothing
+   * is saved). Where the broker holds what the ledgers do not explain the first press answers 409 FX_LEDGER_BROKER_HOLDS (counts and ids beside the error); sent again with the same counts and ids (all of them, as shown, in any order) in `accept` it goes
+   * through. This machine's screen only.
+   */
+  async checked(account: string, accept: Pick<FxUnexplained, "positions" | "orders" | "executions" | "ids"> | null = null): Promise<FxLedgerCheckedAnswer> {
+    const response = await reach(() => fetch("/api/fx/ledger/checked", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ account, human_confirmed: true, ...(accept ? { accept_open: { positions: accept.positions, orders: accept.orders, executions: accept.executions, ids: accept.ids } } : {}) }) }));
+    const value = await response.json().catch(() => null) as Record<string, unknown> | null;
+    const error = value?.error as { code?: string; message?: string; details?: unknown } | undefined;
+    if (response.ok) {
+      const found = value?.found as Record<string, unknown> | undefined;
+      return { kind: "checked", found: found ? { positions: heldCount(found.positions), orders: heldCount(found.orders), executions: heldCount(found.executions) } : null };
+    }
+    if (response.status === 409 && error?.code === "FX_LEDGER_BROKER_HOLDS" && value) {
+      const ids = (value.ids ?? {}) as Record<string, unknown>;
+      return { kind: "holds", found: { positions: heldCount(value.positions), orders: heldCount(value.orders), executions: heldCount(value.executions), ids: { positions: idList(ids.positions), orders: idList(ids.orders), executions: idList(ids.executions) }, complete: typeof value.complete === "boolean" ? value.complete : null } };
     }
     const code = error?.code, message = error?.message ?? UNREACHABLE;
     throw new ApiError(response.status, code ? `${message}（${code}）` : message, code, error?.details);
