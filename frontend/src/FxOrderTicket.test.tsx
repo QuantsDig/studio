@@ -343,6 +343,38 @@ it("says of a position that is not in the record that it is not known whether it
   expect(en.rows[1]).toContain("No stop-loss is on it");
 });
 
+it("reads the Service's stop_known and closing_orders_at_broker: a count of orders that may be closing orders of the position (other positions' orders can be among them), none seen, or nothing said when it was not read", async () => {
+  const held = (position: string, extra: Record<string, unknown>) => ({ position, pair: "USD_JPY", side: "BUY", size: "100", avg_price: "150.050", opened_at: 0, unrealized_pnl: "5", unrealized_pips: "0.5", protect: null, origin: "outside", ...extra });
+  const run = async (...positions: unknown[]) => {
+    cleanup();
+    serve({ positions: positionsAnswer({ positions: positions as never }) });
+    render(<Desk />);
+    const table = await screen.findByRole("table", { name: "建玉" });
+    return { rows: within(table).getAllByRole("row").slice(1).map(r => r.textContent!), head: document.querySelector("details.fx-order-desk summary")!.textContent! };
+  };
+  const some = await run(held("o1", { stop_known: false, closing_orders_at_broker: 2 }));
+  expect(some.rows[0]).toContain("損切りがあるか分かりません（QuantsDig の記録にありません。取引先に損切りが無いこともあります。）取引先に、この建玉の決済の注文かもしれない注文が2件待っています（QuantsDig の記録にありません。別の建玉の注文が入っていることもあります）。取引先の画面で確かめてください。");
+  const none = await run(held("o1", { stop_known: false, closing_orders_at_broker: 0 }));
+  expect(none.rows[0]).toContain("損切りがあるか分かりません（QuantsDig の記録にありません。取引先に損切りが無いこともあります。）取引先の待っている注文には、この建玉の決済の注文は見当たりません。取引先の画面で確かめてください。");
+  expect(none.head).toContain("損切りがあるか分からない建玉あり");
+  // Not read (null) or an older Service (no field): the one sentence as before, no count.
+  for (const extra of [{ stop_known: false, closing_orders_at_broker: null }, { stop_known: false }, {}]) {
+    const r = await run(held("o1", extra));
+    expect(r.rows[0]).toContain("損切りがあるか分かりません（QuantsDig の記録にありません。取引先に損切りが無いこともあります。取引先の画面で確かめてください。）");
+    expect(r.rows[0]).not.toContain("件待っています");
+    expect(r.rows[0]).not.toContain("見当たりません");
+  }
+  // The Service's stop_known wins: true says "none" for a position that has no stop in the record, even if it is marked outside.
+  const known = await run(held("o1", { stop_known: true, closing_orders_at_broker: null }));
+  expect(known.rows[0]).toContain("損切りが掛かっていません");
+  expect(known.head).toContain("損切りの無い建玉あり");
+  expect(known.head).not.toContain("分からない");
+  setLang("en");
+  const en = await run(held("o1", { stop_known: false, closing_orders_at_broker: 1 }), held("o2", { stop_known: false, closing_orders_at_broker: 0 }));
+  expect(en.rows[0]).toContain("（It is not in QuantsDig's record. There may be no stop-loss at the broker.）1 order(s) waiting at the broker may be closing orders of this position (they are not in QuantsDig's record; orders of other positions can be among them). Check on the broker's screen.");
+  expect(en.rows[1]).toContain("Among the orders waiting at the broker, none looks like a closing order of this position. Check on the broker's screen.");
+});
+
 it("lists the positions with add, half and all, marks one without a stop, and shows a stopped sequence in large type", async () => {
   const calls = serve({ orders: ordersAnswer({ plans: [{ plan_id: "p0", at: Date.now(), pair: "USD_JPY", action: "open", state: "STOPPED",
     stopped: { code: "PROTECT_NOT_ATTACHED", message: "損切りを付けられませんでした" },

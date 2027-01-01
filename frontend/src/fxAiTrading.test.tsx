@@ -170,3 +170,17 @@ it("tells an AI that a position that is not in QuantsDig's record has no known s
   expect(byId.o2).not.toHaveProperty("stop_known");
   expect(byId.q1).not.toHaveProperty("stop_known");
 });
+
+it("keeps the Service's own stop_known and closing_orders_at_broker of a position as they came", async () => {
+  render(<WebMcpNotice />);
+  act(() => offerFxTrading({ accounts: [{ id: "a1", name: "GMO" }], refresh: () => {} }));
+  const held = (position: string, extra: Record<string, unknown>) => ({ position, pair: "USD_JPY", side: "BUY", size: "100", avg_price: "150", opened_at: 0, unrealized_pnl: "0", unrealized_pips: "0", origin: "outside", protect: null, ...extra });
+  service(() => json(positions([held("s1", { stop_known: false, closing_orders_at_broker: 3 }), held("s2", { stop_known: true, closing_orders_at_broker: null })])));
+  const tool = ctx.tools.get("quantsdig_fx_positions")!;
+  expect(tool.description).toContain("closing_orders_at_broker");
+  expect(tool.description).toContain("別の建玉の注文も入り得ます");
+  const out = JSON.parse((await tool.execute({})).content[0].text) as { accounts: { positions: { positions: Record<string, unknown>[] } }[] };
+  const [s1, s2] = out.accounts[0].positions.positions;
+  expect(s1).toMatchObject({ stop_known: false, closing_orders_at_broker: 3 });
+  expect(s2).toMatchObject({ stop_known: true, closing_orders_at_broker: null });
+});
