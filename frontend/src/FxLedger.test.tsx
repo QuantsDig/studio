@@ -1,7 +1,7 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { ApiError } from "./api";
-import { LedgerBand, autoLedgerOf, ledgerFactsOf, refusalText, type LedgerFact } from "./FxLedger";
+import { LedgerBand, autoLedgerOf, ledgerFactsOf, refusalText, warningText, type LedgerFact } from "./FxLedger";
 import { setLang } from "./i18n";
 
 afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals(); setLang("ja"); });
@@ -240,4 +240,54 @@ it("says after the restart that what the broker holds changed since it was shown
   expect(await run({ positions: 1, orders: 0 })).not.toContain("見せた時から変わりました");
   setLang("en");
   expect(await run({ positions: 0, orders: 0 })).toContain("What the broker holds has changed since it was shown.");
+});
+
+it("says the stop-loss and take-profit legs that wait at the broker apart from the unfilled orders, only when there are some, and always says the record does not keep them; the accepted counts do not carry them", async () => {
+  const run = async (guards: number | undefined) => {
+    cleanup(); let n = 0;
+    const calls = serveRestart(() => ++n === 1
+      ? json(409, { error: { code: "FX_LEDGER_BROKER_HOLDS", message: "x" }, positions: 1, orders: 0, pairs: ["XTS_JPY"], ids: ["position:p1"], ...(guards === undefined ? {} : { guards }), ready_in_ms: 0 })
+      : ok());
+    render(<LedgerBand facts={[fact({ kind: "auto" })]} refresh={() => {}} />);
+    fireEvent.click(document.querySelector<HTMLElement>("[data-ledger] button")!);
+    await screen.findByRole("dialog", { hidden: true });
+    expect(document.querySelector("dialog")!.textContent).toMatch(/損切り・利確を付け直す前に、取引先の画面で確かめてください。|check them on the broker's screen before you put any on again\./);
+    fireEvent.click(document.querySelector<HTMLElement>("dialog .actions button:last-child")!);
+    await waitFor(() => expect(document.querySelector("dialog .actions button:last-child")!.textContent).toMatch(/了承して再開する|I understand/));
+    const text = document.querySelector("dialog")!.textContent!;
+    fireEvent.click(document.querySelector<HTMLElement>("dialog .actions button:last-child")!);
+    await waitFor(() => expect(calls).toHaveLength(2));
+    expect(calls[1].body).toEqual({ account: "a1", kind: "auto", human_confirmed: true, accept_open: { positions: 1, orders: 0, pairs: ["XTS_JPY"], ids: ["position:p1"] } });
+    return text;
+  };
+  expect(await run(2)).toContain("建玉に付いた損切り・利確（IFD・IFDOCO の脚）が2件、取引先で待っています。「未約定の注文」の数には入っていません。");
+  expect(await run(0)).not.toContain("IFD・IFDOCO の脚");
+  expect(await run(undefined)).not.toContain("IFD・IFDOCO の脚");
+  setLang("en");
+  const en = await run(1);
+  expect(en).toContain("1 stop-loss or take-profit order(s) attached to positions (the legs of IFD and IFDOCO orders) are waiting at the broker. They are not counted in the number of unfilled orders.");
+  expect(en).toContain("so check them on the broker's screen before you put any on again.");
+});
+
+it("says the Service's words of a stop-loss or take-profit not put on in English on an English screen by their code (the count is the Service's), and as said in Japanese; words with a code the screen does not know, or none, as said", () => {
+  const found = "取引先で、この建玉の決済の注文（損切り・利確）が1件待っています。QuantsDig の記録にはありません。今付けると同じ建玉に2つになるので、付けていません（取り消しもしていません）。取引先の画面で取り消してから、付け直してください";
+  const unread = "取引先の注文を読めなかったので、損切り・利確は付けません。取引先に何も出していません。少し待ってからもう一度どうぞ";
+  const refused = (status: number, code: string, say: string, words?: { words_code: string; words_values: unknown }) => new ApiError(status, `${say}（${code}）`, code, { error: { code, message: say, ...words } });
+  const a = refused(409, "FX_GUARD_AT_BROKER", found, { words_code: "GUARD_AT_BROKER_OF", words_values: { count: 1 } });
+  const b = refused(503, "FX_ORDERS_UNREAD", unread, { words_code: "GUARD_UNREAD", words_values: {} });
+  // Japanese: the whole of the words as said (the code beside them is the Service's).
+  expect(refusalText(a)).toBe(`${found}（FX_GUARD_AT_BROKER）`);
+  setLang("en");
+  expect(refusalText(a)).toMatch(/^The broker has 1 closing order\(s\) \(stop-loss or take-profit\) waiting for this position\./);
+  expect(refusalText(b)).toMatch(/^The broker's orders could not be read, so no stop-loss or take-profit was put on\./);
+  expect((refusalText(a) + refusalText(b)).replace(/“[^”]*”/g, "")).not.toMatch(/[ぁ-んァ-ン]/);
+  // An older Service (no code), or a code not known: as said.
+  expect(refusalText(refused(409, "FX_GUARD_AT_BROKER", found))).toBe(`${found}（FX_GUARD_AT_BROKER）`);
+  expect(refusalText(refused(409, "FX_GUARD_AT_BROKER", found, { words_code: "NEW_CODE", words_values: {} }))).toBe(`${found}（FX_GUARD_AT_BROKER）`);
+  // The warnings of a close: a sentence with its code, or the sentence alone.
+  expect(warningText({ message: "文", words_code: "CLOSE_GUARD_AT_BROKER", words_values: { count: 3 } })).toMatch(/^The broker has 3 order\(s\) waiting that may be the stop-loss or take-profit/);
+  expect(warningText({ message: "文", words_code: "CLOSE_ORDERS_UNREAD", words_values: {} })).toMatch(/^The broker's orders could not be read, so it is not known/);
+  expect(warningText("文だけ")).toBe("文だけ");
+  setLang("ja");
+  expect(warningText({ message: "文", words_code: "CLOSE_GUARD_AT_BROKER", words_values: { count: 3 } })).toBe("文");
 });

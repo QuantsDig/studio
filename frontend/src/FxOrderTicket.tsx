@@ -2,7 +2,7 @@ import { SHORT_NAME } from "./brand";
 import { t } from "./i18n";
 import { DEFAULT_SIZE, SPECS, fieldProblem, problemOf, settingsProblems, sizeRuleOf, textOf, type NumKey, type SizeRule } from "./fxOrderInput";
 import { Term } from "./Term";
-import { refusalText } from "./FxLedger";
+import { guardWords, refusalText, warningText } from "./FxLedger";
 import { Link } from "./nav";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import Modal from "./Modal";
@@ -79,6 +79,8 @@ export const LEDGER_UNREAD_WORDS = "台帳を読めないので、ほかの損�
 export function wordsOf(words: string, code?: string | null): string {
   return code === "LEDGER_UNREAD" && words.includes(LEDGER_UNREAD_WORDS) ? words.replace(LEDGER_UNREAD_WORDS, t("fxo.ledgerUnread")) : words;
 }
+/** The words of a stopped plan (or a cancel that was not sent): the Service's, with the sentence of a stop-loss or take-profit not put on said in the language of the screen. */
+const stoppedWords = (p: FxOrderRun): string => p.stopped?.message != null ? guardWords(wordsOf(p.stopped.message, p.words_code), p.words_code, p.words_values) : p.stopped?.code ?? "";
 function planWord(p: FxOrderRun): string {
   if (p.state === "RUNNING") return "進行中";
   if (p.state !== "DONE") return "止まった";
@@ -492,6 +494,7 @@ export default function FxOrderButtons({ trade, quote, pair, pip, bars, settings
       {local && set.entry === "IFDOCO" && armed?.ask?.action !== "close" && <span className="num">指値 {(local.at + (armed!.side === "BUY" ? -1 : 1) * set.limitPips * pip).toFixed(digits)}</span>}
       {failed.map(c => <strong key={c.name} role="alert" className="fx-order-refused-line">{checkText(c)}</strong>)}
       {warnings.map(c => <span key={c.name} className="fx-down">{c.warning}</span>)}
+      {(armed?.plan?.warnings ?? []).map((w, i) => <span key={`w${i}`} className="fx-down">{warningText(w)}</span>)}
       {armed?.note && <span className="muted">{armed.note}</span>}
       {armed?.plan?.dry_run_only && <span className="muted">実口座の入口がまだ開いていないので、送れません（予行）。</span>}
       {armed && !armed.ask && !armed.got?.problem && !armed.problem && <span className="muted">{trade.accounts.length > 0 ? (trade.refusal ? `Service が断ったので（${trade.refusal}）` : "Service 側の注文の入口がまだ無いので") : trade.low.length > 0 ? `GMO の口座（${trade.low[0].name}）が段階1なので（口座の画面で段階2にすると送れます）` : "GMO の口座がまだ登録されていないので"}、送れません（予行）。</span>}
@@ -585,7 +588,7 @@ export function FxOrderDesk({ trade, pair, pip, quote }: { trade: FxTrading; pai
   const stale = positions && Date.now() - positions.as_of > 60_000;
   return <>
     {stopped.map(p => <div key={p.plan_id} role="alert" className="fx-order-stopped">
-      <strong>{pairText(p.pair)} の注文が止まりました</strong>（{jstText(p.at)}・{ACTIONS[p.action] ?? p.action}）: {p.stopped?.message != null ? wordsOf(p.stopped.message, p.words_code) : p.stopped?.code}
+      <strong>{pairText(p.pair)} の注文が止まりました</strong>（{jstText(p.at)}・{ACTIONS[p.action] ?? p.action}）: {stoppedWords(p)}
     </div>)}
     {noticed.map(p => <div key={`notice-${p.plan_id}`} role="alert" className="fx-order-stopped">
       <strong>{pairText(p.pair)} の{ACTIONS[p.action] ?? p.action}は通りませんでした</strong>（{jstText(p.at)}）: {wordsOf(p.notice!, p.words_code)}
@@ -697,7 +700,7 @@ function CancelResting({ trade, pair, clientId }: { trade: FxTrading; pair: stri
     try {
       // The Service stops instead of cancelling when the limit filled before the press (its stop would go with it): say why.
       const run = await fxOrdersApi.send(plan.plan_id, Date.now());
-      setPlan(undefined); setNote(run.state === "STOPPED" ? `取り消していません: ${run.stopped?.message != null ? wordsOf(run.stopped.message, run.words_code) : run.stopped?.code ?? ""}` : "取り消しを送りました。"); trade.refresh();
+      setPlan(undefined); setNote(run.state === "STOPPED" ? `取り消していません: ${stoppedWords(run)}` : "取り消しを送りました。"); trade.refresh();
     }
     catch (e) { setPlan(undefined); setNote(`送れませんでした: ${refusalText(e)}`); }
     finally { setSending(false); }
@@ -826,6 +829,7 @@ function FxOrderTicket({ trade, intent, pair, pip, quote }: { trade: FxTrading; 
     </dl>}
     {failed.length > 0 && <ul role="alert" className="fx-order-refused">{failed.map(c => <li key={c.name}>{checkText(c)}</li>)}</ul>}
     {warnings.map(c => <p key={c.name} className="fx-down">{c.warning}</p>)}
+    {(plan?.warnings ?? []).map((w, i) => <p key={`w${i}`} className="fx-down">{warningText(w)}</p>)}
     {planNote && <p className="muted">{planNote}</p>}
     {plan?.dry_run_only && <p className="muted">実口座の入口がまだ開いていないので、送れません（予行）。</p>}
     {!ask && !inputBad && <p className="muted">予行です。{trade.accounts.length === 0 ? "GMO の口座がまだ登録されていないので、" : ""}送れません。</p>}

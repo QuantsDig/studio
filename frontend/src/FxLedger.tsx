@@ -1,6 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { ApiError, accountApi, fxLedgerApi, isBound, madeUpAccount, type FxBrokerHolds, type FxLedgers, type FxWatchRow } from "./api";
-import { t, useLang } from "./i18n";
+import { getLang, keyOf, t, useLang, type MessageKey } from "./i18n";
 import { jstText } from "./fxViewLogic";
 import Modal from "./Modal";
 
@@ -84,15 +84,46 @@ export function useLedgerFacts(watch: Record<string, FxWatchRow[]>, off = false)
 export function refusalText(e: unknown): string {
   if (e instanceof ApiError && e.code === "FX_LEDGER_MISSING") return t("fxl.refused.missing");
   if (e instanceof ApiError && e.code === "FX_LEDGER_UNREADABLE") return t("fxl.refused.unreadable");
+  // A stop-loss or take-profit not put on (the broker has a closing order the record does not know, or its orders could not be read): the Service's words in full, in English where the screen has them; the code beside them stays in Japanese only.
+  if (e instanceof ApiError && (e.code === "FX_GUARD_AT_BROKER" || e.code === "FX_ORDERS_UNREAD")) {
+    const body = (e.details as { error?: { message?: string; words_code?: string; words_values?: unknown } } | undefined)?.error;
+    const code = body?.words_code;
+    return getLang() === "en" && code && GUARD_WORDS[code] ? guardWords(body?.message ?? e.message, code, body?.words_values) : e.message;
+  }
   return e instanceof Error ? e.message : String(e);
 }
+
+/**
+ * The words the Service says (in Japanese) of a stop-loss or take-profit that was not put on because the broker has an order that closes the
+ * position (or its orders could not be read), and the warnings of a close, come with a `words_code` and the `words_values` in the sentence.
+ * On an English screen the sentence of a code the screen knows is said in English (the count is the Service's); any other, and the Japanese
+ * screen, show the Service's words as they were said. The Japanese copy of each sentence in ja.ledger.ts is read against fx_orders.rs by
+ * ledgerWords.source.test.ts, so that a change of the Service's sentence alone does not go unseen.
+ */
+export const GUARD_WORDS: Record<string, MessageKey> = {
+  GUARD_AT_BROKER_OF: keyOf("fxl.guard.atBroker"),
+  GUARD_AT_BROKER_MAYBE: keyOf("fxl.guard.maybe"),
+  GUARD_UNREAD: keyOf("fxl.guard.unread"),
+  CLOSE_GUARD_AT_BROKER: keyOf("fxl.guard.warnFound"),
+  CLOSE_ORDERS_UNREAD: keyOf("fxl.guard.warnUnread"),
+};
+export function guardWords(message: string, code?: string | null, values?: unknown): string {
+  const key = code ? GUARD_WORDS[code] : undefined;
+  if (getLang() !== "en" || !key) return message;
+  const count = (values as { count?: unknown } | null | undefined)?.count;
+  return t(key, { count: typeof count === "number" ? String(count) : "some" });
+}
+/** A warning of a plan: a sentence with its code (a newer Service), or the sentence alone. */
+export type PlanWarning = string | { message: string; words_code?: string | null; words_values?: unknown };
+export const warningText = (w: PlanWarning): string => typeof w === "string" ? w : guardWords(w.message, w.words_code, w.words_values);
 
 const kindText = (k: LedgerKind) => k === "manual" ? t("fxl.kind.manual") : t("fxl.kind.auto");
 
 /** Where the confirmation is: asking, the broker holds something (the person says it is known), a just-sent order is waited for, or the broker was not read. */
 type Step = { kind: "ask" } | { kind: "holds"; broker: FxBrokerHolds; changed?: boolean } | { kind: "wait"; broker: FxBrokerHolds; accepted: FxBrokerHolds | null } | { kind: "unread" };
 
-const brokerLines = (b: FxBrokerHolds, kind: LedgerKind) => b.positions + b.orders === 0
+const brokerLines = (b: FxBrokerHolds, kind: LedgerKind) => <>
+  {b.positions + b.orders === 0
   ? <p>{t("fxl.holds.none")}</p>
   : <>
     <p>{t("fxl.holds.lead", { positions: String(b.positions), orders: String(b.orders) })}{b.pairs.length > 0 ? t("fxl.holds.pairs", { pairs: b.pairs.join(", ") }) : ""}</p>
@@ -102,7 +133,10 @@ const brokerLines = (b: FxBrokerHolds, kind: LedgerKind) => b.positions + b.orde
     {kind === "auto"
       ? <>{b.positions > 0 && <p>{t("fxl.left.auto.positions")}</p>}{b.orders > 0 && <p>{t("fxl.left.auto.orders")}</p>}<p>{t("fxl.left.auto.go")}</p></>
       : <p>{t("fxl.left.manual")}</p>}
-  </>;
+  </>}
+  {/* The legs of a filled IFD / IFDOCO that wait at the broker: counted by the Service apart from the orders (and not part of what was accepted). */}
+  {(b.guards ?? 0) > 0 && <p>{t("fxl.holds.guards", { guards: String(b.guards) })}</p>}
+</>;
 
 /** Over the screen: one band for each ledger that cannot be found (with the button that makes it again, after a confirmation) or cannot be read (nothing to press: it is waited for). */
 export function LedgerBand({ facts, refresh }: { facts: LedgerFact[]; refresh: () => void }) {
