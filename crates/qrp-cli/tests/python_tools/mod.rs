@@ -91,7 +91,13 @@ pub fn command_with_env(vars: &[(&str, &str)], args: &[&str]) -> Vec<String> {
     words
 }
 
-/// Runs `python -B <args>` and returns its exit code and standard output.
+/// The text with the line ends of Windows (`\r\n`, which the text mode of Python writes to the standard
+/// output there) as `\n`: what the tests compare is the line, not the line end of the machine.
+pub fn lf(text: String) -> String {
+    text.replace("\r\n", "\n")
+}
+
+/// Runs `python -B <args>` and returns its exit code and standard output (line ends as `\n`).
 pub fn python(args: &[&str]) -> (i32, String) {
     let words = command(args);
     let out = Command::new(&words[0])
@@ -102,6 +108,6 @@ pub fn python(args: &[&str]) -> (i32, String) {
         out.status
             .code()
             .expect("the Python tool ended by a signal"),
-        String::from_utf8_lossy(&out.stdout).into_owned(),
+        lf(String::from_utf8_lossy(&out.stdout).into_owned()),
     )
 }

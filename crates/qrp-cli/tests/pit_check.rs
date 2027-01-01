@@ -162,8 +162,8 @@ fn check_fake(mode: &str, rows: &str) -> (i32, String, String) {
     let out = command.output().unwrap();
     (
         out.status.code().expect("ended by a signal"),
-        String::from_utf8_lossy(&out.stdout).into_owned(),
-        String::from_utf8_lossy(&out.stderr).into_owned(),
+        python_tools::lf(String::from_utf8_lossy(&out.stdout).into_owned()),
+        python_tools::lf(String::from_utf8_lossy(&out.stderr).into_owned()),
     )
 }
 
