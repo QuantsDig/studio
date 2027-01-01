@@ -18,6 +18,7 @@ import { holdOverscroll, releaseOverscroll } from "./chartWindow";
 import { LabelRoom } from "./chartLabels";
 import { AutoCell, unmarkFacts } from "./FxAutoMark";
 import { LedgerBand, LedgerContext, outsideSaid, useAutoLedger, useHeldOutside, useLedgerFacts, type HeldOutside, type OutsideSaid } from "./FxLedger";
+import { SkipsList } from "./FxSkips";
 import { ExitRow, ExitUnsettledContext, UnsettledBand, UnsettledContext, UnsettledRow, exitsFor, unsettledFor, useExitUnsettledList, useUnsettledFacts, useUnsettledList } from "./FxUnsettled";
 import { useScreenHandle } from "./screenBridge";
 import { offerFxTrading } from "./fxAiSeat";
@@ -274,6 +275,7 @@ export default function FxView() {
     </div>
     <UnsettledBand pairText={pairText} />
     <LedgerBand facts={ledger.facts} refresh={ledger.refresh} marked={ledger.marked} />
+    <SkipsList skips={unsettled.skips} pairText={pairText} />
     {error && <p role="alert">{error}</p>}
     {!rows && !error && <p className="muted">{t("fxv.loading")}</p>}
     {making && <p role="status" className="fx-view-none">{t("fxv.making")}</p>}

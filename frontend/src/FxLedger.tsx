@@ -1,5 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
-import { ApiError, accountApi, fxLedgerApi, fxOrdersApi, isBound, madeUpAccount, type FxBrokerHolds, type FxLedgers, type FxPosition, type FxPositions, type FxWatchRow } from "./api";
+import { ApiError, accountApi, fxLedgerApi, fxOrdersApi, isBound, madeUpAccount, type FxBrokerHolds, type FxLedgers, type FxUnexplained, type FxPosition, type FxPositions, type FxWatchRow } from "./api";
 import { getLang, keyOf, t, useLang, type MessageKey } from "./i18n";
 import { jstText } from "./fxViewLogic";
 import Modal from "./Modal";
@@ -167,11 +167,21 @@ export const GUARD_WORDS: Record<string, MessageKey> = {
   CLOSE_GUARD_AT_BROKER: keyOf("fxl.guard.warnFound"),
   CLOSE_ORDERS_UNREAD: keyOf("fxl.guard.warnUnread"),
 };
+/**
+ * The words of a new order that was not sent because the ledgers and the broker were not compared (R67): LEDGER_BEHIND (the broker holds what
+ * the ledgers do not explain; the counts are in the words) and LEDGER_CHECK_UNREAD (the broker could not be read). Read against
+ * fx_orders_behind.rs by ledgerWords.source.test.ts, as the codes above.
+ */
+export const BEHIND_WORDS: Record<string, MessageKey> = {
+  LEDGER_BEHIND: keyOf("fxl.behind.words"),
+  LEDGER_CHECK_UNREAD: keyOf("fxl.behind.unread"),
+};
 export function guardWords(message: string, code?: string | null, values?: unknown): string {
-  const key = code ? GUARD_WORDS[code] : undefined;
+  const key = code ? GUARD_WORDS[code] ?? BEHIND_WORDS[code] : undefined;
   if (getLang() !== "en" || !key) return message;
-  const count = (values as { count?: unknown } | null | undefined)?.count;
-  return t(key, { count: typeof count === "number" ? String(count) : "some" });
+  const v = (values ?? {}) as { count?: unknown; positions?: unknown; orders?: unknown; executions?: unknown };
+  const said = (n: unknown) => typeof n === "number" ? String(n) : "some";
+  return t(key, { count: said(v.count), positions: said(v.positions), orders: said(v.orders), executions: said(v.executions) });
 }
 /** A warning of a plan: a sentence with its code (a newer Service), or the sentence alone. */
 export type PlanWarning = string | { message: string; words_code?: string | null; words_values?: unknown };
@@ -252,6 +262,64 @@ export function LedgerBand({ facts, refresh, marked }: { facts: LedgerFact[]; re
       <div className="actions">
         <button type="button" className="secondary" onClick={close}>{t("fxl.confirm.cancel")}</button>
         <button type="button" disabled={busy} onClick={() => void go(asking, step.kind === "holds" ? step.broker : step.kind === "wait" ? step.accepted : null)}>{step.kind === "holds" ? t("fxl.holds.go") : step.kind === "wait" ? t("fxl.wait.go") : t("fxl.confirm.go")}</button>
+      </div>
+    </Modal>}
+  </>;
+}
+
+const IDS_SHOWN = 20;
+const idsLine = (key: MessageKey, ids: string[]) => {
+  if (ids.length === 0) return null;
+  const shown = ids.slice(0, IDS_SHOWN).join(t("fxl.checked.ids.sep")) + (ids.length > IDS_SHOWN ? t("fxl.checked.ids.sep") + t("fxl.checked.ids.more", { n: String(ids.length - IDS_SHOWN) }) : "");
+  return <p key={key} className="fx-ledger-ids">{t(key, { ids: shown })}</p>;
+};
+
+/**
+ * The button of a plan stopped with LEDGER_BEHIND, and the window it opens: the person compares the broker's screen with the ledgers and says so
+ * (`POST /api/fx/ledger/checked`). Nothing is sent before the press in the window. Where the broker holds what the ledgers do not explain, the
+ * Service answers with the counts and ids first; the person presses again with them in view (the counts are sent back) and it goes through until
+ * the Service is stopped or started again (nothing is saved, and the window says so).
+ */
+export function LedgerChecked({ account, refresh }: { account: string; refresh: () => void }) {
+  useLang();
+  const [open, setOpen] = useState(false);
+  const [found, setFound] = useState<FxUnexplained>();
+  const [changed, setChanged] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [problem, setProblem] = useState("");
+  const [done, setDone] = useState(false);
+  const opener = useRef<HTMLElement | null>(null);
+  const close = () => { setOpen(false); setFound(undefined); setChanged(false); setProblem(""); };
+  const go = async () => {
+    setBusy(true); setProblem("");
+    try {
+      const answer = await fxLedgerApi.checked(account, found ? { positions: found.positions, orders: found.orders, executions: found.executions, ids: found.ids } : null);
+      if (answer.kind === "checked") { setDone(true); close(); refresh(); }
+      else { setChanged(found !== undefined); setFound(answer.found); }
+    } catch (e) { setProblem(refusalText(e)); }
+    setBusy(false);
+  };
+  if (done) return <p role="status" className="fx-ledger-checked-done">{t("fxl.checked.done")}</p>;
+  return <>
+    <button type="button" className="secondary" onClick={e => { opener.current = e.currentTarget; setOpen(true); }}>{t("fxl.checked.open")}</button>
+    {open && <Modal title={t("fxl.checked.title")} close={close} opener={opener.current}>
+      <p>{t("fxl.checked.lead")}</p>
+      {found && <>
+        {changed && <p role="status"><strong>{t("fxl.checked.changed")}</strong></p>}
+        <p>{t("fxl.checked.holds", { positions: String(found.positions), orders: String(found.orders), executions: String(found.executions) })}</p>
+        {idsLine(keyOf("fxl.checked.ids.positions"), found.ids.positions)}
+        {idsLine(keyOf("fxl.checked.ids.orders"), found.ids.orders)}
+        {idsLine(keyOf("fxl.checked.ids.executions"), found.ids.executions)}
+        {found.complete === false && <p>{t("fxl.checked.incomplete")}</p>}
+      </>}
+      <ul>
+        <li>{t("fxl.checked.effect")}</li>
+        <li>{t("fxl.checked.lasts")}</li>
+      </ul>
+      {problem !== "" && <p role="alert">{problem}</p>}
+      <div className="actions">
+        <button type="button" className="secondary" onClick={close}>{t("fxl.checked.cancel")}</button>
+        <button type="button" disabled={busy} onClick={() => void go()}>{found ? t("fxl.checked.holds.go") : t("fxl.checked.go")}</button>
       </div>
     </Modal>}
   </>;

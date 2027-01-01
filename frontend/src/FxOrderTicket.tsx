@@ -2,7 +2,7 @@ import { SHORT_NAME } from "./brand";
 import { t } from "./i18n";
 import { DEFAULT_SIZE, SPECS, fieldProblem, problemOf, settingsProblems, sizeRuleOf, textOf, type NumKey, type SizeRule } from "./fxOrderInput";
 import { Term } from "./Term";
-import { guardWords, refusalText, warningText } from "./FxLedger";
+import { LedgerChecked, guardWords, refusalText, warningText } from "./FxLedger";
 import { Link } from "./nav";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import Modal from "./Modal";
@@ -441,7 +441,10 @@ export default function FxOrderButtons({ trade, quote, pair, pip, bars, settings
     setSending(true);
     try {
       const run = await fxOrdersApi.send(plan.plan_id, pressedAt);
-      run.notice ? disarm("", { head: "決済は通りませんでした。", words: wordsOf(run.notice, run.words_code) }) : disarm(`送りました（${sideText(armed.side)}）。`);
+      // A new order stopped before anything went out because the ledgers and the broker were not compared (R67): not said as sent.
+      run.notice ? disarm("", { head: "決済は通りませんでした。", words: wordsOf(run.notice, run.words_code) })
+        : run.state === "STOPPED" && (run.stopped?.code === "LEDGER_BEHIND" || run.stopped?.code === "LEDGER_CHECK_UNREAD") ? disarm(t("fxl.behind.notSent"))
+        : disarm(`送りました（${sideText(armed.side)}）。`);
       trade.refresh();
     } catch (e) {
       const code = e instanceof ApiError ? e.code : undefined;
@@ -605,6 +608,8 @@ export function FxOrderDesk({ trade, pair, pip, quote }: { trade: FxTrading; pai
   return <>
     {stopped.map(p => <div key={p.plan_id} role="alert" className="fx-order-stopped">
       <strong>{pairText(p.pair)} の注文が止まりました</strong>（{jstText(p.at)}・{ACTIONS[p.action] ?? p.action}）: {stoppedWords(p)}
+      {/* The ledgers and the broker were not compared, and the broker holds what the ledgers do not explain: the person compares and says so (nothing is sent by the button). */}
+      {p.stopped?.code === "LEDGER_BEHIND" && trade.account && <> <LedgerChecked account={trade.account} refresh={trade.refresh} /></>}
     </div>)}
     {noticed.map(p => <div key={`notice-${p.plan_id}`} role="alert" className="fx-order-stopped">
       <strong>{pairText(p.pair)} の{ACTIONS[p.action] ?? p.action}は通りませんでした</strong>（{jstText(p.at)}）: {wordsOf(p.notice!, p.words_code)}

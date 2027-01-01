@@ -1,6 +1,7 @@
 import { jaFx } from "./ja.fx";
 import { jaOrder } from "./ja.order";
 import { jaLedger } from "./ja.ledger";
+import { jaSkips } from "./ja.skips";
 
 /**
  * The screen's words, in Japanese: the source of the words (docs/i18n/README.md). One flat object, `key → text`; a key is `place.meaning`
@@ -3213,6 +3214,7 @@ export const ja = {
   ...jaFx,
   ...jaOrder,
   ...jaLedger,
+  ...jaSkips,
   "ind.sma.help": "終値の単純移動平均。",
   "ind.sma2.name": "SMA（2本目）",
   "ind.sma2.help": "2本目の単純移動平均（長短の交差を見るとき）。",

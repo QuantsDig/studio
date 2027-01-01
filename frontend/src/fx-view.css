@@ -225,3 +225,4 @@
 .fx-view { overflow-anchor: none; }
 /* A close that did not go through, said under the buttons in the same box as in the day's orders: on its own line. */
 .fx-order-strip .fx-order-stopped { flex: 1 1 100%; margin: .25rem 0; }
+.fx-skips { margin: 0 0 .6rem; font-size: .9em; } .fx-skips ul { margin: .2rem 0; padding-left: 1.2rem; } .fx-skips p { margin: 0; }
