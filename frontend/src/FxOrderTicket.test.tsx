@@ -132,6 +132,56 @@ it("asks the plan for the terms set beforehand on the first press, sends only it
   expect(sent[0].body).toMatchObject({ plan_id: "p1", human_confirmed: true });
 });
 
+const GUARD_WARN = "取引先に、この建玉の決済の注文（損切り・利確）かもしれない注文が1件待っています（QuantsDig の記録にはありません）。決済しても、その注文は取り消しません。決済のあと、取引先の画面で確かめてください";
+const GUARD_REFUSED = "取引先の注文を読めなかったので、損切り・利確は付けません。取引先に何も出していません。少し待ってからもう一度どうぞ";
+
+it("shows the warnings of a plan in full before it is sent (in English on an English screen), nothing when the Service gives none, and the words of a refusal to put a stop on in full", async () => {
+  localStorage.setItem("qrp.fx-order.settings", JSON.stringify({ size: 100, boundPips: 2, stopPips: 20 }));
+  const press = async () => { const buy = screen.getByRole("button", { name: /新規買い|Buy/ }); fireEvent.click(buy); fireEvent.click(buy); };
+  serve({ positions: positionsAnswer({ positions: [] }), plan: () => [200, planAnswer({ warnings: [{ message: GUARD_WARN, words_code: "CLOSE_GUARD_AT_BROKER", words_values: { count: 1 } }] })] });
+  const ja = render(<Desk />);
+  await ready(); await press();
+  expect((await screen.findByText(GUARD_WARN)).className).toContain("fx-down");
+  ja.unmount();
+  serve({ positions: positionsAnswer({ positions: [] }), plan: () => [200, planAnswer()] });
+  const none = render(<Desk />);
+  await ready(); await press();
+  await screen.findByText(/約定したら、約定の値から 20 pips 下に損切りを置く/);
+  expect(document.querySelector(".fx-order-strip")!.textContent).not.toContain("取引先に、この建玉");
+  none.unmount();
+  serve({ positions: positionsAnswer({ positions: [] }), plan: () => [503, { error: { code: "FX_ORDERS_UNREAD", message: GUARD_REFUSED, words_code: "GUARD_UNREAD", words_values: {} } }] });
+  const refused = render(<Desk />);
+  await ready(); await press();
+  expect(await screen.findByText(`${GUARD_REFUSED}（FX_ORDERS_UNREAD）`)).toBeTruthy();
+  refused.unmount();
+  setLang("en");
+  serve({ positions: positionsAnswer({ positions: [] }), plan: () => [200, planAnswer({ warnings: [{ message: GUARD_WARN, words_code: "CLOSE_GUARD_AT_BROKER", words_values: { count: 1 } }] })] });
+  render(<Desk />);
+  await ready(); await press();
+  expect((await screen.findByText(/^The broker has 1 order\(s\) waiting that may be the stop-loss or take-profit of this position/)).textContent).not.toMatch(/[ぁ-んァ-ン]/);
+});
+
+it("says a plan stopped because the broker has a closing order the record does not know (or its orders could not be read) with the Service's words in full, in English on an English screen", async () => {
+  const found = "取引先で、この建玉の決済の注文（損切り・利確）が1件待っています。QuantsDig の記録にはありません。今付けると同じ建玉に2つになるので、付けていません（取り消しもしていません）。取引先の画面で取り消してから、付け直してください";
+  const plans = () => ordersAnswer({ plans: [unreadPlan({ plan_id: "g1", action: "protect", stopped: { code: "GUARD_AT_BROKER", message: found }, words_code: "GUARD_AT_BROKER_OF", words_values: { count: 1 } }), unreadPlan({ plan_id: "g2", action: "protect", stopped: { code: "GUARD_UNREAD", message: GUARD_REFUSED }, words_code: "GUARD_UNREAD", words_values: {} })] });
+  serve({ orders: plans() });
+  const ja = render(<Desk />);
+  await waitFor(() => expect(screen.getAllByRole("alert")).toHaveLength(2));
+  expect(screen.getAllByRole("alert").map(a => a.textContent).join("|")).toContain(found);
+  expect(screen.getAllByRole("alert").map(a => a.textContent).join("|")).toContain(GUARD_REFUSED);
+  ja.unmount();
+  setLang("en");
+  serve({ orders: plans() });
+  render(<Desk />);
+  await waitFor(() => expect(screen.getAllByRole("alert")).toHaveLength(2));
+  const [a, b] = screen.getAllByRole("alert").map(x => x.textContent!);
+  expect(a).toContain("The broker has 1 closing order(s) (stop-loss or take-profit) waiting for this position.");
+  expect(b).toContain("The broker's orders could not be read, so no stop-loss or take-profit was put on.");
+  // The words of the Service (after the colon) are English whole; the heading before it is the screen's own and not part of this.
+  // (The names of the buttons of the providers screen, which has no English, are quoted as they are on it.)
+  expect((a.split(": ")[1] + b.split(": ")[1]).replace(/“[^”]*”/g, "")).not.toMatch(/[ぁ-んァ-ン]/);
+});
+
 it("works out a stop below the recent low at the press, shows what it came from and asks for it in pips; refuses when the price is past it", async () => {
   localStorage.setItem("qrp.fx-order.settings", JSON.stringify({ size: 100, boundPips: 2, stopWay: "low", stopBars: 3, stopBuffer: 1, takeWay: "r", takeR: 2 }));
   const lows = [149.9, 150.0, 150.02, 150.03];
@@ -387,6 +437,34 @@ it("heads a plan of the day's orders by what its main step came to, not by the p
   fireEvent.click(await screen.findByText(/注文と建玉/));
   expect((await screen.findByText(/USD\/JPY 決済（/)).textContent).toContain("（止まった）");
   expect(screen.getByText(/USD\/JPY 新規（/).textContent).toContain("（進行中）");
+});
+
+it("says the warnings of a close (an order at the broker the record does not know, or its orders not read) before it is sent, from the button and from the table's close, in English on an English screen", async () => {
+  const warnings = [{ message: GUARD_WARN, words_code: "CLOSE_GUARD_AT_BROKER", words_values: { count: 2 } }, { message: "取引先の注文を読めなかったので、この建玉に付いた損切り・利確があるか分かりません。決済のあと、取引先の画面で注文を確かめてください", words_code: "CLOSE_ORDERS_UNREAD", words_values: {} }];
+  const closePlan = () => [200, planAnswer({ steps: [{ n: 1, kind: "MARKET", position_effect: "CLOSE", side: "SELL", size: "100", when: "NOW", text: "成行で 100 通貨を売って閉じる" }], warnings })] as [number, unknown];
+  serve({ plan: closePlan });
+  const ja = render(<Desk />);
+  await screen.findByRole("table", { name: "建玉" });
+  fireEvent.click(screen.getByRole("button", { name: "決済(売り)" }));
+  expect(await screen.findByText(GUARD_WARN)).toBeTruthy();
+  expect(screen.getByText(/取引先の注文を読めなかったので、この建玉に付いた損切り・利確があるか分かりません/)).toBeTruthy();
+  ja.unmount();
+  setLang("en");
+  serve({ plan: closePlan });
+  render(<Desk />);
+  await screen.findByRole("table", { name: "建玉" });
+  fireEvent.click(screen.getByRole("button", { name: "決済(売り)" }));
+  expect(await screen.findByText(/^The broker has 2 order\(s\) waiting that may be the stop-loss or take-profit of this position/)).toBeTruthy();
+  expect(screen.getByText(/^The broker's orders could not be read, so it is not known whether this position has a stop-loss or take-profit/)).toBeTruthy();
+  expect(screen.getByText(/^The broker has 2 order/).className).toContain("fx-down");
+  cleanup(); setLang("ja");
+  // From the table's close (a window): the same words, in the window.
+  serve({ plan: closePlan });
+  render(<Desk />);
+  const table = await screen.findByRole("table", { name: "建玉" });
+  fireEvent.click(within(table).getAllByRole("button", { name: "全部決済" })[0]);
+  const dialog = await screen.findByRole("dialog", { hidden: true });
+  await waitFor(() => expect(within(dialog).getByText(GUARD_WARN).tagName).toBe("P"));
 });
 
 it("says on the press of a close by the button that the close did not go through, with the words, not only that it was sent", async () => {

@@ -2243,7 +2243,7 @@ export type FxLedgerState = "OK" | "NEW" | "MISSING" | "UNREADABLE";
 export type FxLedgerOf = { state: FxLedgerState; since?: number | null; /** The months of the ledger that are gone (MISSING), e.g. ["2026-12"]. */ missing_months?: string[] };
 export type FxLedgers = { account: string; ledgers: { manual?: FxLedgerOf; auto?: FxLedgerOf } };
 /** What the broker holds when a ledger is made again (a count: the answer's number, or the length of a list it gives). */
-export type FxBrokerHolds = { positions: number; orders: number; pairs: string[]; ids: string[]; readyInMs: number | null };
+export type FxBrokerHolds = { positions: number; orders: number; pairs: string[]; ids: string[]; readyInMs: number | null; /** Filled IFD / IFDOCO whose stop-loss or take-profit leg waits at the broker (not among `orders`, and not sent back with the accepted counts). Absent from an older Service. */ guards?: number };
 /** The answer of a restart: made again (with what the broker showed), or not yet (the broker holds something and the person has not said it is known; a just-sent order is waited for). */
 export type FxLedgerRestartAnswer =
   | { kind: "restarted"; missingMonths: string[]; broker: FxBrokerHolds | null }
@@ -2252,7 +2252,7 @@ const countOf = (v: unknown) => Array.isArray(v) ? v.length : typeof v === "numb
 function brokerOf(v: unknown): FxBrokerHolds | null {
   if (!v || typeof v !== "object") return null;
   const o = v as Record<string, unknown>;
-  return { positions: countOf(o.positions), orders: countOf(o.orders), pairs: Array.isArray(o.pairs) ? o.pairs.filter((p): p is string => typeof p === "string") : [], ids: Array.isArray(o.ids) ? o.ids.filter(i => typeof i === "string" || typeof i === "number").map(String) : [], readyInMs: typeof o.ready_in_ms === "number" ? o.ready_in_ms : null };
+  return { positions: countOf(o.positions), orders: countOf(o.orders), pairs: Array.isArray(o.pairs) ? o.pairs.filter((p): p is string => typeof p === "string") : [], ids: Array.isArray(o.ids) ? o.ids.filter(i => typeof i === "string" || typeof i === "number").map(String) : [], readyInMs: typeof o.ready_in_ms === "number" ? o.ready_in_ms : null, ...(typeof o.guards === "number" ? { guards: o.guards } : {}) };
 }
 export const fxLedgerApi = {
   /** MISSING: the ledger was made before and cannot be found (orders and the checks stand still); UNREADABLE: it cannot be read now. `since`: when the checks first found it so (UTC ms), null when they have not looked yet. */
@@ -2333,6 +2333,8 @@ export type FxOrderPlan = {
   steps: FxOrderStepPlan[]; checks: FxOrderCheck[];
   estimates: { margin_jpy?: string | null; margin_after_ratio?: string; stop_loss_jpy?: string | null; leverage_after?: string | null; worth_after_jpy?: string | null };
   dry_run_only: boolean;
+  /** Facts the Service tells with the plan that do not stop it (a close: an order at the broker the record does not know). Absent from an older Service. */
+  warnings?: (string | { message: string; words_code?: string | null; words_values?: unknown })[];
 };
 export type FxOrderStepState = "PLANNED" | "SENT" | "PENDING" | "PARTIALLY_FILLED" | "FILLED" | "CANCELLED" | "REJECTED" | "EXPIRED" | "UNKNOWN" | "SKIPPED";
 export type FxOrderStep = {
@@ -2349,6 +2351,8 @@ export type FxOrderRun = {
   notice?: string | null;
   /** A mark the Service puts on a plan whose words hold a sentence the screen says in its own language: LEDGER_UNREAD = the ledger of orders could not be read (so it is not known whether the other stop-loss and take-profit orders are still on the position). Absent or null: no mark. */
   words_code?: string | null;
+  /** The values in the sentence of `words_code` (a count, `{ count: 2 }`). */
+  words_values?: unknown;
   /** Who sent it when not the person: `webmcp:<name>`, an AI in the browser by a tool of the screen. */
   by?: string;
 };
