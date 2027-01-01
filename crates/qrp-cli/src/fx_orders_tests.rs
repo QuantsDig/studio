@@ -4777,6 +4777,476 @@ mod made {
             .unwrap();
         assert!(!dir.path().join("ledger-made").exists());
     }
+
+    // ---- A closing order the broker has and the ledger does not know ----
+
+    fn calls_of(desk: &Desk, method: &str) -> usize {
+        desk.fake
+            .calls
+            .borrow()
+            .iter()
+            .filter(|(m, _)| m == method)
+            .count()
+    }
+
+    /// The restart as a person makes it, and the clock put back after the wait: `arm` throws out the plans of any desk whose time has
+    /// passed, in all the tests at once (they share the table of them), so no test arms after the clock was moved on by half a minute.
+    fn restart_and_back(desk: &Desk, accept_open: bool) -> (u16, Value) {
+        let was = desk.fake.now.get();
+        let answer = restart_after_wait(desk, "manual", accept_open);
+        desk.fake.now.set(was);
+        for quote in desk.fake.quotes.borrow_mut().values_mut() {
+            quote.at = was;
+        }
+        answer
+    }
+
+    fn protect(position: &str) -> Value {
+        json!({"pair": "USD_JPY", "action": "protect", "position": position,
+            "stop_pips": "20", "take_price": "149.5"})
+    }
+
+    fn refused_as(answer: &(u16, Value)) -> (u16, Value) {
+        (answer.0, answer.1["error"]["code"].clone())
+    }
+
+    /// A stop and take-profit put by hand; the ledger is gone and made again; pressing protect again would put a second one
+    /// that closes the same position. It is not sent (and nothing is cancelled); the person is told.
+    #[test]
+    fn a_stop_is_not_put_beside_one_the_broker_has_after_the_ledger_was_made_again() {
+        let desk = Desk::new();
+        desk.fake.holds("p9", "USD_JPY", "SELL", "100", "150.000");
+        let (status, plan) = desk.arm(protect("p9"));
+        assert_eq!(status, 200, "{plan}");
+        assert_eq!(desk.press(&plan).1["state"], "DONE");
+        assert_eq!(desk.fake.placed().len(), 1);
+        gone(&desk);
+        let (status, answer) = restart_and_back(&desk, true);
+        assert_eq!(status, 200, "{answer}");
+        // The ledger does not know the order now: the position shows no protection.
+        assert!(desk.held()["positions"][0]["protect"].is_null());
+        let answer = desk.arm(protect("p9"));
+        assert_eq!(refused_as(&answer), (409, json!("FX_GUARD_AT_BROKER")));
+        let said = answer.1["error"]["message"].as_str().unwrap();
+        assert!(
+            said.contains("この建玉の決済の注文（損切り・利確）が1件待っています"),
+            "{said}"
+        );
+        assert!(
+            said.contains("取り消してから、付け直してください"),
+            "{said}"
+        );
+        assert_eq!(answer.1["error"]["words_code"], "GUARD_AT_BROKER_OF");
+        assert_eq!(answer.1["error"]["words_values"], json!({"count": 1}));
+        assert_eq!(desk.fake.placed().len(), 1, "no second order");
+        assert_eq!(calls_of(&desk, "orders.cancel"), 0, "and nothing taken off");
+    }
+
+    /// With the ledger there the replacement is as it was: the one it knows is taken off, then the new one is put.
+    #[test]
+    fn a_stop_the_ledger_knows_is_replaced_as_before() {
+        let desk = Desk::new();
+        desk.fake.holds("p9", "USD_JPY", "SELL", "100", "150.000");
+        let (_, plan) = desk.arm(protect("p9"));
+        assert_eq!(desk.press(&plan).1["state"], "DONE");
+        let (status, plan) = desk.arm(protect("p9"));
+        assert_eq!(status, 200, "{plan}");
+        assert_eq!(plan["steps"][0]["kind"], "CANCEL");
+        assert_eq!(plan["warnings"], json!([]));
+        assert_eq!(desk.press(&plan).1["state"], "DONE");
+        assert_eq!(calls_of(&desk, "orders.cancel"), 1);
+        assert_eq!(desk.fake.placed().len(), 2);
+    }
+
+    /// Ordinary use is not held back: two positions of one pair, each with its own stop the ledger knows; a position with none.
+    #[test]
+    fn what_the_ledger_knows_does_not_stop_a_protect() {
+        let desk = Desk::new();
+        for id in ["p1", "p2", "p3"] {
+            desk.fake.holds(id, "USD_JPY", "SELL", "100", "150.000");
+        }
+        for id in ["p1", "p2", "p3"] {
+            let (status, plan) = desk.arm(protect(id));
+            assert_eq!(status, 200, "{id}: {plan}");
+            assert_eq!(desk.press(&plan).1["state"], "DONE", "{id}");
+        }
+        assert_eq!(desk.fake.placed().len(), 3);
+        // Taking them off, or putting the same again, is the same.
+        let (status, plan) = desk.arm(protect("p2"));
+        assert_eq!(status, 200, "{plan}");
+        assert_eq!(desk.press(&plan).1["state"], "DONE");
+        // A stop-only protect of a long position beside the shorts' stops: the other way round, not the same side.
+        desk.fake.holds("p4", "USD_JPY", "BUY", "100", "150.000");
+        let (status, plan) = desk.arm(
+            json!({"pair": "USD_JPY", "action": "protect", "position": "p4",
+            "stop_price": "149.5"}),
+        );
+        assert_eq!(status, 200, "{plan}");
+    }
+
+    /// A closing order of the broker's that names another position is not this position's; one that names nothing may be.
+    #[test]
+    fn an_order_for_another_position_is_let_by_and_one_that_names_none_is_not() {
+        let desk = Desk::new();
+        desk.fake.holds("p1", "USD_JPY", "SELL", "100", "150.000");
+        desk.fake.holds("p2", "USD_JPY", "SELL", "100", "150.000");
+        let theirs = |close: Value| {
+            let mut order = json!({"client_id": "outside-1", "instrument": {"market": "FX", "symbol": "USD_JPY"},
+                "side": "BUY", "quantity": "100", "order_type": {"kind": "STOP", "stop_price": "150.5"},
+                "position_effect": "CLOSE", "state": "PENDING", "filled_quantity": "0"});
+            if !close.is_null() {
+                order["close"] = close;
+            }
+            order
+        };
+        desk.fake.orders.borrow_mut().push(theirs(
+            json!({"positions": [{"id": "p2", "quantity": "100"}]}),
+        ));
+        let (status, plan) = desk.arm(protect("p1"));
+        assert_eq!(
+            status, 200,
+            "another position's order is not in the way: {plan}"
+        );
+        // For p2 it is the position's own: refused.
+        let answer = desk.arm(protect("p2"));
+        assert_eq!(refused_as(&answer), (409, json!("FX_GUARD_AT_BROKER")));
+        // The record names no position: it may be this one's, and it is not put beside.
+        desk.fake.orders.borrow_mut().clear();
+        desk.fake.orders.borrow_mut().push(theirs(Value::Null));
+        let answer = desk.arm(protect("p1"));
+        assert_eq!(refused_as(&answer), (409, json!("FX_GUARD_AT_BROKER")));
+        let said = answer.1["error"]["message"].as_str().unwrap();
+        assert!(said.contains("決済の注文かもしれない注文が1件"), "{said}");
+        assert!(
+            said.contains("別の建玉の物なら、この建玉の損切り・利確は取引先の画面で付けてください"),
+            "{said}"
+        );
+        assert_eq!(answer.1["error"]["words_code"], "GUARD_AT_BROKER_MAYBE");
+        // A new order that opens (not a closing one), a market order, one the same way, another pair, one that is done: none of them.
+        let mut others = Vec::new();
+        for edit in [
+            json!({"position_effect": "OPEN"}),
+            json!({"order_type": {"kind": "MARKET"}}),
+            json!({"side": "SELL"}),
+            json!({"instrument": {"market": "FX", "symbol": "EUR_JPY"}}),
+            json!({"state": "CANCELLED"}),
+            json!({"state": "FILLED"}),
+        ] {
+            let mut order = theirs(Value::Null);
+            for (k, v) in edit.as_object().unwrap() {
+                order[k] = v.clone();
+            }
+            others.push(order);
+        }
+        *desk.fake.orders.borrow_mut() = others;
+        let (status, plan) = desk.arm(protect("p1"));
+        assert_eq!(status, 200, "{plan}");
+    }
+
+    /// The legs of a limit with its stop that filled (an automatic entry's, say) are a guard too: of the position its fill
+    /// opened, which the record names in its fills.
+    #[test]
+    fn the_resting_legs_of_a_filled_entry_are_in_the_way_of_its_own_position_only() {
+        let desk = Desk::new();
+        desk.fake.holds("p1", "USD_JPY", "BUY", "100", "150.000");
+        desk.fake.holds("p2", "USD_JPY", "BUY", "100", "150.000");
+        let entry = |position: Option<&str>| {
+            let mut order = json!({"client_id": "entry-1", "instrument": {"market": "FX", "symbol": "USD_JPY"},
+                "side": "BUY", "quantity": "100", "order_type": {"kind": "LIMIT", "price": "150"},
+                "position_effect": "OPEN", "protect": {"stop_price": "149.5"}, "state": "FILLED",
+                "filled_quantity": "100",
+                "x-legs": [{"role": "entry", "status": "EXECUTED"}, {"role": "stop_loss", "status": "ORDERED"}]});
+            if let Some(id) = position {
+                order["x-fills"] = json!([{"fill_id": "f1", "position_id": id}]);
+            }
+            order
+        };
+        let stop = |id: &str| json!({"pair": "USD_JPY", "action": "protect", "position": id, "stop_price": "149.4"});
+        *desk.fake.orders.borrow_mut() = vec![entry(Some("p1"))];
+        assert_eq!(
+            refused_as(&desk.arm(stop("p1"))),
+            (409, json!("FX_GUARD_AT_BROKER"))
+        );
+        assert_eq!(desk.arm(stop("p2")).0, 200, "its fill opened the other one");
+        // The record does not say which position: it may be either.
+        *desk.fake.orders.borrow_mut() = vec![entry(None)];
+        assert_eq!(
+            refused_as(&desk.arm(stop("p2"))),
+            (409, json!("FX_GUARD_AT_BROKER"))
+        );
+        // Its legs are gone: not in the way.
+        let mut done = entry(Some("p1"));
+        done["x-legs"] = json!([{"role": "entry", "status": "EXECUTED"}, {"role": "stop_loss", "status": "CANCELED"}]);
+        *desk.fake.orders.borrow_mut() = vec![done];
+        assert_eq!(desk.arm(stop("p1")).0, 200);
+    }
+
+    /// The list of the broker's orders cannot be read: a stop is not put on a guess (the safe side), and a close still goes.
+    #[test]
+    fn when_the_orders_cannot_be_read_a_stop_is_not_put_and_a_close_is_told() {
+        let desk = Desk::new();
+        desk.fake.holds("p9", "USD_JPY", "SELL", "100", "150.000");
+        desk.fake.list_fails.set(true);
+        let answer = desk.arm(protect("p9"));
+        assert_eq!(refused_as(&answer), (503, json!("FX_ORDERS_UNREAD")));
+        assert!(
+            answer.1["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("何も出していません")
+        );
+        // Taking the guards off puts nothing and is not held back for the read.
+        let (status, plan) = desk
+            .arm(json!({"pair": "USD_JPY", "action": "close", "position": "p9", "size": "100"}));
+        assert_eq!(status, 200, "{plan}");
+        assert!(
+            plan["warnings"][0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("読めなかった"),
+            "{plan}"
+        );
+        desk.fake.list_fails.set(false);
+        let (status, plan) = desk
+            .arm(json!({"pair": "USD_JPY", "action": "close", "position": "p9", "size": "100"}));
+        assert_eq!(status, 200, "{plan}");
+        assert_eq!(plan["warnings"], json!([]));
+    }
+
+    /// A close is not held back for an order the ledger does not know; it is told that one rests, and nothing is cancelled for it.
+    #[test]
+    fn a_close_is_told_of_a_stop_the_ledger_does_not_know() {
+        let desk = Desk::new();
+        desk.fake.holds("p9", "USD_JPY", "SELL", "100", "150.000");
+        let (_, plan) = desk.arm(protect("p9"));
+        desk.press(&plan);
+        gone(&desk);
+        assert_eq!(restart_and_back(&desk, true).0, 200);
+        let (status, plan) = desk
+            .arm(json!({"pair": "USD_JPY", "action": "close", "position": "p9", "size": "100"}));
+        assert_eq!(status, 200, "{plan}");
+        let said = plan["warnings"][0]["message"].as_str().unwrap();
+        assert!(
+            said.contains("1件待っています") && said.contains("取り消しません"),
+            "{said}"
+        );
+        assert_eq!(
+            plan["steps"].as_array().unwrap().len(),
+            1,
+            "only the close: {plan}"
+        );
+        assert_eq!(desk.press(&plan).1["state"], "DONE");
+        assert_eq!(calls_of(&desk, "orders.cancel"), 0);
+    }
+
+    /// Between the two presses an order appears at the broker (put at its screen): at the press the list is read again and nothing is
+    /// sent, the stop the ledger knows is not taken off, and the plan says why.
+    #[test]
+    fn an_order_that_appears_before_the_press_stops_the_plan_before_anything_is_sent() {
+        let desk = Desk::new();
+        desk.fake.holds("p9", "USD_JPY", "SELL", "100", "150.000");
+        let (_, first) = desk.arm(protect("p9"));
+        assert_eq!(desk.press(&first).1["state"], "DONE");
+        let (status, plan) = desk.arm(protect("p9"));
+        assert_eq!(status, 200, "{plan}");
+        assert_eq!(plan["steps"][0]["kind"], "CANCEL");
+        desk.fake
+            .orders
+            .borrow_mut()
+            .push(json!({"client_id": "outside-1",
+            "instrument": {"market": "FX", "symbol": "USD_JPY"}, "side": "BUY", "quantity": "100",
+            "order_type": {"kind": "STOP", "stop_price": "150.5"}, "position_effect": "CLOSE",
+            "close": {"positions": [{"id": "p9", "quantity": "100"}]},
+            "state": "PENDING", "filled_quantity": "0"}));
+        let (_, pressed) = desk.press(&plan);
+        assert_eq!(pressed["state"], "STOPPED", "{pressed}");
+        assert_eq!(pressed["stopped"]["code"], "GUARD_AT_BROKER");
+        assert_eq!(pressed["words_code"], "GUARD_AT_BROKER_OF");
+        assert_eq!(pressed["words_values"], json!({"count": 1}));
+        assert_eq!(desk.fake.placed().len(), 1, "no second stop");
+        assert_eq!(
+            calls_of(&desk, "orders.cancel"),
+            0,
+            "the known stop stays on"
+        );
+        assert!(
+            pressed["steps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|s| s["state"] == "SKIPPED"),
+            "{pressed}"
+        );
+        // The list cannot be read at the press: the same, with its own word.
+        let (status, plan) = {
+            desk.fake.orders.borrow_mut().pop();
+            desk.arm(protect("p9"))
+        };
+        assert_eq!(status, 200, "{plan}");
+        desk.fake.list_fails.set(true);
+        let (_, pressed) = desk.press(&plan);
+        assert_eq!(pressed["stopped"]["code"], "GUARD_UNREAD", "{pressed}");
+        assert_eq!(desk.fake.placed().len(), 1);
+        assert_eq!(calls_of(&desk, "orders.cancel"), 0);
+    }
+
+    /// At the press the broker's positions cannot be read: that is not the position gone. Nothing is sent, the stop the ledger knows
+    /// is not taken off, and the plan says so with the words' code.
+    #[test]
+    fn when_the_positions_cannot_be_read_at_the_press_nothing_is_sent() {
+        let desk = Desk::new();
+        desk.fake.holds("p9", "USD_JPY", "SELL", "100", "150.000");
+        let (_, first) = desk.arm(protect("p9"));
+        assert_eq!(desk.press(&first).1["state"], "DONE");
+        let (status, plan) = desk.arm(protect("p9"));
+        assert_eq!(status, 200, "{plan}");
+        desk.fake.positions_fail.set(true);
+        let (_, pressed) = desk.press(&plan);
+        assert_eq!(pressed["state"], "STOPPED", "{pressed}");
+        assert_eq!(pressed["stopped"]["code"], "GUARD_UNREAD");
+        assert_eq!(pressed["words_code"], "GUARD_UNREAD");
+        assert_eq!(desk.fake.placed().len(), 1, "no second stop");
+        assert_eq!(
+            calls_of(&desk, "orders.cancel"),
+            0,
+            "the known stop stays on"
+        );
+    }
+
+    /// The position is gone at the press (closed meanwhile): the check lets the plan go on, and the broker's refusal of a stop for
+    /// a position that is not there stops it.
+    #[test]
+    fn when_the_position_is_gone_at_the_press_the_broker_refusal_stops_the_plan() {
+        let desk = Desk::new();
+        desk.fake.holds("p9", "USD_JPY", "SELL", "100", "150.000");
+        let (status, plan) = desk.arm(protect("p9"));
+        assert_eq!(status, 200, "{plan}");
+        desk.fake.positions.borrow_mut().clear();
+        desk.fake.refuse_guards.set(1);
+        let (_, pressed) = desk.press(&plan);
+        assert_eq!(pressed["state"], "STOPPED", "{pressed}");
+        assert_eq!(pressed["stopped"]["code"], "PROTECT_NOT_ATTACHED");
+    }
+
+    /// The broker's list as a provider that lists one row a leg gives it: no `close`, no position, no `x-legs`, the order's kind not
+    /// said; the legs of a filled IFDOCO are two rows of one parent. They are counted as what may be for the position (two), and
+    /// a stop is not put beside them.
+    #[test]
+    fn rows_a_leg_that_name_no_position_are_counted_as_may_be_this_ones() {
+        let desk = Desk::new();
+        desk.fake.holds("p1", "USD_JPY", "BUY", "100", "150.000");
+        let leg = |id: &str| {
+            json!({"client_id": id, "broker_order_id": "R1", "instrument": {"market": "FX", "symbol": "USD_JPY"},
+                "side": "SELL", "quantity": "100", "position_effect": "CLOSE", "state": "PENDING", "filled_quantity": "0"})
+        };
+        *desk.fake.orders.borrow_mut() = vec![leg("g1"), leg("g2")];
+        let answer = desk.arm(json!({"pair": "USD_JPY", "action": "protect", "position": "p1", "stop_price": "149.4"}));
+        assert_eq!(refused_as(&answer), (409, json!("FX_GUARD_AT_BROKER")));
+        assert_eq!(answer.1["error"]["words_code"], "GUARD_AT_BROKER_MAYBE");
+        assert_eq!(answer.1["error"]["words_values"], json!({"count": 2}));
+    }
+
+    /// A provider that says the legs of a filled IFDOCO only in the record of the parent order (with the broker's number of it, and
+    /// no row of the legs beside it, as the synthetic broker does): the legs are counted, a stop is not put beside them, and the
+    /// confirmation counts them in `guards`.
+    #[test]
+    fn legs_said_only_in_the_parent_record_are_counted_with_the_brokers_number_too() {
+        let desk = Desk::new();
+        desk.fake.holds("p1", "USD_JPY", "BUY", "100", "150.000");
+        let parent = json!({"client_id": "e1", "broker_order_id": "R1", "state": "FILLED",
+            "instrument": {"market": "FX", "symbol": "USD_JPY"}, "side": "BUY", "quantity": "100",
+            "position_effect": "OPEN", "filled_quantity": "100",
+            "x-legs": [{"role": "entry", "status": "EXECUTED"}, {"role": "stop_loss", "status": "ORDERED"}]});
+        *desk.fake.orders.borrow_mut() = vec![parent];
+        let stop = json!({"pair": "USD_JPY", "action": "protect", "position": "p1", "stop_price": "149.4"});
+        let answer = desk.arm(stop);
+        assert_eq!(refused_as(&answer), (409, json!("FX_GUARD_AT_BROKER")));
+        let (_, plan) = desk.arm(buy(None));
+        desk.press(&plan);
+        gone(&desk);
+        let (status, shown) = restart_with(&desk, "manual", true, false);
+        assert_eq!(status, 409, "{shown}");
+        assert_eq!(shown["guards"], json!(1), "{shown}");
+    }
+
+    /// What the provider remembers of a filled IFDOCO whose legs are gone still says its legs rest: the provider marks it
+    /// (`x-from_memory`), and a marked record is not counted. An unmarked one, with the same legs, is.
+    #[test]
+    fn a_record_marked_as_remembered_is_not_counted_and_one_unmarked_is() {
+        let desk = Desk::new();
+        desk.fake.holds("p1", "USD_JPY", "BUY", "100", "150.000");
+        let mut parent = json!({"client_id": "e1", "broker_order_id": "R1", "state": "FILLED",
+            "instrument": {"market": "FX", "symbol": "USD_JPY"}, "side": "BUY", "quantity": "100",
+            "position_effect": "OPEN", "filled_quantity": "100",
+            "x-legs": [{"role": "entry", "status": "EXECUTED"}, {"role": "stop_loss", "status": "ORDERED"}]});
+        let stop = json!({"pair": "USD_JPY", "action": "protect", "position": "p1", "stop_price": "149.4"});
+        *desk.fake.orders.borrow_mut() = vec![parent.clone()];
+        assert_eq!(
+            refused_as(&desk.arm(stop.clone())),
+            (409, json!("FX_GUARD_AT_BROKER"))
+        );
+        parent["x-from_memory"] = json!(true);
+        *desk.fake.orders.borrow_mut() = vec![parent];
+        assert_eq!(desk.arm(stop).0, 200, "marked: not counted");
+    }
+
+    /// The confirmation of the restart tells how many stops of filled entries rest (they are not among the orders), and what the
+    /// person has to say back (`accept_open`) is the same as before.
+    #[test]
+    fn the_restart_counts_the_stops_of_filled_entries_apart_from_the_orders() {
+        let desk = Desk::new();
+        desk.fake.holds("p1", "USD_JPY", "BUY", "100", "150.000");
+        desk.fake.orders.borrow_mut().push(json!({"client_id": "entry-1",
+            "instrument": {"market": "FX", "symbol": "USD_JPY"}, "side": "BUY", "quantity": "100",
+            "order_type": {"kind": "LIMIT", "price": "150"}, "position_effect": "OPEN",
+            "protect": {"stop_price": "149.5"}, "state": "FILLED", "filled_quantity": "100",
+            "x-fills": [{"fill_id": "f1", "position_id": "p1"}],
+            "x-legs": [{"role": "entry", "status": "EXECUTED"}, {"role": "stop_loss", "status": "ORDERED"}]}));
+        let (_, plan) = desk.arm(json!({"pair": "USD_JPY", "action": "protect", "position": "p1", "stop_price": "149.4"}));
+        assert_eq!(plan["error"]["code"], "FX_GUARD_AT_BROKER");
+        // The ledger is made and gone.
+        let (_, buy_plan) = desk.arm(buy(None));
+        desk.press(&buy_plan);
+        gone(&desk);
+        let (status, answer) = restart_with(&desk, "manual", true, false);
+        assert_eq!(status, 409, "{answer}");
+        assert_eq!(answer["error"]["code"], "FX_LEDGER_BROKER_HOLDS");
+        assert_eq!(answer["guards"], json!(1));
+        assert_eq!(
+            answer["orders"],
+            json!(0),
+            "a filled entry is not an open order"
+        );
+        assert!(
+            answer["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("損切り・利確（IFD・IFDOCO の脚）は「未約定の注文」の数に入れていません")
+        );
+        // What it said is enough to say back (the same fields as before).
+        let said = json!({"positions": answer["positions"], "orders": answer["orders"], "pairs": answer["pairs"], "ids": answer["ids"]});
+        let first = body(ledger_restart(
+            desk.dir.path(),
+            &desk.account,
+            &desk.fake,
+            &json!({"kind": "manual", "human_confirmed": true, "accept_open": said}),
+            desk.fake.now.get(),
+            &|_: Value| {},
+        ));
+        assert!([200, 409].contains(&first.0), "{first:?}");
+        if first.0 == 409 {
+            desk.later(RESTART_AFTER_READ_MS + 1);
+            let second = body(ledger_restart(
+                desk.dir.path(),
+                &desk.account,
+                &desk.fake,
+                &json!({"kind": "manual", "human_confirmed": true, "accept_open": said}),
+                desk.fake.now.get(),
+                &|_: Value| {},
+            ));
+            assert_eq!(second.0, 200, "{second:?}");
+        }
+    }
 }
 
 /// The ledger cannot be read when the words about the stop are made: the note of the stop is written all the same, and the words say

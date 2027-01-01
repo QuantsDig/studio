@@ -642,7 +642,7 @@ fn busy(error: &std::io::Error) -> bool {
         || cfg!(windows) && matches!(error.raw_os_error(), Some(5 | 32))
 }
 
-/// Tries again, some 140 ms at most in all, while the error is [`busy`]; any other error, or the last one, is returned. The marks'
+/// Tries again, some 120 ms at most in all, while the error is [`busy`]; any other error, or the last one, is returned. The marks'
 /// lock is held meanwhile: nothing else of the marks goes on, and the plan waits for this mark (its time is the one it had, not moved
 /// by the wait; the plan's own two minutes are far longer than the wait).
 fn retried_while_busy<T>(
@@ -1269,6 +1269,13 @@ impl PlanState {
         }) {
             plan["words_code"] = json!(LEDGER_UNREAD_WORDS_CODE);
         }
+        if let Some(code) = self.stopped.as_ref().and_then(|s| s["words_code"].as_str()) {
+            plan["words_code"] = json!(code);
+            plan["words_values"] = self
+                .stopped
+                .as_ref()
+                .map_or(json!({}), |s| s["words_values"].clone());
+        }
         // Who sent it, when not the person (an AI by a tool of the screen).
         if self.plan["by"].is_string() {
             plan["by"] = self.plan["by"].clone();
@@ -1532,6 +1539,212 @@ fn guards_at_entry(step: &Value) -> bool {
                     Some("WAITING" | "ORDERED" | "MODIFYING")
                 )
         }),
+    }
+}
+
+/// The orders the broker has that close (or may close) a position and that no line of the ledger names: put by hand at the
+/// broker's screen, or by this program before its ledger was made again. `of_position`: the record names the position it closes
+/// (`close.positions[].id`, or the position its fill opened for a limit with its stop that filled); `maybe`: it closes the other
+/// way round on the pair, or has legs resting, and nothing in the record says which position it is for (the provider's order
+/// record is not asked to; see `docs/spec/provider.md`). Nothing is cancelled for what is found: the person is told.
+#[derive(Debug, Default, PartialEq)]
+struct Strangers {
+    of_position: usize,
+    maybe: usize,
+}
+
+/// Whether the record of a filled limit with its stop (IFD・IFDOCO) says that a stop or take-profit leg still rests. Not when the
+/// provider marks the record as one it kept in its memory (`x-from_memory: true`): what it remembers of legs may be of legs that were
+/// taken off at the broker's screen since. A record with no mark is counted as it says (a provider that says its legs only in the
+/// record of the parent order is counted too, on the safe side).
+fn legs_wait(record: &Value) -> bool {
+    record["x-from_memory"] != true
+        && record["x-legs"].as_array().is_some_and(|legs| {
+            legs.iter().any(|leg| {
+                leg["role"] != "entry"
+                    && matches!(
+                        leg["status"].as_str(),
+                        Some("WAITING" | "ORDERED" | "MODIFYING")
+                    )
+            })
+        })
+}
+
+/// Whether `record` (an order of the provider's list) is a closing order for `position` that is not in `known`: `Some(true)` for
+/// one that names the position, `Some(false)` for one that may be for it, `None` for any other.
+fn stranger(record: &Value, position: &Position, known: &BTreeSet<String>) -> Option<bool> {
+    if record["client_id"]
+        .as_str()
+        .is_some_and(|id| known.contains(id))
+    {
+        return None;
+    }
+    if record["instrument"]["symbol"]
+        .as_str()
+        .is_some_and(|symbol| symbol != position.pair)
+    {
+        return None;
+    }
+    let state = record["state"].as_str().unwrap_or("UNKNOWN");
+    let legs_rest = legs_wait(record);
+    // A limit with its stop (IFD・IFDOCO) that filled: its legs rest on the position the fill opened.
+    if matches!(state, "FILLED" | "PARTIALLY_FILLED") && legs_rest {
+        let opened: Vec<&str> = record["x-fills"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|fill| fill["position_id"].as_str())
+            .collect();
+        return if !opened.is_empty() {
+            opened.contains(&position.id.as_str()).then_some(true)
+        } else if record["side"]
+            .as_str()
+            .is_none_or(|side| side == position.side)
+        {
+            Some(false)
+        } else {
+            None
+        };
+    }
+    if !matches!(state, "PENDING" | "PARTIALLY_FILLED" | "UNKNOWN") {
+        return None;
+    }
+    // The positions the order was sent to close (the record carries `close` as it was sent).
+    let closes: Vec<&str> = record["close"]["positions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|p| p["id"].as_str())
+        .collect();
+    if !closes.is_empty() {
+        return closes.contains(&position.id.as_str()).then_some(true);
+    }
+    if record["position_effect"] == "OPEN" {
+        return None;
+    }
+    let kind = record["order_type"]["kind"]
+        .as_str()
+        .or_else(|| record["order_type"].as_str())
+        .unwrap_or_default();
+    (kind != "MARKET"
+        && record["side"]
+            .as_str()
+            .is_none_or(|side| side == opposite(&position.side)))
+    .then_some(false)
+}
+
+/// What the broker has resting for `position` that the ledger does not know. `None`: the list of orders could not be read (no
+/// day: the orders that are open whichever day they were sent). The caller does not send on `None`.
+fn strangers_of(
+    venue: &dyn Venue,
+    account: &BoundAccount,
+    position: &Position,
+    known: &BTreeSet<String>,
+) -> Option<Strangers> {
+    let Called::Ok(answer) = venue.call("orders.list", &params_of(account)) else {
+        return None;
+    };
+    let rows = answer["orders"].as_array()?;
+    let mut found = Strangers::default();
+    for record in rows {
+        match stranger(record, position, known) {
+            Some(true) => found.of_position += 1,
+            Some(false) => found.maybe += 1,
+            None => {}
+        }
+    }
+    Some(found)
+}
+
+/// The client ids of every step of the plans.
+fn ids_of(plans: &[PlanState]) -> BTreeSet<String> {
+    plans
+        .iter()
+        .flat_map(|p| &p.steps)
+        .filter_map(|s| s["client_id"].as_str().map(str::to_owned))
+        .collect()
+}
+
+const GUARD_UNREAD: &str = "取引先の注文を読めなかったので、損切り・利確は付けません。取引先に何も出していません。少し待ってからもう一度どうぞ";
+
+/// The way out when the provider remembers an order the person took off at the broker's screen (a provider's own memory of what it
+/// sent lasts as long as its connection: the connection is stopped and started on the provider's screen, or the Service started again).
+const FORGET_REMEMBERED: &str = "取引先の画面で取り消した後も同じ表示が出る時は、提供元の画面でこの接続を「接続を止める」→「始める」にしてください（止めている間は、手動の注文・損切り・利確は送れません）";
+
+/// What is said when a stop or take-profit is not attached for an order the broker has (or may have) for the position: the
+/// sentence, the code of the sentence for a screen that says it in another language (`words_code`) and the values in it
+/// (`words_values`).
+struct Words {
+    message: String,
+    code: &'static str,
+    values: Value,
+}
+
+impl Words {
+    fn unread() -> Words {
+        Words {
+            message: GUARD_UNREAD.to_owned(),
+            code: "GUARD_UNREAD",
+            values: json!({}),
+        }
+    }
+
+    /// The error answer: the error's own code, and the words' beside it.
+    fn refusal(&self, status: u16, code: &str) -> Response {
+        Response::json(
+            status,
+            &json!({"error": {"code": code, "message": self.message,
+                "words_code": self.code, "words_values": self.values}}),
+        )
+    }
+
+    /// The same as a warning of a plan.
+    fn warning(&self) -> Value {
+        json!({"message": self.message, "words_code": self.code, "words_values": self.values})
+    }
+}
+
+/// The sentence for a stop or take-profit that is not attached because the broker has an order that closes the position.
+fn guard_at_broker(found: &Strangers) -> Words {
+    if found.of_position > 0 {
+        let count = found.of_position + found.maybe;
+        Words {
+            message: format!(
+                "取引先で、この建玉の決済の注文（損切り・利確）が{count}件待っています。QuantsDig の記録にはありません。今付けると同じ建玉に2つになるので、付けていません（取り消しもしていません）。取引先の画面で取り消してから、付け直してください。{FORGET_REMEMBERED}"
+            ),
+            code: "GUARD_AT_BROKER_OF",
+            values: json!({"count": count}),
+        }
+    } else {
+        let count = found.maybe;
+        Words {
+            message: format!(
+                "取引先で、この建玉の決済の注文かもしれない注文が{count}件待っています。QuantsDig の記録になく、どの建玉の注文かは取引先の答えから分かりません。付けていません（取り消しもしていません）。この建玉の物なら、取引先の画面で取り消してから付け直してください。別の建玉の物なら、この建玉の損切り・利確は取引先の画面で付けてください。{FORGET_REMEMBERED}"
+            ),
+            code: "GUARD_AT_BROKER_MAYBE",
+            values: json!({"count": count}),
+        }
+    }
+}
+
+/// What a close is told when an order that may close the position rests at the broker, or when the list of orders was not read.
+fn close_warning(found: Option<&Strangers>) -> Words {
+    match found {
+        None => Words {
+            message: "取引先の注文を読めなかったので、この建玉に付いた損切り・利確があるか分かりません。決済のあと、取引先の画面で注文を確かめてください".to_owned(),
+            code: "CLOSE_ORDERS_UNREAD",
+            values: json!({}),
+        },
+        Some(found) => {
+            let count = found.of_position + found.maybe;
+            Words {
+                message: format!(
+                    "取引先に、この建玉の決済の注文（損切り・利確）かもしれない注文が{count}件待っています（QuantsDig の記録にはありません）。決済しても、その注文は取り消しません。決済のあと、取引先の画面で確かめてください"
+                ),
+                code: "CLOSE_GUARD_AT_BROKER",
+                values: json!({"count": count}),
+            }
+        }
     }
 }
 
@@ -1800,6 +2013,8 @@ fn draft(
     let (plans, _) = fold(&ledger.lines()?);
     let quote = venue.quote(pair);
     let pip = pip_of(pair);
+    // Facts about the position that do not stop the plan but are told with it.
+    let mut warnings: Vec<Value> = Vec::new();
     let mut checks = vec![
         Check::of(
             "stage",
@@ -2131,6 +2346,17 @@ fn draft(
                     declares("MARKET", "CLOSE"),
                     "プロバイダーが決済の成行を宣言していません",
                 ));
+                // Closing is never held back for an order the ledger does not know (it only lowers the risk); it is told that one
+                // rests (what the broker does with it when the position is gone is not known here).
+                let mut known = ids_of(&plans);
+                known.extend(ids_of(&for_signals));
+                match strangers_of(venue, account, position, &known) {
+                    None => warnings.push(close_warning(None).warning()),
+                    Some(found) if found != Strangers::default() => {
+                        warnings.push(close_warning(Some(&found)).warning())
+                    }
+                    Some(_) => {}
+                }
                 cancels(&mut steps);
                 let close = next();
                 steps.push(json!({
@@ -2187,6 +2413,19 @@ fn draft(
                 let long = position.side == "BUY";
                 let stop = level("stop_pips", "stop_price", long)?;
                 let take = level("take_pips", "take_price", !long)?;
+                // A closing order the broker has and the ledger does not know is not put beside (and not taken off for the
+                // person: what they put in, or what was put before the record was made again, is theirs to take off).
+                if stop.is_some() || take.is_some() {
+                    let mut known = ids_of(&plans);
+                    known.extend(ids_of(&for_signals));
+                    match strangers_of(venue, account, position, &known) {
+                        None => return Err(Words::unread().refusal(503, "FX_ORDERS_UNREAD")),
+                        Some(found) if found != Strangers::default() => {
+                            return Err(guard_at_broker(&found).refusal(409, "FX_GUARD_AT_BROKER"));
+                        }
+                        Some(_) => {}
+                    }
+                }
                 cancels(&mut steps);
                 if stop.is_some() || take.is_some() {
                     let mut step = guard_step(next(), &position.side, position.size, stop, take);
@@ -2256,6 +2495,7 @@ fn draft(
         "checks": checks.iter().map(Check::json).collect::<Vec<_>>(),
         "estimates": estimates,
         "ai_refused": ai_refused,
+        "warnings": warnings,
         "dry_run_only": false,
     }))
 }
@@ -2460,6 +2700,18 @@ fn stop(
     code: &str,
     message: &str,
 ) -> Result<(), Response> {
+    stop_with(ledger, plan, now, code, message, json!({}))
+}
+
+/// [`stop`], with more fields in the stop (`words_code` and `words_values`, for a screen that says the words in another language).
+fn stop_with(
+    ledger: &Ledger,
+    plan: &mut PlanState,
+    now: i64,
+    code: &str,
+    message: &str,
+    more: Value,
+) -> Result<(), Response> {
     let mut message = message.to_owned();
     // The sentence of the stop is told with the ledger as it can be read: unread, it says so (the note is written all the same).
     let plans = ledger.lines().map(|lines| fold(&lines).0);
@@ -2470,7 +2722,10 @@ fn stop(
         }
         message.push_str(more);
     }
-    let stopped = json!({"code": code, "message": message});
+    let mut stopped = json!({"code": code, "message": message});
+    for (key, value) in more.as_object().into_iter().flatten() {
+        stopped[key] = value.clone();
+    }
     ledger.append(
         now,
         json!({"kind": "note", "plan_id": plan.plan["plan_id"], "stopped": stopped}),
@@ -2807,6 +3062,81 @@ fn looked_up(venue: &dyn Venue, account: &BoundAccount, client_id: &Value) -> Op
     }
 }
 
+/// Before the first thing a hand-made plan that puts a stop or take-profit on a position sends (a cancel is one): the broker's
+/// orders are read again, and when one that the ledger does not know closes the position (put since the plan was made, or not
+/// seen then) nothing is sent: no cancel goes out for a guard the ledger knows and then no new one after it. Nothing is
+/// cancelled for the one found. An orders list that cannot be read is the same: nothing is sent.
+fn not_beside_a_stranger(
+    account: &BoundAccount,
+    ledger: &Ledger,
+    venue: &dyn Venue,
+    plan: &mut PlanState,
+    now: i64,
+) -> Result<(), Response> {
+    if plan.stopped.is_some()
+        || !plan.plan["auto"].is_null()
+        || plan.plan["action"] != "protect"
+        || sent_before(plan)
+    {
+        return Ok(());
+    }
+    let Some(position) = plan
+        .steps
+        .iter()
+        .find(|s| {
+            matches!(s["kind"].as_str(), Some("STOP" | "LIMIT" | "OCO"))
+                && s["position_effect"] == "CLOSE"
+                && s["when"] == "NOW"
+                && s["state"] == "PLANNED"
+        })
+        .and_then(|s| s["position"].as_str().map(str::to_owned))
+    else {
+        return Ok(());
+    };
+    // The positions not read is not the position gone: with it gone the plan goes on (the broker refuses a stop for a position
+    // that is not there, and the plan stops at that), with it not read nothing is sent.
+    let (code, words) = match positions(venue, account) {
+        Err(_) => ("GUARD_UNREAD", Words::unread()),
+        Ok(held) => {
+            let Some(position) = held.into_iter().find(|p| p.id == position) else {
+                return Ok(());
+            };
+            let mut known = ids_of(&fold(&ledger.lines()?).0);
+            known.extend(ids_of(&auto::plans_beside(ledger)?));
+            match strangers_of(venue, account, &position, &known) {
+                None => ("GUARD_UNREAD", Words::unread()),
+                Some(found) if found != Strangers::default() => {
+                    ("GUARD_AT_BROKER", guard_at_broker(&found))
+                }
+                Some(_) => return Ok(()),
+            }
+        }
+    };
+    let unsent: Vec<u64> = plan
+        .steps
+        .iter()
+        .filter(|s| !settled(s))
+        .filter_map(|s| s["n"].as_u64())
+        .collect();
+    for n in unsent {
+        set(
+            ledger,
+            plan,
+            n,
+            now,
+            json!({"state": "SKIPPED", "reason": "NOT_SENT_GUARD_AT_BROKER"}),
+        )?;
+    }
+    stop_with(
+        ledger,
+        plan,
+        now,
+        code,
+        &words.message,
+        json!({"words_code": words.code, "words_values": words.values}),
+    )
+}
+
 /// Takes every step of `plan` that can be taken now. Nothing is sent twice: a step is written
 /// as `SENT` before its call, and a step found `SENT` or `UNKNOWN` is only looked up.
 pub(crate) fn advance(
@@ -2819,6 +3149,7 @@ pub(crate) fn advance(
 ) -> Result<(), Response> {
     let pair = plan.plan["pair"].as_str().unwrap_or_default().to_owned();
     let pressed = plan.plan["pressed_at"].as_i64().unwrap_or(now);
+    not_beside_a_stranger(account, ledger, venue, plan, now)?;
     for index in 0..plan.steps.len() {
         if plan.stopped.is_some() {
             return Ok(());
@@ -4240,6 +4571,9 @@ struct Holds {
     pairs: Vec<String>,
     /// `position:<id>` and `order:<client id>`, sorted.
     ids: Vec<String>,
+    /// Filled limits with their stop (IFD・IFDOCO) whose stop or take-profit still rests: they hold a position's guard and are
+    /// not among `orders` (the order is filled). It is told to the person and is not part of what `accept_open` must equal.
+    guards: usize,
 }
 
 fn broker_holds(venue: &dyn Venue, account: &BoundAccount) -> Result<Holds, Response> {
@@ -4283,11 +4617,16 @@ fn broker_holds(venue: &dyn Venue, account: &BoundAccount) -> Result<Holds, Resp
         }))
         .collect();
     ids.sort();
+    let guards = rows
+        .iter()
+        .filter(|o| o["state"] == "FILLED" && legs_wait(o))
+        .count();
     Ok(Holds {
         positions: held.len(),
         orders: open.len(),
         pairs,
         ids,
+        guards,
     })
 }
 
@@ -4382,7 +4721,7 @@ fn ledger_restart(
             409,
             &json!({"error": {"code": code, "message": message},
                 "positions": holds.positions, "orders": holds.orders, "pairs": holds.pairs,
-                "ids": holds.ids, "ready_in_ms": ready_in_ms}),
+                "ids": holds.ids, "guards": holds.guards, "ready_in_ms": ready_in_ms}),
         )
     };
     // Held, and what the person accepted is not what is held now (nothing accepted, or something more, less or other since they
@@ -4390,7 +4729,7 @@ fn ledger_restart(
     if holds.positions + holds.orders > 0 && !accepted(&body["accept_open"], &holds) {
         return Err(shown(
             "FX_LEDGER_BROKER_HOLDS",
-            "取引先に建玉または未約定の注文が残っています。作り直すと、これらは QuantsDig の管理から外れ、全自動は新しく注文を出す事があります。見せた件数と今の件数が同じ事を確かめた上で、accept_open にその件数を添えて、もう一度押してください",
+            "取引先に建玉または未約定の注文が残っています。作り直すと、これらは QuantsDig の管理から外れ、全自動は新しく注文を出す事があります。見せた件数と今の件数が同じ事を確かめた上で、accept_open にその件数を添えて、もう一度押してください。建玉に付いた損切り・利確（IFD・IFDOCO の脚）は「未約定の注文」の数に入れていません（guards に別に数えます。読めない取引先もあります）。付け直す前に、取引先の画面で確かめてください",
         ));
     }
     if ready_in_ms > 0 {
