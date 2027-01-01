@@ -111,3 +111,18 @@ it("has the Japanese sentences of those codes, word for word, as the screen keep
   // Japanese: the Service's words, as said.
   expect(guardWords(theJa("fxl.behind.words"), "LEDGER_BEHIND", values)).toBe(theJa("fxl.behind.words"));
 });
+
+// What is stopped while a ledger cannot be read or cannot be found is said the same by the Service (the mail and LINE, the refusal) and the screen (the band, the refusal):
+// new orders, closes and the checks of sent orders. Each ledger's own: a manual ledger stops the manual ones and an automatic ledger the automatic ones, so no sentence says "automatic" for both.
+it("says what is stopped while the ledger cannot be read in the words of the Service's mail, refusal and the screen's band", () => {
+  const clause = "新しい注文も、決済も、送った注文の見回りも止めて";
+  const auto = fs.readFileSync("../crates/qrp-cli/src/fx_auto.rs", "utf8"), orders = source();
+  expect(auto.split(clause).length - 1, "LEDGER_UNREAD_TEXT and LEDGER_MISSING_TEXT").toBe(2);
+  expect(orders.split(clause).length - 1, "FX_LEDGER_MISSING").toBe(1);
+  expect(auto + orders).not.toContain("決済や送った注文の見回り");
+  const words = ja as Record<string, string>;
+  for (const key of ["fxl.band.missing", "fxl.band.unreadable", "fxl.refused.missing", "fxl.refused.unreadable"]) {
+    expect(words[key], key).toContain(clause);
+    expect((en as Record<string, string>)[key], key).toContain("New orders, closes and the checks of sent orders are paused");
+  }
+});

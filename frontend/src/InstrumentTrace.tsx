@@ -875,6 +875,13 @@ function InstrumentTraceBody({ definition, shape, charts, chartStatements, param
   // the bar's height is read (it is one row or two), and the mark sticks below it (strategies.css).
   const root = useRef<HTMLElement>(null);
   const bar = useRef<HTMLDivElement>(null);
+  // The lists that pick an instrument (上位・下位 in the bar, the grades under the chart) can be used far from its chart: the bar sticks at the top of the pane
+  // however far it is scrolled, and the grades are below the chart. So a pick brings the instrument's name and its chart under the bar (`scroll-margin-top`, strategies.css).
+  const nameLine = useRef<HTMLParagraphElement>(null);
+  const pick = useCallback((id: string) => {
+    setPicked(id);
+    requestAnimationFrame(() => nameLine.current?.scrollIntoView?.({ block: "start" }));
+  }, []);
   useEffect(() => {
     const section = root.current, element = bar.current;
     if (!section || !element) return;
@@ -919,7 +926,7 @@ function InstrumentTraceBody({ definition, shape, charts, chartStatements, param
         title={overview ? t("trace.picks.title") : t("trace.picks.wait")}>{t("trace.picks.button")}</button>
     </div>
     {picksOpen && overview && <div className="strategy-trace-picks" role="group" aria-label={t("trace.picks.aria")}>
-      <Picks overview={overview} nameOf={nameOf} onPick={id => { setPicked(id); setPicksOpen(false); }} />
+      <Picks overview={overview} nameOf={nameOf} onPick={id => { pick(id); setPicksOpen(false); }} />
       <button type="button" className="secondary" onClick={() => setPicksOpen(false)}>{t("modal.close")}</button>
     </div>}
     </div>
@@ -928,7 +935,7 @@ function InstrumentTraceBody({ definition, shape, charts, chartStatements, param
     {candidates.length > 0 && text.trim() && <ul className="strategy-trace-candidates" aria-label={t("trace.candidates")}>
       {candidates.map(c => <li key={c.instrument_id}><button type="button" className="link" onClick={() => choose(c.instrument_id)}>{candidateLabel(c)}</button></li>)}
     </ul>}
-    {instrumentId && <p className="strategy-trace-name"><strong>{name ?? t("trace.noName")}</strong> <span className="muted">{code}</span></p>}
+    {instrumentId && <p className="strategy-trace-name" ref={nameLine}><strong>{name ?? t("trace.noName")}</strong> <span className="muted">{code}</span></p>}
     {blocked && !asking && <p className="muted">{t("trace.blocked")}</p>}
     {!blocked && runValues === null && <p className="muted" role="status">{t("trace.staleValues")}</p>}
     {instrumentId && <p role={!blocked && loading ? "status" : undefined} className="strategy-trace-loading strategy-trace-room">{!blocked && loading ? t("trace.loading") : ""}</p>}
@@ -993,7 +1000,7 @@ function InstrumentTraceBody({ definition, shape, charts, chartStatements, param
       {overviewIsPrevious
         ? <p className="muted strategy-trace-previous strategy-trace-room" role="status">{t("trace.previous", { time: stampTime(overview) })}</p>
         : <p className="strategy-trace-previous strategy-trace-room" aria-hidden="true" data-room={t("trace.previous", { time: stampTime(overview) })} />}
-      <Overview overview={overview} nameOf={nameOf} onPick={setPicked} gradeWanted={gradeWanted && overviewLoading} gradeLoading={overviewLoading} onGrade={askGrade} />
+      <Overview overview={overview} nameOf={nameOf} onPick={pick} gradeWanted={gradeWanted && overviewLoading} gradeLoading={overviewLoading} onGrade={askGrade} />
     </div>}
     </section>
   </>;
