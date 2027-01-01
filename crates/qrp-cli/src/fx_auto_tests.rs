@@ -3354,6 +3354,50 @@ fn an_exit_that_waited_for_the_ledger_is_sent_once_when_it_can_be_read_again() {
     }
 }
 
+/// The manual worker with no plan open (it sleeps) still finds that the ledger of an account that has only a manual one cannot be
+/// read: the state says so, and the worker is woken to look again.
+#[test]
+fn the_manual_worker_at_rest_finds_a_manual_ledger_that_cannot_be_read() {
+    use super::super::tests::unread::{readable, unreadable};
+    use qrp_strategy::live::{AccountStore, BoundDraft};
+    let _one = super::super::auto::one_worker();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("open");
+    let draft = BoundDraft {
+        name: "an account".into(),
+        provider: "nowhere".into(),
+        account: "1".into(),
+        currency: "JPY".into(),
+        label: None,
+        env: Some("PAPER".into()),
+        stage: 2,
+        budget: None,
+        hedging: false,
+        ai_trading: false,
+        consent_at: "2026-12-19T00:00:00Z".into(),
+    };
+    let account = AccountStore::new(&root)
+        .save(None, &draft, "2026-12-19T00:00:00Z")
+        .unwrap();
+    let manual = crate::fx_orders::Ledger::new(&root, account.account_id());
+    assert!(manual.append(T0, json!({"kind": "note", "n": 1})).is_ok());
+    let hub = crate::provider_hub::Hub::open(&root, &root.join("plugins"), "test");
+    let live = crate::fx_live::FxLive::new(&root);
+    let quiet = |_: &str, _: &str| {};
+    let desk: Looked<'_> = (&root, &hub, &quiet);
+    crate::fx_orders::sleep_for_test();
+    let aside = unreadable(&manual);
+    crate::fx_orders::look(&[desk], &live);
+    assert!(
+        crate::fx_orders::awake_for_test(),
+        "found unreadable: the looks go on"
+    );
+    let answer = crate::fx_orders::ledger_states_for_test(&root, account.account_id());
+    assert_eq!(answer["ledgers"]["manual"]["state"], "UNREADABLE");
+    readable(&aside);
+    crate::fx_orders::reset_look_for_test();
+}
+
 /// The worker's look at a ledger that cannot be read says so in the currency log, once when it begins, and keeps looking (a
 /// look that failed is made again, and so is one while the time it was not read is open).
 #[test]

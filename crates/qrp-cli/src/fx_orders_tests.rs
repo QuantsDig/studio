@@ -5916,4 +5916,63 @@ mod behind_the_broker {
         let (_, _) = ledger_look(&key, Found::Read, T0 + 1_000);
         assert_eq!(state(), "OK");
     }
+
+    /// An account whose only ledger is the manual one, with no plan open: nothing reads the ledger, so the light look of the worker
+    /// finds that it cannot be read (the state says `UNREADABLE`), tells the person once after two minutes, and reads it again
+    /// once it can.
+    #[test]
+    fn a_manual_ledger_that_cannot_be_read_with_no_plan_open_is_found_and_told_of() {
+        use self::unread::{readable, unreadable};
+        let desk = Desk::new();
+        let (_, plan) = desk.arm(buy(None));
+        desk.press(&plan);
+        assert_eq!(desk.orders()["plans"][0]["state"], "DONE");
+        let ledger = Ledger::new(desk.dir.path(), &desk.account.account_id);
+        let state = || {
+            let answer = ledger_states(desk.dir.path(), &desk.account);
+            serde_json::from_slice::<Value>(&answer.body).unwrap()["ledgers"]["manual"]["state"]
+                .clone()
+        };
+        let told = std::cell::RefCell::new(Vec::<String>::new());
+        let said = std::cell::RefCell::new(Vec::<Value>::new());
+        let probe = |at: i64| {
+            probe_account(
+                desk.dir.path(),
+                &desk.account,
+                at,
+                &|subject, _| told.borrow_mut().push(subject.to_owned()),
+                &|line| said.borrow_mut().push(line),
+            )
+        };
+        assert!(!probe(T0));
+        assert_eq!(state(), "OK");
+        let aside = unreadable(&ledger);
+        // Found by the first light look: the state, and the look goes on (the worker is woken).
+        assert!(probe(T0 + 30_000));
+        assert_eq!(state(), "UNREADABLE");
+        assert!(told.borrow().is_empty());
+        // Not told before two minutes, told once after, whatever the number of looks.
+        assert!(probe(T0 + 30_000 + LEDGER_UNREAD_TELLS_MS - 1));
+        assert!(told.borrow().is_empty());
+        for n in 0..3 {
+            assert!(probe(T0 + 30_000 + LEDGER_UNREAD_TELLS_MS + n * 30_000));
+        }
+        assert_eq!(told.borrow().len(), 1, "{:?}", told.borrow());
+        // Readable again: read by the looks for five minutes, and it is over.
+        readable(&aside);
+        let at = T0 + 400_000;
+        assert!(probe(at));
+        assert!(probe(at + LEDGER_READ_AGAIN_MS - 1));
+        assert!(!probe(at + LEDGER_READ_AGAIN_MS));
+        assert_eq!(state(), "OK");
+        // An account with no ledger and no mark has nothing to read.
+        let other = Desk::new();
+        assert!(!probe_account(
+            other.dir.path(),
+            &other.account,
+            T0,
+            &|_, _| {},
+            &|_| {}
+        ));
+    }
 }
