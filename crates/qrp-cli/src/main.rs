@@ -280,7 +280,7 @@ pub const OPERATIONS: [Operation; 7] = [
         name: "stop",
         takes_dist: false,
         read_only: false,
-        description: "Stop the Service. A fetch task it was running becomes FAILED (INTERRUPTED); resume it on the data settings screen (/setup). Succeeds when the Service is not running.",
+        description: "Stop the Service. A fetch task it was running becomes FAILED (INTERRUPTED); resume it on the data settings screen (/setup). Succeeds when the Service is not running, and then names the home it looked in (QUANTSDIG_HOME, else `.qrp-rs` in the user folder): the Windows desktop app's home is another one (step 6 of the provider guide), and its Service is stopped from its tray menu (終了).",
     },
     Operation {
         name: "status",
@@ -1856,7 +1856,22 @@ fn stop(home: &Home, out: &mut dyn Write) -> Result<()> {
             say!(out, "stopped the Service (pid {})", stopped.info.pid);
             report_interrupted(&stopped, None, out)?;
         }
-        None => say!(out, "the Service is not running"),
+        None => {
+            // Said with the home looked in: a shell without `QUANTSDIG_HOME` looks in `.qrp-rs`, not in
+            // the desktop app's home, and "not running" must not read as "stopped".
+            say!(
+                out,
+                "the Service is not running (looked in {})",
+                home.root().display()
+            );
+            if let Some(app) = home.app_home_elsewhere() {
+                say!(
+                    out,
+                    "the desktop app's home is {}, another one: set QUANTSDIG_HOME to it to stop the app's Service from here, or choose 終了 (quit) in the app's tray menu",
+                    app.display()
+                );
+            }
+        }
     }
     Ok(())
 }
