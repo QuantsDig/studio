@@ -5,6 +5,7 @@
 #
 #   powershell -ExecutionPolicy Bypass -File scripts\make-installer.ps1 [-Version <v>] [-Ai key|off] [-Sign] [-Checks]
 #                                                                       [-ConnectorsDir <dir> [-ConnectorSources <file>]] [-Ledger <file>]
+#                                                                       [-PublicCommit <sha>]
 #
 # Without -ConnectorsDir the dist is made from this tree alone, as before: scripts\make-dist.ps1 desktop\dist -HandedOut. A
 # dist that says `connectors-not-included.txt` is not bundled.
@@ -13,6 +14,11 @@
 # come from) to make-dist.ps1, which builds them from there and ends with `dist-check`. This script then requires that the
 # dist carries `connectors.json`, makes the app's notices from the same sources (not from the tree's examples\), and checks
 # the dist again once the demo and the notices are in it, before the installer is made from it.
+#
+# -PublicCommit <sha> (40 hex digits) is handed to make-dist.ps1 as it is: this commit is the one in the public repository, so the
+# links of the dist's provider-kit\ that go outside the kit are the addresses of that commit (it must be HEAD; make-dist stops
+# at its start if it is not). Without it the kit names those files by their path, with no address and no commit. Pass it when the
+# candidate is built (docs/release/README.md), not afterwards: a rebuild changes the installer's bytes.
 #
 # -Ledger <file> is the ledger of what has been handed out (docs/release/README.md). Before the installer is built, the dist
 # is held to it (`dist-check check --ledger`, kind handed-out, os windows, the tree of this commit): the same BUILD_ID from
@@ -33,7 +39,8 @@ param(
     [switch]$Checks,
     [string]$ConnectorsDir,
     [string]$ConnectorSources,
-    [string]$Ledger
+    [string]$Ledger,
+    [string]$PublicCommit
 )
 $ErrorActionPreference = 'Stop'
 
@@ -84,6 +91,7 @@ if (Test-Path -LiteralPath $dist) { Remove-Item -LiteralPath $dist -Recurse -For
 $makeDist = @{ OutDir = $dist; HandedOut = $true }
 if ($ConnectorsDir) { $makeDist.ConnectorsDir = $ConnectorsDir }
 if ($ConnectorSources) { $makeDist.ConnectorSources = $ConnectorSources }
+if ($PublicCommit) { $makeDist.PublicCommit = $PublicCommit }
 $global:LASTEXITCODE = 0
 & (Join-Path (Join-Path $root 'scripts') 'make-dist.ps1') @makeDist
 if ($LASTEXITCODE -ne 0) { Stop-Run "make-dist.ps1 failed ($LASTEXITCODE)" $LASTEXITCODE }

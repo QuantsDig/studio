@@ -30,11 +30,11 @@ const put = (file, text, mode) => {
 
 // The stand-in of scripts/make-dist.ps1: the same parameters, a dist of the same shape (BUILD_ID, a Windows program, the
 // declarations of the two connectors), and, with -ConnectorsDir, the record of the real dist-check.
-const MAKE_DIST = `param([Parameter(Mandatory = $true)][string]$OutDir, [switch]$DirectRead, [switch]$WithDemo, [switch]$HandedOut, [switch]$WithoutConnectors, [string]$ConnectorsDir, [string]$ConnectorSources)
+const MAKE_DIST = `param([Parameter(Mandatory = $true)][string]$OutDir, [switch]$DirectRead, [switch]$WithDemo, [switch]$HandedOut, [switch]$WithoutConnectors, [string]$ConnectorsDir, [string]$ConnectorSources, [string]$PublicCommit)
 $ErrorActionPreference = 'Stop'
 $root = (git rev-parse --show-toplevel).Trim()
 $id = (git rev-parse HEAD).Trim()
-Add-Content -LiteralPath $env:STUB_LOG -Value "make-dist OutDir=$([IO.Path]::GetFileName($OutDir)) HandedOut=$HandedOut ConnectorsDir=$ConnectorsDir ConnectorSources=$ConnectorSources"
+Add-Content -LiteralPath $env:STUB_LOG -Value "make-dist OutDir=$([IO.Path]::GetFileName($OutDir)) HandedOut=$HandedOut ConnectorsDir=$ConnectorsDir ConnectorSources=$ConnectorSources PublicCommit=$PublicCommit"
 if (Test-Path -LiteralPath $OutDir) { throw 'make-dist: exists' }
 New-Item -ItemType Directory -Path $OutDir | Out-Null
 [IO.File]::WriteAllText((Join-Path $OutDir 'BUILD_ID'), "$($env:STUB_BUILD_ID ? $env:STUB_BUILD_ID : $id)\`n")
@@ -126,7 +126,7 @@ test("without a folder of connectors: the steps of the workflow in their order, 
   assert.equal(r.status, 0, r.stdout + r.stderr);
   const log = f.lines();
   // The dist from this tree alone, as before; nothing about connectors.
-  assert.equal(log[0], "make-dist OutDir=dist HandedOut=True ConnectorsDir= ConnectorSources=");
+  assert.equal(log[0], "make-dist OutDir=dist HandedOut=True ConnectorsDir= ConnectorSources= PublicCommit=");
   assert.ok(log.includes("cargo run --release --locked -p qrp-data --example make_demo -- " + path.join(f.repo, "desktop/dist/demo")));
   assert.ok(log.includes(`notices --out ${path.join(f.repo, "desktop/dist/THIRD-PARTY-NOTICES.txt")} --desktop`), log.join("\n"));
   // The app's checks, only because they were asked for, before the installer.
@@ -185,13 +185,24 @@ test("without -Checks the app's checks are not run, and a build that is not of a
   assert.deepEqual(configOf(f.lines()), { version: "1.2.3", bundle: { createUpdaterArtifacts: true } });
 });
 
+test("-PublicCommit is handed to make-dist as it is (and only when it is given), so the kit's links can be fixed to the public commit when the candidate is built", { skip }, () => {
+  const f = fixture();
+  const r = f.run(["-Version", "2026.12.29", "-PublicCommit", f.commit]);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.equal(f.lines()[0], `make-dist OutDir=dist HandedOut=True ConnectorsDir= ConnectorSources= PublicCommit=${f.commit}`);
+  // Not asked: nothing is handed over (the kit then names the files by their path).
+  const g = fixture();
+  assert.equal(g.run(["-Version", "2026.12.29"]).status, 0);
+  assert.equal(g.lines()[0], "make-dist OutDir=dist HandedOut=True ConnectorsDir= ConnectorSources= PublicCommit=");
+});
+
 test("with a folder of connectors: handed to make-dist, the dist must carry connectors.json, the notices are made from the same folder, the line says external", { skip }, () => {
   const f = fixture({ connectors: true });
   const sources = path.join(f.base, "sources.json");
   const r = f.run(["-Version", "2026.12.29", "-ConnectorsDir", f.dir]);
   assert.equal(r.status, 0, r.stdout + r.stderr);
   const log = f.lines();
-  assert.equal(log[0], `make-dist OutDir=dist HandedOut=True ConnectorsDir=${fs.realpathSync(f.dir)} ConnectorSources=`);
+  assert.equal(log[0], `make-dist OutDir=dist HandedOut=True ConnectorsDir=${fs.realpathSync(f.dir)} ConnectorSources= PublicCommit=`);
   assert.ok(
     log.some((l) => l.includes(`--connectors-dir ${fs.realpathSync(f.dir)} --connector-source gmo-fx=${path.join(fs.realpathSync(f.dir), "provider-gmo-fx")} --connector-source gmo-coin=${path.join(fs.realpathSync(f.dir), "provider-gmo-coin")}`)),
     log.join("\n"),

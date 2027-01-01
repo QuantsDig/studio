@@ -177,6 +177,7 @@ workflow `desktop` が踏む道（配る dist → デモ・同梱の注意書き
 
 - 例: `powershell -ExecutionPolicy Bypass -File scripts\make-installer.ps1 -Version 2026.12.29 -Checks`。できる物は `desktop\src-tauri\target\release\bundle\nsis\` の、インストーラ・`SHA256SUMS.txt`・`ledger-entry.json`（台帳に入れる行。**この手順は台帳に書き足しません**。配る時に入れます）。
 - 接続の部品のソースを渡されたフォルダから作る時は `-ConnectorsDir <フォルダ> [-ConnectorSources <ファイル>]`。make-dist がそのフォルダから部品を作って台帳つきの dist（`connectors.json` 入り）にし、この手順は、その dist に `connectors.json` が無ければインストーラを作る前に止まり、同梱の注意書きも同じフォルダから作り、デモと注意書きを入れた後の dist をもう一度 `dist-check` にかけてから、インストーラにします。渡さない時の作り方は、これまでと同じです（この木だけから作る）。
+- `-PublicCommit <commit>`（40桁の16進）は、そのまま make-dist.ps1 へ渡します。配る物の `provider-kit/` の、キットの外を指すリンクが、その commit の公開の住所になります（commit は HEAD と同じでなければならず、違えば make-dist が最初に止まります）。付けなければ、リポジトリのパスの言葉になります。候補を組み立てる時に付けます（組み直すとインストーラのバイトが変わるため、後からは付けません）。
 - `-Ledger <台帳>` を付けると、インストーラを作る前に、同じ BUILD_ID を別の木から配っていないか、BUILD_ID が commit か、を台帳で確かめて止まります（ビルドに十数分かかるので、先に止めます）。
 
 ## インストーラを置く前の確認（`scripts/place-check.mjs`）
