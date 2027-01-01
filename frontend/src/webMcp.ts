@@ -427,12 +427,18 @@ async function planAndSend(ask: FxOrderAsk, agent: unknown, what: string): Promi
   }
 }
 
+/** A position that is not in QuantsDig's record (origin outside) with no stop-loss in it: whether the broker has one is not known (`stop_known: false`), which is not the same as none. */
+function withStopKnown(positions: FxPositions | string): FxPositions | string {
+  if (typeof positions === "string" || !Array.isArray(positions?.positions)) return positions;
+  return { ...positions, positions: positions.positions.map(p => p.origin === "outside" && p.protect?.covered !== true ? { ...p, stop_known: false } : p) };
+}
+
 /** The order tools of the currency chart, for the accounts the person let AIs send for. */
 export function fxTradingTools(): Tool[] {
   return [
     {
       name: `${PREFIX}fx_positions`,
-      description: "為替の口座(AI の売買を許した口座)の建玉・残高・決まり(数量の単位 limits.size_unit など。AI が1回に送れる上限は fx_order の説明)と、今日の注文。読むだけ。account を省くと許した口座すべて。値は本物の口座の数字。",
+      description: "為替の口座(AI の売買を許した口座)の建玉・残高・決まり(数量の単位 limits.size_unit など。AI が1回に送れる上限は fx_order の説明)と、今日の注文。読むだけ。account を省くと許した口座すべて。値は本物の口座の数字。各建玉の protect は QuantsDig の記録にある損切り・利確だけです。origin が outside(QuantsDig の記録に無い建玉)で protect が null・covered が false でも、取引先に損切りがあるかは分かりません(stop_known: false)。",
       inputSchema: { type: "object", additionalProperties: false, properties: { account: accountArg } },
       execute: async input => {
         const seat = fxSeat();
@@ -443,7 +449,7 @@ export function fxTradingTools(): Tool[] {
         const day = new Intl.DateTimeFormat("sv-SE", { timeZone: "Asia/Tokyo" }).format(new Date());
         const out = await Promise.all(which.map(async a => {
           const [positions, orders] = await Promise.all([fxOrdersApi.positions(a.id).catch(problemOf), fxOrdersApi.list(a.id, day).catch(problemOf)]);
-          return { account: a.id, name: a.name, positions, orders };
+          return { account: a.id, name: a.name, positions: withStopKnown(positions), orders };
         }));
         return answer({ accounts: out });
       },

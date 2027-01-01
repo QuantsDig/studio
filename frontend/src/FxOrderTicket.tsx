@@ -81,6 +81,16 @@ export function wordsOf(words: string, code?: string | null): string {
 }
 /** The words of a stopped plan (or a cancel that was not sent): the Service's, with the sentence of a stop-loss or take-profit not put on said in the language of the screen. */
 const stoppedWords = (p: FxOrderRun): string => p.stopped?.message != null ? guardWords(wordsOf(p.stopped.message, p.words_code), p.words_code, p.words_values) : p.stopped?.code ?? "";
+/**
+ * What is said of the stop-loss of a position: QuantsDig knows only the stop-loss and take-profit orders of its own record. A position that is not in the
+ * record (origin outside: opened at the broker, or left there after the ledger was made again) may have a stop-loss at the broker that QuantsDig cannot see,
+ * so it is said "not known" of it, never "none"; one that is in the record with no stop-loss in it is said "none".
+ */
+export const stopUnknown = (x: FxPosition): boolean => x.protect?.covered !== true && x.origin === "outside";
+export function stopsOf(positions: FxPosition[]): { none: boolean; unknown: boolean } {
+  const bare = positions.filter(x => x.protect?.covered !== true);
+  return { none: bare.some(x => !stopUnknown(x)), unknown: bare.some(stopUnknown) };
+}
 function planWord(p: FxOrderRun): string {
   if (p.state === "RUNNING") return "進行中";
   if (p.state !== "DONE") return "止まった";
@@ -604,7 +614,7 @@ export function FxOrderDesk({ trade, pair, pip, quote }: { trade: FxTrading; pai
       <summary>注文と建玉<Term name="建玉" />（読んでいます…）</summary>
     </details>}
     {!trade.unavailable && trade.account && positions && <details className="fx-order-desk">
-      <summary>注文と建玉<Term name="建玉" />（{positions.positions.length}件{positions.positions.some(x => x.protect?.covered === false || !x.protect) ? "・損切りの無い建玉あり" : ""}）{pair === MADE_UP_PAIR && <small className="fx-made-up">合成（作りものの約定）</small>}</summary>
+      <summary>注文と建玉<Term name="建玉" />（{positions.positions.length}件{stopsOf(positions.positions).none ? `・${t("fxl.stop.none")}` : ""}{stopsOf(positions.positions).unknown ? `・${t("fxl.stop.unknown")}` : ""}）{pair === MADE_UP_PAIR && <small className="fx-made-up">合成（作りものの約定）</small>}</summary>
       {pair === MADE_UP_PAIR && <p className="muted" role="note">架空のペアの模擬の口座（{trade.accounts.find(a => a.id === trade.account)?.name ?? trade.account}）の建玉と注文です。作りものの値で約定し、本物の取引先・残高とは関係ありません。QuantsDig を起動し直すと建玉は消えます（注文の記録は残ります）。</p>}
       {trade.accounts.length > 1 && <label className="fx-order-account">口座<select value={trade.account} onChange={e => trade.setAccount(e.target.value)}>
         {trade.accounts.map(a => <option key={a.id} value={a.id}>{a.name}</option>)}
@@ -623,7 +633,7 @@ export function FxOrderDesk({ trade, pair, pip, quote }: { trade: FxTrading; pai
           return <tr key={x.position} className={covered ? undefined : "fx-order-uncovered"}>
             <td>{pairText(x.pair)}{originText(x)}</td><td>{sideText(x.side)}</td><td>{size.toLocaleString()}</td><td>{x.avg_price}</td>
             <td className={signed(x.unrealized_pnl)}>{Number(x.unrealized_pnl).toLocaleString()}円（{x.unrealized_pips} pips）</td>
-            <td>{covered ? `${x.protect?.stop_price ?? "—"} / ${x.protect?.take_price ?? "—"}` : <strong>損切りが掛かっていません</strong>}
+            <td>{covered ? `${x.protect?.stop_price ?? "—"} / ${x.protect?.take_price ?? "—"}` : stopUnknown(x) ? <><strong>{t("fxl.stop.unknownCell")}</strong><span className="muted">（{t("fxl.stop.unknownWhy")}）</span></> : <strong>{t("fxl.stop.noneCell")}</strong>}
               {x.protect?.stop_distance_pips && <span className="muted">（損切りまで {x.protect.stop_distance_pips} pips）</span>}
               {x.warning && <p className="fx-down fx-order-row-warning">{x.warning}</p>}
               {auto && x.pair === pair && <p className="muted fx-order-row-warning">自動の建玉です。手で出せるのは全部決済だけです（決済すると、そのStrategyは次の合図で建玉が無いと知り、次の建ての合図からまた建てます）。</p>}</td>
