@@ -5816,6 +5816,9 @@ mod tests {
             ("GET", "/api/crypto/ticks/bars/BTC_JPY/1/0/1000", false),
             // The latest trades (prices): not to a LAN peer, as the crypto bars of seconds.
             ("GET", "/api/crypto/ticks/recent/BTC_JPY", false),
+            // The minutes made of the recorded trades after the last bar taken in: this machine's screens only, as the trades are.
+            ("GET", "/api/crypto/live/BTC_JPY", false),
+            ("GET", "/api/crypto/live/BTC_JPY/1000", false),
             ("GET", "/api/crypto/stream?symbols=BTC_JPY", false),
             // The bars of seconds are shown where the minute bars are: to a LAN peer too.
             ("GET", "/api/fx/ticks/held/USD_JPY", true),
@@ -5826,10 +5829,13 @@ mod tests {
             let here = app.handle(&asked("127.0.0.1", local, None, method, path));
             assert!(![403, 405].contains(&here.status), "{method} {path}");
             let there = app.handle(&asked("127.0.0.1", public, page, method, path));
-            // The time an answer took is its own each time (the bars of seconds carry it).
+            // The time an answer took (the bars of seconds carry it) and the time the made minutes are as of (the live route) are
+            // their own each time.
             let said = |body: &[u8]| match serde_json::from_slice::<Value>(body) {
                 Ok(Value::Object(mut fields)) => {
                     fields.remove("elapsed_ms");
+                    // The minutes made of the recorded trades carry the time they were made at.
+                    fields.remove("as_of");
                     Value::Object(fields).to_string().into_bytes()
                 }
                 _ => body.to_vec(),

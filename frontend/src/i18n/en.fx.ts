@@ -63,6 +63,8 @@ export const enFx: Partial<Record<MessageKey, string>> = {
   "cry.unit.yen": "yen",
   "cry.unit.perUnit": "yen (per unit)",
   "cry.note.lastFetched": "1-minute bars taken in run to {at} ({ago} ago). Exchange bars are taken in after they close. · ",
+  "cry.made": "Made from trades",
+  "cry.key.made": "{glyph} The faintly shaded part is minutes not taken in yet, made on screen from the market trades recorded at this machine (not the exchange's bars). Gray bars are still forming; light blue bars may lack trades.",
   "cry.note.rest": "The dotted line is the regular maintenance (no bars); the gray below is volume. Times are Japan time.",
   "cry.note.cut": "There are many bars, so only the newer ones were read · ",
   "cry.link.ticks": "“Crypto market trade history” in Data settings",

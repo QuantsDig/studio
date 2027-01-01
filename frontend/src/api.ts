@@ -2065,6 +2065,9 @@ export const cryptoApi = {
   /** Bars of `seconds` made from the trades written down: not the venue's bars. */
   secondBars: (symbol: string, seconds: number, from: number, to: number, signal?: AbortSignal) =>
     request<FxBarColumns>("GET", `/api/crypto/ticks/bars/${symbol}/${seconds}/${Math.floor(from)}/${Math.ceil(to)}`, undefined, signal),
+  /** The minutes made of the trades written down after the last minute bar held, as the currency pairs' live minutes (not the venue's bars); with `before` (UTC ms), of the trades before it only. */
+  live: (symbol: string, before?: number, signal?: AbortSignal) =>
+    request<FxLive>("GET", `/api/crypto/live/${symbol}${before === undefined ? "" : `/${Math.floor(before)}`}`, undefined, signal),
   /** The trades written down after `next` of the read before (none: the end of the newest file), the newest 200 at most; none while the symbol is not written down. This machine's screen only. */
   recent: (symbol: string, next: CryptoRecentPlace | null, signal?: AbortSignal) =>
     request<CryptoRecent>("GET", `/api/crypto/ticks/recent/${symbol}${next ? `/${next.day}/${next.at}` : ""}`, undefined, signal),
