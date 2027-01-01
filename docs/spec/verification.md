@@ -175,7 +175,7 @@ cargo run --release -p qrp-cli --example batch_bench -- \
     [--window 44] [--parallel N] [--live-every 100] \
     [--root DIR] [--relayout] [--lanes N] [--market-cap]
 ```
-- Windows機で測る（2026-12-09）: workflow `batch-bench`（`.github/workflows/batch-bench.yml`）は、手動で起動すると GitHub の Windows 実行機（`windows-latest`）で `batch_bench` のexeを作り、artifact `qrp-batch-bench-windows`（exe・SHA256.txt・COMMIT.txt）に置く。bench自体は走らせない。実行は手元の Windows 機で手で行い、`--root` にData Planeの複写、暗号化したData Planeなら環境変数 `QRP_BENCH_KEYS` に鍵のfileの置き場を渡す。暗号化のオンとオフの速度の比べ（[data.md](data.md#414-有料データの暗号化2026-11-28ユーザー決定j-quants分だけ作る作っておきたい)）に使う。mergeの条件ではない。
+- Windows機で測る（2026-12-09）: workflow `batch-bench`（`.github/workflows/batch-bench.yml`）は、手動で起動すると GitHub の Windows 実行機（`windows-latest`）で `batch_bench` のexeを作り、artifact `qrp-batch-bench-windows`（exe・SHA256.txt・COMMIT.txt）に置く。bench自体は走らせない。実行は手元の Windows 機で手で行い、`--root` にData Planeの複写、暗号化したData Planeなら環境変数 `QRP_BENCH_KEYS` に鍵のfileの置き場を渡す。暗号化のオンとオフの速度の比べ（[data.md](data.md#414-有料データの暗号化2026-11-28ユーザー決定-j-quants-の分だけ作る作っておきたい)）に使う。mergeの条件ではない。
 - `--lanes N`（2026-10-21、P10）は、各ケースをN枠のschedulerの `batch`・`heavy` のjobとして動かし、空いた枠をlane（[runtime.md](runtime.md#31-計算の順番schedulerp9)）として使わせる。掃引のケースは壁時間（`wall_ms`。一時領域のdigestは掃引の後に取る）も出す。並列効率は `--lanes 1` と `--lanes 4` の壁時間で T1/(4×T4) として求める。
 - この環境（VM）では、プロセスが初めて触る匿名メモリ・page cacheへの書込みが遅く、直前に何を動かしたかで所要時間（特に書出しと下限の `write`）が数十％揺れる。比べる計測は、各実行の直前に2.5GBほどのファイルを書いて消す（ページを温める）ことで揃えた。
 - `--market-cap` は、生成するData Planeに時価総額（`daily_valuation`、1銘柄あたり53日に1日なし）を入れる。`portfolio_s1` は時価総額があればそれを、なければ売買代金を大きさに使う（2026-10-25、時価総額を読む式の遡りを測るため）。

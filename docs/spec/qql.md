@@ -1200,7 +1200,7 @@ PNGは `qql/charts/<run id>/<idの16進>.v<描き方の版>.png` に置く（描
   - 合成4,400銘柄×5年（release、Linux、main 3216129 と同じ場所で build し交互に3回、中央値。digest は全て一致）: 共有に切り替わる検索は、上の検索 5.95→6.02秒・716→307MB、27特徴×`fwd_max_return(245)`＋`quantile` 16.7→16.3秒・1,132→419MB、9特徴の版 6.45→6.26秒・489→274MB。命令数（cachegrind）は上の検索 +0.14%、27特徴の版 +0.27%（グループへ値を足す分が減り、表を出すときの書き込みと行ごとのグループ番号の分が増える。main の持ち方では上限を超える検索だけに起きる）。上限以内の `quantile` の検索（3特徴の版）は今までの経路で、命令数 −0.09%・322MB（main 323MB）。store を使わない検索（既存の bench case と何倍株の q11）は peak RSS が main と同じで、時間の差は −5〜+2% で向きがそろわない。Mac の写し（2026-10-26、交互に2回）: 上の検索 footprint 354〜429→216MB・max RSS 539〜703→333MB・時間 5.9〜8.4→5.7〜6.0秒、q11 2本は footprint・max RSS・時間とも main と同じ程度、digest は全て一致。断る例: 27特徴の版に measure 4本の `quantile` を足した検索は、main では 50秒・4.6GB、断らずに流すと 628MB で、見積もり 431MB（待ち180＋store 251）で断る。
 - 値は窓の分け方によらない（testで守る）。
 - PreviewとしてData Plane・定義・Queueへは書かない。書くのは履歴（5章）だけ。
-- 1回の実行はServiceのschedulerの `Interactive`・`Heavy` のjob（Feature Previewと同じ。[runtime.md](runtime.md#3-実行の優先度)）。
+- 1回の実行はServiceのschedulerの `Interactive`・`Heavy` のjob（Feature Previewと同じ。[runtime.md](runtime.md#31-計算の順番schedulerp9)）。
 
 ## 5. 履歴（追記のみ）
 
