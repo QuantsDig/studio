@@ -179,3 +179,13 @@ fn the_kits_checks_say_no_only_where_the_service_says_no() {
     assert_eq!(code, 0, "{text}");
     assert!(text.contains("OK"), "{text}");
 }
+
+/// The text mode of Python on Windows writes `\r\n`; the tests compare lines with `\n` (the pit_check
+/// test of a name with a hyphen failed there for it). Written by hand here, so that Linux and Mac run it too.
+#[test]
+fn the_output_of_a_python_tool_is_read_with_the_line_end_as_lf() {
+    let (code, text) =
+        python_tools::python(&["-c", "import sys; sys.stdout.buffer.write(b'a\\r\\nb\\n')"]);
+    assert_eq!(code, 0, "{text}");
+    assert_eq!(text, "a\nb\n");
+}
