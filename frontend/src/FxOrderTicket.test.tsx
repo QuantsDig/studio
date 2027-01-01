@@ -263,6 +263,19 @@ it("does not send while the account's previous sequence runs, and says so", asyn
   expect(screen.getByRole("button", { name: "新規買い" })).toBeEnabled();
 });
 
+it("says a press that was not sent because the account's stage was lowered after the press was set, and drops the set press", async () => {
+  serve({ positions: positionsAnswer({ positions: [] }), send: () => [409, { error: { code: "FX_STAGE_LOWERED", message: "この口座の注文の段階が2より下がったので送っていません。段階を戻してから、もう一度構えてください" } }] });
+  render(<Desk />);
+  await ready();
+  fireEvent.click(screen.getByRole("button", { name: "新規買い" }));
+  const go = await screen.findByRole("button", { name: "新規買いを実行" });
+  await waitFor(() => expect(go).toBeEnabled());
+  fireEvent.click(go);
+  expect(await screen.findByText(/口座の注文の段階が下がったので、送っていません。段階を戻して、もう一度構えてください。/)).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "新規買いを実行" })).toBeNull();
+  expect(screen.getByRole("button", { name: "新規買い" })).toBeEnabled();
+});
+
 it("does not ask a reading-only (stage 1) account for its positions, and says how to send", async () => {
   const calls = serve({ stage: 1 });
   render(<Desk />);
