@@ -1,7 +1,7 @@
 // 暗号資産の画面 (/crypto; the user 2026-12-13 on a card: 為替の横に別の入口). The currency screen's chart and its reading of bars,
 // on the crypto symbols' 1-minute bars (GET /api/crypto/…): traded prices, so no BID/ASK and no spread to show, a volume pane,
 // and a dashed line where the bars step over the weekly maintenance. Nothing here is mixed with the currency pairs' figures.
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ApiError, cryptoApi, cryptoFollowApi, cryptoTicksApi, providerApi, qqlApi, strategyApi, type StrategyVersion, type CryptoClosedWindow, type CryptoSymbols, type CryptoSymbolRow, type CryptoRecentPlace, type CryptoTrade, type CryptoTickCapture, type FxCall, type FxFollow, type FxLiveBar, type FxQuote } from "./api";
 import CryptoSignals from "./CryptoSignals";
 import { AHEAD_DAYS, Candles, MINI_BARS, OverlayTools, ShapesPanel, UPPER_BARS, frameLabelOf, priceOnly, UPPER_WIDE, initialSpan, upperFrames, useBars, useNarrow, useShapes, useTicksHeldState, type BarsRead, type Quote } from "./FxView";
@@ -19,6 +19,7 @@ import { tn } from "./i18n/nodes";
 import { Link } from "./nav";
 import { useScreenHandle } from "./screenBridge";
 import { fxBarsView, jstMinute } from "./screenView";
+import { priceDigits, priceText, useSymbolDigits } from "./cryptoDigits";
 import "./qql.css";
 import "./fx-view.css";
 
@@ -180,14 +181,14 @@ export function useRecentTrades(symbol: string, on: boolean): { quote?: Quote; t
 const sideText = (side: CryptoTrade[1]) => t(side === "BUY" ? keyOf("cry.buy") : keyOf("cry.sell"));
 
 /** The newest trades written down, newest first (the taker's side: who took the price, no judgement of the market). */
-function Tape({ trades }: { trades: CryptoTrade[] }) {
+function Tape({ trades, digits }: { trades: CryptoTrade[]; digits: number }) {
   useLang();
   return <details className="crypto-tape">
-    <summary>{t("cry.tape.summary", { n: num(trades.length), time: jstText(trades[0][0], true, true), side: sideText(trades[0][1]), price: trades[0][2].toLocaleString() })}</summary>
+    <summary>{t("cry.tape.summary", { n: num(trades.length), time: jstText(trades[0][0], true, true), side: sideText(trades[0][1]), price: priceText(trades[0][2], digits) })}</summary>
     <table className="asset-table">
       <thead><tr><th>{t("cry.tape.time")}</th><th title={t("cry.tape.takerTitle")}>{t("cry.tape.taker")}</th><th className="num">{t("cry.tape.price")}</th><th className="num">{t("cry.tape.size")}</th></tr></thead>
       <tbody>{trades.map(([t, side, price, size], i) => <tr key={`${t}-${i}`}>
-        <td>{jstText(t, true, true)}</td><td>{sideText(side)}</td><td className="num">{price.toLocaleString()}</td><td className="num">{size}</td>
+        <td>{jstText(t, true, true)}</td><td>{sideText(side)}</td><td className="num">{priceText(price, digits)}</td><td className="num">{size}</td>
       </tr>)}</tbody>
     </table>
   </details>;
@@ -323,6 +324,8 @@ export default function CryptoView() {
     return () => ask.abort();
   }, [tick]);
   const [picked, setPicked] = useState(() => read(PICK));
+  // The decimals of each symbol from the prices of the list, before its charts are drawn (so the first drawing has them).
+  useMemo(() => { for (const s of list?.pairs ?? []) priceDigits(s.pair, [s.last?.bid, s.last?.ask, s.previous_close?.bid, s.previous_close?.ask]); }, [list]);
   const row = held.find(s => s.symbol === picked) ?? held[0];
   const choose = (symbol: string) => { setPicked(symbol); write(PICK, symbol); };
   const [layout, setLayoutState] = useState<"one" | "grid">(() => read(LAYOUT_KEY) === "grid" ? "grid" : "one");
@@ -497,7 +500,8 @@ function SymbolChart({ symbol, first, last, follow, closed, onShown }: { symbol:
     if (span.to - span.from < 20 * w) setSpan({ from: to - 60 * w, to: to >= end ? end + rightPad(f) : to + 3 * w });
   };
   const zoomTo = (range: number | null) => setSpan(initialSpan(first, end, range, frameFor));
-  const digits = 0;
+  // The decimals of the symbol's prices (the chart's pip is 1 yen for every symbol; XRP/JPY trades to three decimals): the bars, the quote and the trades seen.
+  const digits = useSymbolDigits(symbol, kept, version, [recent.quote?.now.bid, recent.quote?.now.ask, ...recent.tape.map(x => x[2])]);
   const tried = useCryptoTrial(symbol, first, end, span);
   // The calls written down for the Strategies bound to the symbol (read by the signals part below), laid on the chart as the currency chart lays its own.
   const [calls, setCalls] = useState<FxCall[]>([]);
@@ -587,15 +591,15 @@ function SymbolChart({ symbol, first, last, follow, closed, onShown }: { symbol:
     {behind && <BehindNote symbol={symbol} last={last} ticks={ticks} now={now} viewingTrades={span.from >= last + MINUTE} tradesWritten={recent.writing} follow={follow} toBars={toBars} toTrades={toTrades} />}
     {seconds && <p className="second-bars-note" role="note">{secondBarsNote()}</p>}
     <Candles kept={kept} trial={tried.trial} calls={calls} shapes={sh.shapesOn ? sh.shapes : undefined} shapeTop={sh.shapeTop}
-      shapePick={sh.shapesOn && sh.shapes && typeof sh.shapePick === "number" ? sh.shapes.candidates[sh.shapePick] : undefined} closed={closed} version={version} side="mid" span={span} setSpan={setSpan} pip={1} frame={keptFrame} first={barsFirst} end={end}
+      shapePick={sh.shapesOn && sh.shapes && typeof sh.shapePick === "number" ? sh.shapes.candidates[sh.shapePick] : undefined} closed={closed} version={version} side="mid" span={span} setSpan={setSpan} pip={1} digits={digits} frame={keptFrame} first={barsFirst} end={end}
       quote={recent.quote} takenTo={isSecondFrame(keptFrame) ? undefined : last} madeFrom="trades" overlay={overlay} onDraw={() => {}} minSpan={ticks ? MINUTE : 30 * MINUTE}
       emptyAction={!isSecondFrame(keptFrame) && last < span.from ? <button type="button" className="secondary" onClick={toBars}>{t("cry.behind.toBars")}</button> : undefined} />
     {/* On a phone, under the main chart (as the currency chart's). */}
     {upper && narrow && uppers.length > 0 && upperRow}
     {recent.lost && <p role="status" className="muted fx-view-note">{t("cry.lost")}</p>}
-    {recent.tape.length > 0 && <Tape trades={recent.tape} />}
+    {recent.tape.length > 0 && <Tape trades={recent.tape} digits={digits} />}
     <OverlayTools overlay={overlay} setOverlay={setOverlay} note={t("cry.linesNote")} />
-    <ShapesPanel {...sh.panel} latest={end} frameLabel={frameLabelOf(followed as FrameId)} digits={0} unit={t("cry.unit.yen")} />
+    <ShapesPanel {...sh.panel} latest={end} frameLabel={frameLabelOf(followed as FrameId)} digits={digits} unit={t("cry.unit.yen")} />
     {tried.panel}
     <p className="muted fx-view-note">
       {loading ? t("fxv.note.loading") : ""}{cut ? t("cry.note.cut") : ""}
@@ -620,11 +624,12 @@ function CryptoUpper({ symbol, frame, upTo, lastBar, band, first, end, closed, o
   const { kept, keptFrame, version, error, loading, waiting } = useBars(symbol, frame, span0, first, end, readBars, true, { priority: 1 });
   const from = keptFrame === frame ? lastBarsFrom(kept, upTo, UPPER_BARS, first) : undefined;
   const span = { from: from ?? byTime, to: span0.to };
+  const digits = useSymbolDigits(symbol, kept, version);
   return <section className="fx-upper-card" aria-label={t("fxv.upperCard.aria", { pair: symbolText(symbol), frame: frameOf(frame).label })}>
     <button type="button" className="link-button fx-grid-name" onClick={pick} title={t("fxv.upperCard.title", { frame: frameOf(frame).label })}><strong>{frameOf(frame).label}</strong></button>
     {lastBar !== undefined && <span className="fx-upper-cut muted">{t("cry.upper.until", { at: jstText(lastBar) })}</span>}
     {error ? <p role="alert" className="fx-view-note">{error}</p>
-      : <Candles waiting={waiting || loading} kept={kept} band={band} closed={closed} version={version} side="mid" span={span} pip={1} frame={keptFrame} first={first} end={end} overlay={overlay} compact short label={`${symbolText(symbol)} ${frameOf(frame).label}`} onDraw={() => {}} />}
+      : <Candles waiting={waiting || loading} kept={kept} band={band} closed={closed} version={version} side="mid" span={span} pip={1} digits={digits} frame={keptFrame} first={first} end={end} overlay={overlay} compact short label={`${symbolText(symbol)} ${frameOf(frame).label}`} onDraw={() => {}} />}
   </section>;
 }
 
@@ -736,14 +741,15 @@ function CryptoMini({ symbol, first, last, close, shown, closed, pick }: {
   const end = last + MINUTE;
   const span = { from: shown.from, to: shown.to };
   const { kept, keptFrame, version, error, loading, waiting } = useBars(symbol, shown.frame, span, first, end, readBars, true, MINI_BARS);
+  const digits = useSymbolDigits(symbol, kept, version, [close]);
   // The close of the symbol's last minute (as the currency cards show the list's latest middle), not of the span in view: the same
   // number whether the large chart looks at the past or not.
   return <section className="fx-grid-card" aria-label={t("cry.mini.aria", { symbol: symbolText(symbol) })}>
     <button type="button" className="link-button fx-grid-name" onClick={pick} title={t("cry.mini.title", { symbol: symbolText(symbol) })}>
       <strong>{symbolText(symbol)}</strong>
-      <span className="num" title={t("cry.mini.close")}>{close === undefined ? "—" : Math.round(close).toLocaleString("en-US")}</span>
+      <span className="num" title={t("cry.mini.close")}>{close === undefined ? "—" : priceText(close, digits)}</span>
     </button>
     {error ? <p role="alert" className="fx-view-note">{error}</p>
-      : <Candles waiting={waiting || loading} kept={kept} closed={closed} version={version} side="mid" span={span} pip={1} frame={keptFrame} first={first} end={end} overlay={shown.overlay} compact label={symbolText(symbol)} onDraw={() => {}} />}
+      : <Candles waiting={waiting || loading} kept={kept} closed={closed} version={version} side="mid" span={span} pip={1} digits={digits} frame={keptFrame} first={first} end={end} overlay={shown.overlay} compact label={symbolText(symbol)} onDraw={() => {}} />}
   </section>;
 }

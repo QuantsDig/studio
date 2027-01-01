@@ -29,6 +29,7 @@ import {
   type ChartFrameId, type FrameId, type Kept, type Side, type SortKey, type TradeMark,
   SPREAD_FULL, spreadFaint, tradeSummary, trialTotals, summaryText, faintOf, closeSpread,
 } from "./fxViewLogic";
+import { priceText } from "./cryptoDigits";
 import "./qql.css";
 import "./fx-view.css";
 
@@ -1179,7 +1180,7 @@ const TOP = 10;
 const BOTTOM_WIDE = 22;
 
 /** The candles on a canvas, evenly spaced by bar (the hours without bars are closed up), with the last price at the right. */
-export function Candles({ kept, trails, holding, trial, calls, shapes, shapePick, shapeTop, takenTo, band, closed, version, side, span, setSpan, pip, frame, first, end, onDraw, overlay, compact, short, label: name, quote, minSpan = 30 * MINUTE, inside = false, emptyAction, waiting = false, madeFrom }: {
+export function Candles({ kept, trails, holding, trial, calls, shapes, shapePick, shapeTop, takenTo, band, closed, version, side, span, setSpan, pip, frame, first, end, onDraw, overlay, compact, short, label: name, quote, minSpan = 30 * MINUTE, inside = false, emptyAction, waiting = false, madeFrom, digits: decimals }: {
   /** The times the market is shut (a crypto symbol's weekly maintenance): no bars there, so a dashed line where the bars step over one. */
   closed?: { from: number; to: number }[];
   /** The swing points (a thin zigzag, with a small ring where each became known) and the candidate picked (its points, the open tip dotted, the band of its next point). */
@@ -1200,6 +1201,8 @@ export function Candles({ kept, trails, holding, trial, calls, shapes, shapePick
   /** Moves the span (wheel, drag, pinch, keys); a chart without it only shows. A pan or a zoom says so, for the frame 自動 picks. */
   setSpan?: (s: { from: number; to: number }, how?: "pan" | "zoom") => void;
   pip: number; frame: ChartFrameId; first: number; end: number; onDraw: (ms: number, shown: number, calc: number) => void; overlay: Overlay;
+  /** The decimals the prices are written with, where the pip does not say it (a crypto symbol has a pip of 1 yen and trades to more decimals as XRP/JPY does). */
+  digits?: number;
   /** The narrowest span a zoom goes to (ms): 30 minutes, or a minute on a chart with bars of seconds. */
   minSpan?: number;
   /** A frame of seconds picked by hand: a zoom keeps the span inside the rates written down and at most SECONDS_MOST bars (自動 goes on to minutes instead). */
@@ -1236,7 +1239,7 @@ export function Candles({ kept, trails, holding, trial, calls, shapes, shapePick
   const drawnRange = useRef<{ lo: number; hi: number; top: number; bottom: number }>(undefined);
   // The price labels' room. A crypto symbol's yen prices run to 8 digits and more (15,635,541): the room grows with them, so they are not
   // cut at the right edge (2026-12-22, the small charts of 上位足 cut them).
-  const labelRoom = pip >= 1 ? Math.ceil(Math.round(kept?.bid[3]?.at(-1) ?? 0).toLocaleString("en-US").length * (compact ? 6 : 6.6) + 10) : 0;
+  const labelRoom = pip >= 1 ? Math.ceil(priceText(kept?.bid[3]?.at(-1) ?? 0, decimals ?? 0).length * (compact ? 6 : 6.6) + 10) : 0;
   const RIGHT = Math.max(compact ? 52 : RIGHT_WIDE, labelRoom);
   const panes = INDICATORS.filter(d => d.where === "pane" && overlay[d.id]?.on).length;
   const paneHeight = compact ? 32 : 80;
@@ -1319,9 +1322,9 @@ export function Candles({ kept, trails, holding, trial, calls, shapes, shapePick
   // were missing). The drawing below is moved right by it; the pointer is counted from it.
   const lead = leadSlots(items, slots, span.from, barsStart, covered);
   const leadX = lead * step;
-  // A crypto symbol's chart is drawn with a pip of 1 yen: its prices without decimals.
-  const digits = pip >= 1 ? 0 : pip >= 0.01 ? 3 : 5;
-  const fmt = (v: number) => digits === 0 ? Math.round(v).toLocaleString("en-US") : v.toFixed(digits);
+  // A crypto symbol's chart is drawn with a pip of 1 yen: its prices in whole yen unless the decimals it trades to are given (`decimals`).
+  const digits = decimals ?? (pip >= 1 ? 0 : pip >= 0.01 ? 3 : 5);
+  const fmt = (v: number) => pip >= 1 ? priceText(v, digits) : digits === 0 ? Math.round(v).toLocaleString("en-US") : v.toFixed(digits);
   // The bar of the shown frame a time falls in (the last bar beginning at or before it).
   const barAt = (t: number) => {
     if (!kept) return -1;
@@ -1600,7 +1603,7 @@ export function Candles({ kept, trails, holding, trial, calls, shapes, shapePick
     g.fillStyle = tone("#315c9b"); g.fillRect(plot, y(last) - 8, RIGHT, 16);
     g.fillStyle = tone("#fff"); g.fillText(fmt(last), plot + 4, y(last) + 4);
     onDraw(Math.round((performance.now() - started) * 10) / 10, n, calc.current);
-  }, [shown, width, height, step, leadX, marks, called, lines, fresh, liveFrom, spread, band?.from, band?.to, shapes, shapePick, shapeTop, shape, theme, trails, holding, held]);
+  }, [shown, width, height, step, leadX, marks, called, lines, fresh, liveFrom, spread, band?.from, band?.to, shapes, shapePick, shapeTop, shape, theme, trails, holding, held, digits]);
 
   // Wheel and pinch zoom around the pointer, drag and arrow keys pan; the span stays inside what is held (with room).
   const secs = inside && isSecondFrame(frame);
