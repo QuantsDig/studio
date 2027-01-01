@@ -503,13 +503,13 @@ it("heads a plan of the day's orders by what its main step came to, not by the p
     expect(line.textContent, `${action} ${JSON.stringify(steps.map(x => (x as { state: string }).state))}`).toContain(`（${want}）`);
     view.unmount();
   }
-  // The heading does not depend on the language of the screen (the desk's words are Japanese).
+  // The heading is said in the language of the screen too.
   setLang("en");
   try {
     serve({ orders: ordersAnswer({ plans: [planOf("cancel", [{ n: 1, kind: "CANCEL", state: "CANCELLED", reason: "ALREADY_GONE", filled: "30", text: "注文を取り消す" }])] }) });
     const en = render(<Desk />);
     fireEvent.click(await screen.findByText(/注文と建玉/));
-    expect((await screen.findByText(/USD\/JPY 取消（/)).textContent).toContain("（取り消す前に一部約定・注文はもうありませんでした）");
+    expect((await screen.findByText(/USD\/JPY cancel \(/)).textContent).toContain("(part filled before the cancel; the order was already gone)");
     en.unmount();
   } finally { setLang("ja"); }
   // The plan's own state still speaks for a stopped or a running one.
@@ -534,7 +534,7 @@ it("says the warnings of a close (an order at the broker the record does not kno
   serve({ plan: closePlan });
   render(<Desk />);
   await screen.findByRole("table", { name: "建玉" });
-  fireEvent.click(screen.getByRole("button", { name: "決済(売り)" }));
+  fireEvent.click(screen.getByRole("button", { name: "Close (Sell)" }));
   expect(await screen.findByText(/^The broker has 2 order\(s\) waiting that may be the stop-loss or take-profit of this position/)).toBeTruthy();
   expect(screen.getByText(/^The broker's orders could not be read, so it is not known whether this position has a stop-loss or take-profit/)).toBeTruthy();
   expect(screen.getByText(/^The broker has 2 order/).className).toContain("fx-down");
@@ -874,9 +874,9 @@ it("says what is not accepted in English too, in the same form, with no Japanese
   const calls = serve({ positions: positionsAnswer({ positions: [{ ...positionsAnswer().positions[1], size: "50" }] }) });
   render(<Desk />);
   await waitFor(() => expect(calls.some(c => c.url.startsWith("/api/fx/positions"))).toBe(true));
-  fireEvent.click(await screen.findByRole("button", { name: /決済\(売り\)|売り/ }));
+  fireEvent.click(await screen.findByRole("button", { name: /Close \(Sell\)|Sell/ }));
   expect((await screen.findByRole("alert")).textContent).toBe("The order settings hold values that are not accepted (Market range: 2.35 is not accepted. Pips go in steps of 0.1, and must be above 0.). Nothing is sent until they are corrected in the order settings.");
-  fireEvent.click(screen.getByRole("button", { name: "取消" }));
+  fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
   fireEvent.click(screen.getByRole("button", { name: "売買設定" }));
   fireEvent.change(screen.getByLabelText(/^数量（通貨）/), { target: { value: "433" } });
   const texts = ["433 is not accepted. The size is a multiple of 100 units (the connection's unit)."];

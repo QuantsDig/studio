@@ -1,5 +1,6 @@
 import { jaFx } from "./ja.fx";
 import { jaOrder } from "./ja.order";
+import { jaOrderWords } from "./ja.orderWords";
 import { jaLedger } from "./ja.ledger";
 import { jaSkips } from "./ja.skips";
 
@@ -3220,6 +3221,7 @@ export const ja = {
   // 為替・暗号資産の画面の続き(ja.fx.ts: 辞書を領域ごとのファイルに分け、同じ末尾への追記でぶつからないようにする)
   ...jaFx,
   ...jaOrder,
+  ...jaOrderWords,
   ...jaLedger,
   ...jaSkips,
   "ind.sma.help": "終値の単純移動平均。",

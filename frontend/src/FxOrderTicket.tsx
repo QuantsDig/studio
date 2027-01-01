@@ -1,5 +1,5 @@
 import { SHORT_NAME } from "./brand";
-import { t } from "./i18n";
+import { getLang, keyOf, t } from "./i18n";
 import { DEFAULT_SIZE, SPECS, fieldProblem, problemOf, settingsProblems, sizeRuleOf, textOf, type NumKey, type SizeRule } from "./fxOrderInput";
 import { Term } from "./Term";
 import { LedgerChecked, guardWords, refusalText, warningText } from "./FxLedger";
@@ -58,10 +58,11 @@ const CHECKS: Record<string, string> = {
   daily_loss: "1日の損失の上限", hours: "取引の時間", stop_present: "損切り", entry_stop: "IFD・IFDOCO の損切り", order_type: "注文の形",
 };
 const checkText = (c: FxOrderCheck) => c.message ?? `${CHECKS[c.name] ?? c.name}の検査を通りません`;
-const STEP_STATES: Record<string, string> = {
-  PLANNED: "これから", SENT: "送信中", PENDING: "受付済み", PARTIALLY_FILLED: "一部約定", FILLED: "約定", CANCELLED: "取消",
-  REJECTED: "拒否", EXPIRED: "失効", UNKNOWN: "不明", SKIPPED: "送らず",
-};
+const STEP_STATES = {
+  PLANNED: keyOf("fxw.st.planned"), SENT: keyOf("fxw.st.sent"), PENDING: keyOf("fxw.st.pending"), PARTIALLY_FILLED: keyOf("fxw.st.partial"), FILLED: keyOf("fxw.st.filled"),
+  CANCELLED: keyOf("fxw.st.cancelled"), REJECTED: keyOf("fxw.st.rejected"), EXPIRED: keyOf("fxw.st.expired"), UNKNOWN: keyOf("fxw.st.unknown"), SKIPPED: keyOf("fxw.st.skipped"),
+} as const;
+const stepState = (st: string): string => st in STEP_STATES ? t(STEP_STATES[st as keyof typeof STEP_STATES]) : st;
 /**
  * What a plan of the day's orders came to, said from the steps that were its aim (the entry of a new order or an add, the market close of a
  * close, the cancels of a cancel, the stop and take-profit orders of a protect), not from the plan's state alone: a plan is DONE when its
@@ -97,9 +98,9 @@ function StopUnknownWhy({ n }: { n: number | null | undefined }) {
   return <span className="muted">（{t("fxl.stop.unknownBecause")}）{n >= 1 ? t("fxl.stop.closeSome", { n }) : t("fxl.stop.closeNone")}</span>;
 }
 function planWord(p: FxOrderRun): string {
-  if (p.state === "RUNNING") return "進行中";
-  if (p.state !== "DONE") return "止まった";
-  const CHECK = "結果を確かめてください";
+  if (p.state === "RUNNING") return t("fxw.pw.running");
+  if (p.state !== "DONE") return t("fxw.pw.stopped");
+  const CHECK = t("fxw.pw.check");
   const aim = p.action === "open" || p.action === "add" ? p.steps.filter(s => s.n === 1)
     : p.action === "close" ? p.steps.filter(s => s.kind === "MARKET" && s.position_effect === "CLOSE")
     : p.action === "cancel" ? p.steps.filter(s => s.kind === "CANCEL")
@@ -108,39 +109,42 @@ function planWord(p: FxOrderRun): string {
   if (aim.length === 0) return CHECK;
   // The word of one step: undefined when it came to what the plan aimed at; else the whole word and the short one (for a mix).
   const of = (s: FxOrderStep): { word: string; short: string } | undefined => {
-    const resting = s.kind === "MARKET" ? "受付済み・約定はまだ" : "注文中・約定はまだ";
+    const resting = s.kind === "MARKET" ? t("fxw.pw.restMarket") : t("fxw.pw.restOther");
+    const checkIt = t("fxw.sh.checkIt"), partial = t("fxw.sh.partial"), cancelled = t("fxw.sh.cancelled");
     if (p.action === "cancel") {
       if (s.state === "CANCELLED") {
         // What was filled before is said first and whenever it is known to be more than nothing: a limit that was part filled and then gone says both.
         const part = typeof s.filled === "string" && Number(s.filled) > 0;
-        if (s.reason === "ALREADY_GONE") return part ? { word: "取り消す前に一部約定・注文はもうありませんでした", short: "一部約定" } : { word: "取り消す前に注文はもうありませんでした", short: "注文はもうなかった" };
-        if (part) return { word: "取り消す前に一部約定", short: "一部約定" };
-        return s.reason ? { word: CHECK, short: "要確認" } : undefined;
+        if (s.reason === "ALREADY_GONE") return part ? { word: t("fxw.pw.goneParts"), short: partial } : { word: t("fxw.pw.gone"), short: t("fxw.sh.gone") };
+        if (part) return { word: t("fxw.pw.partBefore"), short: partial };
+        return s.reason ? { word: CHECK, short: checkIt } : undefined;
       }
     } else if (p.action === "protect") {
       if (s.state === "PENDING" || s.state === "FILLED") return undefined;
-      if (s.state === "CANCELLED") return { word: "取り消されています", short: "取消" };
+      if (s.state === "CANCELLED") return { word: t("fxw.pw.cancelledAlready"), short: cancelled };
     } else if (s.state === "FILLED") return undefined;
     switch (s.state) {
-      case "REJECTED": return { word: "通りませんでした・拒否", short: "拒否" };
-      case "EXPIRED": return { word: "通りませんでした・失効", short: "失効" };
-      case "CANCELLED": return { word: "通りませんでした・取消", short: "取消" };
-      case "UNKNOWN": return { word: "結果が分かりません", short: "結果不明" };
-      case "PARTIALLY_FILLED": return { word: "一部だけ約定", short: "一部約定" };
-      case "SKIPPED": return { word: "送っていません", short: "送らず" };
-      case "PENDING": return { word: resting, short: "約定待ち" };
-      case "SENT": case "PLANNED": return { word: "結果待ち", short: "結果待ち" };
-      default: return { word: CHECK, short: "要確認" };
+      case "REJECTED": return { word: t("fxw.pw.rejected"), short: t("fxw.sh.rejected") };
+      case "EXPIRED": return { word: t("fxw.pw.expired"), short: t("fxw.sh.expired") };
+      case "CANCELLED": return { word: t("fxw.pw.cancelled"), short: cancelled };
+      case "UNKNOWN": return { word: t("fxw.pw.unknown"), short: t("fxw.sh.unknown") };
+      case "PARTIALLY_FILLED": return { word: t("fxw.pw.partial"), short: partial };
+      case "SKIPPED": return { word: t("fxw.pw.skipped"), short: t("fxw.sh.skipped") };
+      case "PENDING": return { word: resting, short: t("fxw.sh.resting") };
+      case "SENT": case "PLANNED": return { word: t("fxw.pw.waiting"), short: t("fxw.sh.waiting") };
+      default: return { word: CHECK, short: checkIt };
     }
   };
   const said = aim.map(of);
   const bad = said.filter((x): x is { word: string; short: string } => x !== undefined);
-  if (bad.length === 0) return "済み";
-  if (bad.length < aim.length) return `一部だけ通りました・残りは${[...new Set(bad.map(x => x.short))].join("・")}`;
-  return [...new Set(bad.map(x => x.word))].join("・");
+  const join = (xs: string[]) => [...new Set(xs)].join(getLang() === "en" ? "; " : "・");
+  if (bad.length === 0) return t("fxw.pw.done");
+  if (bad.length < aim.length) return t("fxw.pw.some", { rest: join(bad.map(x => x.short)) });
+  return join(bad.map(x => x.word));
 }
-const ACTIONS: Record<string, string> = { open: "新規", add: "買い増し", close: "決済", protect: "損切り・利確", cancel: "取消" };
-const sideText = (s?: OrderSide) => s === "BUY" ? "買い" : s === "SELL" ? "売り" : "";
+const ACTIONS = { open: keyOf("fxw.act.open"), add: keyOf("fxw.act.add"), close: keyOf("fxw.act.close"), protect: keyOf("fxw.act.protect"), cancel: keyOf("fxw.act.cancel") } as const;
+const actionText = (a: string): string => a in ACTIONS ? t(ACTIONS[a as keyof typeof ACTIONS]) : a;
+const sideText = (s?: OrderSide) => s === "BUY" ? t("fxw.side.buy") : s === "SELL" ? t("fxw.side.sell") : "";
 const pairText = (p: string) => p.replace("_", "/");
 const signed = (v: string) => { const n = Number(v); return n > 0 ? "fx-up" : n < 0 ? "fx-down" : undefined; };
 const today = () => new Date(Date.now() + 9 * 3_600_000).toISOString().slice(0, 10);
@@ -283,10 +287,10 @@ export function pressOf(pair: string, side: OrderSide, positions?: FxPositions):
   return { action: mine.some(p => p.side === side) ? "add" : "open" };
 }
 /** Who sent an order when not the person: 「ブラウザの AI（名前）」 for `webmcp:<name>` (the name is the AI's own word for itself). */
-export const byText = (by: string): string => by.startsWith("webmcp:") ? `ブラウザの AI（${by.slice("webmcp:".length)}）` : by;
+export const byText = (by: string): string => by.startsWith("webmcp:") ? t("fxw.by.webmcp", { by: by.slice("webmcp:".length) }) : by;
 /** Who made a position or a fill, after the pair: （自動 s47 版4） for a Strategy marked 自動, （QuantsDigの外） for one made outside, nothing for a press here. */
 export function originText(x: { origin: string; strategy?: { id: string; version: number } | null }): string {
-  return x.origin === "auto" ? `（自動${x.strategy ? ` ${x.strategy.id} 版${x.strategy.version}` : ""}）` : x.origin === "outside" ? `（${SHORT_NAME}の外）` : "";
+  return x.origin === "auto" ? (x.strategy ? t("fxw.origin.autoOf", { id: x.strategy.id, version: x.strategy.version }) : t("fxw.origin.auto")) : x.origin === "outside" ? t("fxw.origin.outside", { name: SHORT_NAME }) : "";
 }
 
 /**
@@ -297,7 +301,7 @@ export function originText(x: { origin: string; strategy?: { id: string; version
 export function pressText(pair: string, side: OrderSide, positions?: FxPositions): string {
   if (!positions) return sideText(side);
   const does = pressOf(pair, side, positions).action;
-  return does === "close" ? `決済(${sideText(side)})` : does === "add" ? `${sideText(side)}増し` : `新規${sideText(side)}`;
+  return does === "close" ? t("fxw.press.close", { side: sideText(side) }) : does === "add" ? t("fxw.press.add", { side: sideText(side) }) : t("fxw.press.open", { side: sideText(side) });
 }
 
 /** How long a position closed without a press here (a stop, a take, an order outside QRP) is said in the order line. */
@@ -389,11 +393,11 @@ export default function FxOrderButtons({ trade, quote, pair, pip, bars, settings
   useEffect(() => { disarm(); }, [pair, trade.account, disarm]);
   useEffect(() => {
     if (!armed) return;
-    const esc = (e: KeyboardEvent) => { if (e.key === "Escape") disarm("取り消しました。"); };
+    const esc = (e: KeyboardEvent) => { if (e.key === "Escape") disarm(t("fxw.cancelled")); };
     window.addEventListener("keydown", esc);
     const gap = setTimeout(() => setNow(Date.now()), ARM_GAP);
     const left = armed.plan ? armed.plan.expires_at - Date.now() : undefined;
-    const out = left === undefined ? undefined : setTimeout(() => disarm("時間が経ったので取り消しました。もう一度押してください。"), Math.max(0, left));
+    const out = left === undefined ? undefined : setTimeout(() => disarm(t("fxw.timeout")), Math.max(0, left));
     return () => { window.removeEventListener("keydown", esc); clearTimeout(gap); if (out) clearTimeout(out); };
   }, [armed, disarm]);
   const arm = (side: OrderSide) => {
@@ -418,7 +422,7 @@ export default function FxOrderButtons({ trade, quote, pair, pip, bars, settings
       const got = forLimit(set, resolveStop(set, side, quote, from, pip, pip >= 0.01 ? 3 : 5));
       const plain = trade.account && !trade.unavailable ? askOf(trade.account, pair, side, set, trade.positions, got) : undefined;
       const ask = plain && (plain.action === "close" || !got.problem) ? plain : undefined;
-      setArmed({ side, at, ask, got: plain?.action === "close" ? undefined : got, note: ask ? "確かめています…" : undefined });
+      setArmed({ side, at, ask, got: plain?.action === "close" ? undefined : got, note: ask ? t("fxw.checking") : undefined });
       if (ask) planFor(ask);
     };
     if (!picked) { go(bars); return; }
@@ -447,31 +451,31 @@ export default function FxOrderButtons({ trade, quote, pair, pip, bars, settings
     try {
       const run = await fxOrdersApi.send(plan.plan_id, pressedAt);
       // A new order stopped before anything went out because the ledgers and the broker were not compared (R67): not said as sent.
-      run.notice ? disarm("", { head: "決済は通りませんでした。", words: wordsOf(run.notice, run.words_code) })
+      run.notice ? disarm("", { head: t("fxw.notice.closeHead"), words: wordsOf(run.notice, run.words_code) })
         : run.state === "STOPPED" && (run.stopped?.code === "LEDGER_BEHIND" || run.stopped?.code === "LEDGER_CHECK_UNREAD") ? disarm(t("fxl.behind.notSent"))
-        : disarm(`送りました（${sideText(armed.side)}）。`);
+        : disarm(t("fxw.sent", { side: sideText(armed.side) }));
       trade.refresh();
     } catch (e) {
       const code = e instanceof ApiError ? e.code : undefined;
-      if (code === "FX_PLAN_BUSY") disarm(`前の注文の並びがまだ途中なので送っていません。${e instanceof ApiError && e.message ? e.message : ""}`);
-      else if (code === "FX_PLAN_STALE") disarm("値が範囲を超えて動いたので送っていません。もう一度押してください。");
-      else if (code === "FX_PLAN_EXPIRED") disarm("時間が経ったので送っていません。もう一度押してください。");
-      else if (code === "FX_STAGE_LOWERED") disarm("口座の注文の段階が下がったので、送っていません。段階を戻して、もう一度構えてください。");
+      if (code === "FX_PLAN_BUSY") disarm(t("fxw.refused.busy", { detail: getLang() === "ja" && e instanceof ApiError && e.message ? e.message : "" }));
+      else if (code === "FX_PLAN_STALE") disarm(t("fxw.refused.stale"));
+      else if (code === "FX_PLAN_EXPIRED") disarm(t("fxw.refused.expired"));
+      else if (code === "FX_STAGE_LOWERED") disarm(t("fxw.refused.lowered"));
       else if (code === "FX_ORDER_REFUSED") setArmed(a => a && { ...a, plan: undefined, refused: ((e as ApiError).details as { checks?: FxOrderCheck[] })?.checks ?? [] });
-      else disarm(`送れませんでした: ${refusalText(e)}`);
+      else disarm(t("fxw.failed", { why: refusalText(e) }));
     } finally { setSending(false); }
   };
   const press = (side: OrderSide) => {
     if (!armed) arm(side);
-    else if (armed.side !== side) disarm("取り消しました。");
+    else if (armed.side !== side) disarm(t("fxw.cancelled"));
     else void send();
   };
   const label = (side: OrderSide) => {
     if (!armed) return pressText(pair, side, trade.positions);
-    if (armed.side !== side) return "取消";
-    if (sending) return "送っています…";
+    if (armed.side !== side) return t("fxw.label.cancel");
+    if (sending) return t("fxw.label.sending");
     const a = armed.ask?.action;
-    return `${a === "close" ? `決済(${sideText(side)})` : a === "add" ? `${sideText(side)}増し` : a === "open" ? `新規${sideText(side)}` : sideText(side)}を実行`;
+    return t("fxw.label.run", { what: a === "close" ? t("fxw.press.close", { side: sideText(side) }) : a === "add" ? t("fxw.press.add", { side: sideText(side) }) : a === "open" ? t("fxw.press.open", { side: sideText(side) }) : sideText(side) });
   };
   // A position closed lately without a press here, said for a few minutes; a press that opens on the side that closed it is told so.
   const lately = closedLately(trade.orders, pair, Date.now());
@@ -521,7 +525,7 @@ export default function FxOrderButtons({ trade, quote, pair, pip, bars, settings
       {warnings.map(c => <span key={c.name} className="fx-down">{c.warning}</span>)}
       {(armed?.plan?.warnings ?? []).map((w, i) => <span key={`w${i}`} className="fx-down">{warningText(w)}</span>)}
       {armed?.note && <span className="muted">{armed.note}</span>}
-      {armed?.plan?.dry_run_only && <span className="muted">実口座の入口がまだ開いていないので、送れません（予行）。</span>}
+      {armed?.plan?.dry_run_only && <span className="muted">{t("fxw.dryOnly")}</span>}
       {armed && !armed.ask && !armed.got?.problem && !armed.problem && <span className="muted">{trade.accounts.length > 0 ? (trade.refusal ? `Service が断ったので（${trade.refusal}）` : "Service 側の注文の入口がまだ無いので") : trade.low.length > 0 ? `GMO の口座（${trade.low[0].name}）が段階1なので（口座の画面で段階2にすると送れます）` : "GMO の口座がまだ登録されていないので"}、送れません（予行）。</span>}
       {armed && ready && <span className="muted">もう一度「{label(armed.side)}」で送ります。反対のボタンか Esc で取り消します。</span>}
       {!armed && done && <span>{done}</span>}
@@ -613,12 +617,12 @@ export function FxOrderDesk({ trade, pair, pip, quote }: { trade: FxTrading; pai
   const stale = positions && Date.now() - positions.as_of > 60_000;
   return <>
     {stopped.map(p => <div key={p.plan_id} role="alert" className="fx-order-stopped">
-      <strong>{pairText(p.pair)} の注文が止まりました</strong>（{jstText(p.at)}・{ACTIONS[p.action] ?? p.action}）: {stoppedWords(p)}
+      <strong>{t("fxw.stopped.head", { pair: pairText(p.pair) })}</strong>{t("fxw.stopped.when", { at: jstText(p.at), action: actionText(p.action) })}{stoppedWords(p)}
       {/* The ledgers and the broker were not compared, and the broker holds what the ledgers do not explain: the person compares and says so (nothing is sent by the button). */}
       {p.stopped?.code === "LEDGER_BEHIND" && trade.account && <> <LedgerChecked account={trade.account} refresh={trade.refresh} /></>}
     </div>)}
     {noticed.map(p => <div key={`notice-${p.plan_id}`} role="alert" className="fx-order-stopped">
-      <strong>{pairText(p.pair)} の{ACTIONS[p.action] ?? p.action}は通りませんでした</strong>（{jstText(p.at)}）: {wordsOf(p.notice!, p.words_code)}
+      <strong>{t("fxw.notice.head", { pair: pairText(p.pair), action: actionText(p.action) })}</strong>{t("fxw.notice.when", { at: jstText(p.at) })}{wordsOf(p.notice!, p.words_code)}
     </div>)}
     {/* Its line is there before the positions are read (about 3 s): coming in then, it pushed the Strategy box down. */}
     {!trade.unavailable && trade.account && !positions && !trade.refusal && <details className="fx-order-desk" aria-busy="true">
@@ -668,16 +672,16 @@ export function FxOrderDesk({ trade, pair, pip, quote }: { trade: FxTrading; pai
 function Orders({ orders, trade }: { orders: FxOrders; trade: FxTrading }) {
   return <>
     <h4>今日の注文</h4>
-    {orders.plans.length === 0 ? <p className="muted">今日はまだ出していません。</p> : <ul className="fx-order-plans">
+    {orders.plans.length === 0 ? <p className="muted">{t("fxw.plan.none")}</p> : <ul className="fx-order-plans">
       {orders.plans.map(p => <li key={p.plan_id}>
-        <span>{jstText(p.at)} {pairText(p.pair)} {ACTIONS[p.action] ?? p.action}{p.by ? `・${byText(p.by)}` : ""}（{planWord(p)}）</span>
+        <span>{t("fxw.plan.head", { at: jstText(p.at), pair: pairText(p.pair), action: actionText(p.action), by: p.by ? t("fxw.plan.by", { by: byText(p.by) }) : "", word: planWord(p) })}</span>
         <ol>{p.steps.map(s => <li key={s.n} className="num">
-          {s.text ?? `${s.kind} ${sideText(s.side)} ${s.size ?? ""}`} — {STEP_STATES[s.state] ?? s.state}
-          {s.avg_price ? `・${s.avg_price}` : s.stop_price ? `・逆指値 ${s.stop_price}` : ""}
-          {s.ms?.press_to_fill !== undefined ? `・押してから約定まで ${s.ms.press_to_fill}ms` : ""}{s.slip_pips ? `・滑り ${s.slip_pips} pips` : ""}
-          {s.reason ? `（${s.reason}）` : ""}
+          {s.text ?? `${s.kind} ${sideText(s.side)} ${s.size ?? ""}`} — {stepState(s.state)}
+          {s.avg_price ? t("fxw.step.avg", { price: s.avg_price }) : s.stop_price ? t("fxw.step.stop", { price: s.stop_price }) : ""}
+          {s.ms?.press_to_fill !== undefined ? t("fxw.step.ms", { ms: s.ms.press_to_fill }) : ""}{s.slip_pips ? t("fxw.step.slip", { pips: s.slip_pips }) : ""}
+          {s.reason ? t("fxw.step.reason", { reason: s.reason }) : ""}
           {s.left_resting && s.client_id && (s.state === "PENDING" || s.state === "PARTIALLY_FILLED") && <>
-            <span className="muted">・約定せず、会社にかかったままです</span>
+            <span className="muted">{t("fxw.step.resting")}</span>
             <CancelResting trade={trade} pair={p.pair} clientId={s.client_id} />
           </>}
         </li>)}</ol>
@@ -707,17 +711,17 @@ function CancelResting({ trade, pair, clientId }: { trade: FxTrading; pair: stri
   const [sending, setSending] = useState(false);
   useEffect(() => {
     if (!plan) return;
-    const out = setTimeout(() => { setPlan(undefined); setNote("時間が経ったので取り消しをやめました。"); }, Math.max(0, plan.expires_at - Date.now()));
+    const out = setTimeout(() => { setPlan(undefined); setNote(t("fxw.cr.timeout")); }, Math.max(0, plan.expires_at - Date.now()));
     const esc = (e: KeyboardEvent) => { if (e.key === "Escape") setPlan(undefined); };
     window.addEventListener("keydown", esc);
     return () => { clearTimeout(out); window.removeEventListener("keydown", esc); };
   }, [plan]);
   if (!trade.account) return null;
   const first = () => {
-    setNote("確かめています…"); setAt(Date.now());
+    setNote(t("fxw.checking")); setAt(Date.now());
     fxOrdersApi.plan({ account: trade.account!, pair, action: "cancel", client_ids: [clientId] }).then(p => {
       const failed = p.checks.filter(c => !c.ok);
-      if (failed.length > 0 || p.dry_run_only) { setNote(failed.length > 0 ? failed.map(checkText).join("・") : "実口座の入口がまだ開いていないので、送れません（予行）。"); return; }
+      if (failed.length > 0 || p.dry_run_only) { setNote(failed.length > 0 ? failed.map(checkText).join("・") : t("fxw.dryOnly")); return; }
       setPlan(p); setNote("");
     }, e => setNote(refusalText(e)));
   };
@@ -727,15 +731,15 @@ function CancelResting({ trade, pair, clientId }: { trade: FxTrading; pair: stri
     try {
       // The Service stops instead of cancelling when the limit filled before the press (its stop would go with it): say why.
       const run = await fxOrdersApi.send(plan.plan_id, Date.now());
-      setPlan(undefined); setNote(run.state === "STOPPED" ? `取り消していません: ${stoppedWords(run)}` : "取り消しを送りました。"); trade.refresh();
+      setPlan(undefined); setNote(run.state === "STOPPED" ? t("fxw.cr.notCancelled", { why: stoppedWords(run) }) : t("fxw.cr.sent")); trade.refresh();
     }
-    catch (e) { setPlan(undefined); setNote(`送れませんでした: ${refusalText(e)}`); }
+    catch (e) { setPlan(undefined); setNote(t("fxw.failed", { why: refusalText(e) })); }
     finally { setSending(false); }
   };
   return <span className="fx-order-cancel">
     <button type="button" className={plan ? "fx-order-armed" : "secondary"} disabled={sending} onClick={() => plan ? void second() : first()}>
-      {sending ? "送っています…" : plan ? "取消を実行" : "取り消す"}</button>
-    {plan && <span className="muted">{plan.steps.map(x => x.text).join(" → ")}。もう一度押すと送ります（Esc でやめる）。</span>}
+      {sending ? t("fxw.label.sending") : plan ? t("fxw.cr.run") : t("fxw.cr.start")}</button>
+    {plan && <span className="muted">{t("fxw.cr.hint", { steps: plan.steps.map(x => x.text).join(" → ") })}</span>}
     {note && <span className="muted">{note}</span>}
   </span>;
 }
@@ -783,12 +787,12 @@ function FxOrderTicket({ trade, intent, pair, pip, quote }: { trade: FxTrading; 
     if (!ask) return;
     const stop = new AbortController();
     const wait = setTimeout(() => {
-      setPlanNote("並びを確かめています…");
+      setPlanNote(t("fxw.win.checking"));
       fxOrdersApi.plan(ask, stop.signal).then(p => { setPlan(p); setRefused(undefined); setPlanNote(""); }, e => {
         if (stop.signal.aborted) return;
         setPlan(undefined);
         if (e instanceof ApiError && e.code === "FX_ORDER_REFUSED") { setRefused((e.details as { checks?: FxOrderCheck[] })?.checks ?? []); setPlanNote(""); }
-        else if (noEntry(e)) setPlanNote("Service 側の注文の入口がまだ無いので、画面の見込みだけを出しています（送れません）。");
+        else if (noEntry(e)) setPlanNote(t("fxw.win.noEntry"));
         else setPlanNote(refusalText(e));
       });
     }, 400);
@@ -815,11 +819,11 @@ function FxOrderTicket({ trade, intent, pair, pip, quote }: { trade: FxTrading; 
       trade.refresh(); close();
     } catch (e) {
       const code = e instanceof ApiError ? e.code : undefined;
-      if (code === "FX_PLAN_BUSY") setNote("前の注文の並びがまだ途中なので送っていません。終わってから押してください。");
-      else if (code === "FX_PLAN_EXPIRED" || code === "FX_PLAN_STALE") { setNote(code === "FX_PLAN_STALE" ? "値が範囲を超えて動いたので送っていません。並びを確かめ直しました。もう一度確かめてから押してください。" : "確かめてから時間が経ったので送っていません。並びを確かめ直しました。"); setAgain(n => n + 1); }
-      else if (code === "FX_STAGE_LOWERED") { setNote("口座の注文の段階が下がったので、送っていません。段階を戻して、もう一度確かめてください。"); setPlan(undefined); }
+      if (code === "FX_PLAN_BUSY") setNote(t("fxw.win.busy"));
+      else if (code === "FX_PLAN_EXPIRED" || code === "FX_PLAN_STALE") { setNote(code === "FX_PLAN_STALE" ? t("fxw.win.stale") : t("fxw.win.expired")); setAgain(n => n + 1); }
+      else if (code === "FX_STAGE_LOWERED") { setNote(t("fxw.win.lowered")); setPlan(undefined); }
       else if (code === "FX_ORDER_REFUSED") { setRefused(((e as ApiError).details as { checks?: FxOrderCheck[] })?.checks ?? []); setPlan(undefined); }
-      else setNote(`送れませんでした: ${refusalText(e)}`);
+      else setNote(t("fxw.failed", { why: refusalText(e) }));
     } finally { setSending(false); }
   };
   const local = (intent.action === "open" || intent.action === "add") && !inputBad ? ticketOf({ side, size, boundPips, stopPips, takePips }, quote, pip) : undefined;
@@ -859,12 +863,12 @@ function FxOrderTicket({ trade, intent, pair, pip, quote }: { trade: FxTrading; 
     {warnings.map(c => <p key={c.name} className="fx-down">{c.warning}</p>)}
     {(plan?.warnings ?? []).map((w, i) => <p key={`w${i}`} className="fx-down">{warningText(w)}</p>)}
     {planNote && <p className="muted">{planNote}</p>}
-    {plan?.dry_run_only && <p className="muted">実口座の入口がまだ開いていないので、送れません（予行）。</p>}
-    {!ask && !inputBad && <p className="muted">予行です。{trade.accounts.length === 0 ? "GMO の口座がまだ登録されていないので、" : ""}送れません。</p>}
+    {plan?.dry_run_only && <p className="muted">{t("fxw.dryOnly")}</p>}
+    {!ask && !inputBad && <p className="muted">{t("fxw.win.dry", { noAccount: trade.accounts.length === 0 ? t("fxw.win.noAccount") : "" })}</p>}
     {note && <p role="status">{note}</p>}
     <div className="setup-actions">
-      <button className="secondary" onClick={close}>やめる</button>
-      <button disabled={!canSend} onClick={() => void send()}>{sending ? "送っています…" : "送る"}</button>
+      <button className="secondary" onClick={close}>{t("fxw.win.quit")}</button>
+      <button disabled={!canSend} onClick={() => void send()}>{sending ? t("fxw.label.sending") : t("fxw.win.send")}</button>
     </div>
   </Modal>;
 }
