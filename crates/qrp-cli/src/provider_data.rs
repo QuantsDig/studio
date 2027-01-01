@@ -10,6 +10,7 @@
 //! (`fetched_at`), the ingestion that brought it (`batch`), and the instant from which a
 //! decision may read it (`usable_from`).
 
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use qrp_data::{
@@ -220,6 +221,14 @@ pub struct Request<'a> {
     period_from: Option<&'a str>,
     period_to: Option<&'a str>,
     cursor: Option<&'a str>,
+    /// Ask the provider for what it says now, over the whole of what it has (or the period
+    /// given), and say how that differs from what is shown: nothing is stored, and the saved
+    /// progress stays.
+    check: bool,
+    /// A period read again by hand whose rows are read from now (as the rows of an ordinary
+    /// fetch are), not from their publication: what a question showed for an earlier instant
+    /// stays as it was.
+    from_now: bool,
 }
 
 impl<'a> Request<'a> {
@@ -238,8 +247,21 @@ impl<'a> Request<'a> {
             period_from: text("period_from", 40)?,
             period_to: text("period_to", 40)?,
             cursor: text("cursor", 4096)?,
+            check: body.get("check") == Some(&Value::Bool(true)),
+            from_now: body.get("from_now") == Some(&Value::Bool(true)),
         };
-        if request.cursor.is_some() && request.period_from.is_none() && request.period_to.is_none()
+        if request.from_now
+            && (request.check || (request.period_from.is_none() && request.period_to.is_none()))
+        {
+            return Err(invalid(
+                "from_now reads a period again (period_from or period_to) and is not a check"
+                    .to_owned(),
+            ));
+        }
+        if request.cursor.is_some()
+            && request.period_from.is_none()
+            && request.period_to.is_none()
+            && !request.check
         {
             return Err(invalid(
                 "cursor continues a period asked by hand: give period_from or period_to with it"
@@ -256,6 +278,10 @@ pub struct Resolved {
     pub declaration: Declaration,
     /// The period asked by hand; `None`: the fetch continues from where the last one came.
     span: Option<Span>,
+    /// A check (see [`Request::check`]): the rows are compared with what is shown, not stored.
+    check: bool,
+    /// A period read again whose rows are read from now (see [`Request::from_now`]).
+    from_now: bool,
 }
 
 /// The key of a dataset's progress and confirmation in the provider's saved state: the
@@ -292,7 +318,7 @@ pub fn resolve(provider: &str, spec: &Value, request: &Request<'_>) -> Result<Re
         bound("period_from", request.period_from)?,
         bound("period_to", request.period_to)?,
     );
-    let span = (from.is_some() || to.is_some()).then(|| Span {
+    let span = (from.is_some() || to.is_some() || request.check).then(|| Span {
         from,
         to,
         cursor: request.cursor.map(str::to_owned),
@@ -301,6 +327,8 @@ pub fn resolve(provider: &str, spec: &Value, request: &Request<'_>) -> Result<Re
         dataset,
         declaration,
         span,
+        check: request.check,
+        from_now: request.from_now,
     })
 }
 
@@ -460,7 +488,11 @@ pub fn fetch(
             .ok()
             .and_then(|view| view.declared(&declaration.relation()).map(|d| d.rows() > 0))
             .unwrap_or(false);
-    let ordinary = !resolved.by_hand() && (progress.caught_up || restarted);
+    let ordinary = if resolved.by_hand() {
+        resolved.from_now
+    } else {
+        progress.caught_up || restarted
+    };
     let mut cursor = match &resolved.span {
         Some(span) => span.cursor.clone(),
         None => progress.cursor.clone(),
@@ -481,6 +513,7 @@ pub fn fetch(
         from.as_ref().map(|(_, at)| *at),
         to.as_ref().map(|(_, at)| *at),
     );
+    let started_from_cursor = cursor.is_some();
     let started = Instant::now();
     let mut observations: Vec<Observation> = Vec::new();
     let (mut calls, mut complete) = (0, false);
@@ -514,6 +547,44 @@ pub fn fetch(
             complete = true;
             break;
         }
+    }
+    // What was asked, said in the answer so that a reader sees how far back this call looked.
+    let asked_json = json!({
+        "from": from.as_ref().map(|(text, _)| text),
+        "to": to.as_ref().map(|(text, _)| text),
+        "from_cursor": started_from_cursor,
+    });
+    if resolved.check {
+        let view = plane
+            .open_view()
+            .map_err(|e| Failure::Data(e.to_string()))?;
+        let received = observations.len();
+        let unstamped = observations
+            .iter()
+            .filter(|observation| observation.published_at.is_none())
+            .count();
+        let found = compare_with_shown(&view, declaration, observations, fetched_at);
+        return Ok(Batch {
+            progress: None,
+            answer: json!({
+                "relation": declaration.relation(),
+                "check": true, "asked": asked_json,
+                "calls": calls, "received": received, "rows": 0, "same": 0, "held": 0,
+                "unstamped": unstamped,
+                "checked": found.checked, "agree": found.agree,
+                "differ": found.differ, "missing": found.missing,
+                "examples": found.examples,
+                "differ_span": found.span.map(|(first, last)| json!({
+                    "from": period_text(declaration, first),
+                    // `period_to` is exclusive (provider.md 4.8): the day after the last period. A series
+                    // of instants has no next instant to name, so none is given.
+                    "to": (declaration.period == PeriodKind::Date).then(|| period_text(declaration, last + 1)),
+                    "last": period_text(declaration, last),
+                })),
+                "ordinary": false, "view": Value::Null, "done": complete,
+                "next_cursor": if complete { Value::Null } else { json!(cursor) },
+            }),
+        });
     }
     let received = observations.len();
     let unstamped = observations
@@ -557,7 +628,7 @@ pub fn fetch(
             caught_up: progress.caught_up || complete,
         }),
         answer: json!({
-            "relation": declaration.relation(),
+            "relation": declaration.relation(), "asked": asked_json,
             "calls": calls, "received": received, "rows": added, "same": same,
             // Rows without the source's publication: held (not read) when they are the past.
             "unstamped": unstamped,
@@ -569,10 +640,116 @@ pub fn fetch(
     })
 }
 
+/// What a check found: of the (entity, period) the provider told, how many are shown as it tells
+/// them now, how many are shown another way, and how many are shown nothing.
+#[derive(Default)]
+struct Found {
+    checked: u64,
+    agree: u64,
+    differ: u64,
+    missing: u64,
+    examples: Vec<Value>,
+    /// The first and the last period that is shown another way or not at all (any of them, not only the
+    /// examples): what a reader asks to read again.
+    span: Option<(i64, i64)>,
+}
+
+/// How many examples a check names.
+const EXAMPLES: usize = 5;
+
+/// The state a row tells (the end of its period, its values), widened to `width` fields.
+type State = (Option<i64>, Vec<Option<FieldValue>>);
+
+/// What is shown now of `entity` in `period`: the row read last by `now` (the later of two from the
+/// same instant is the later received), as the questions read it. `None` when no row is read by then.
+fn shown_state(
+    stored: &qrp_data::Declared<'_>,
+    stored_width: usize,
+    width: usize,
+    entity: &str,
+    period: i64,
+    now: i64,
+) -> Option<State> {
+    let mut best: Option<((i64, u64, i64), State)> = None;
+    for chunk in stored.entity(entity) {
+        for i in 0..chunk.len() {
+            let Some(from) = chunk.usable_from(i).filter(|from| *from <= now) else {
+                continue;
+            };
+            if chunk.period(i) != period {
+                continue;
+            }
+            let order = (from, chunk.batch(i), chunk.fetched_at(i));
+            if best.as_ref().is_none_or(|(at, _)| order >= *at) {
+                let fields = (0..width)
+                    .map(|field| {
+                        if field < stored_width {
+                            chunk.value(field, i)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                best = Some((order, (chunk.period_end(i), fields)));
+            }
+        }
+    }
+    best.map(|(_, state)| state)
+}
+
+/// Compares what the provider says now with what is shown, key by key. Of each (entity, period)
+/// the last row told counts (what an ordinary intake would end up showing). Nothing is stored.
+fn compare_with_shown(
+    view: &View,
+    declaration: &Declaration,
+    observations: Vec<Observation>,
+    now: i64,
+) -> Found {
+    let mut told: BTreeMap<(String, i64), DeclaredRow> = BTreeMap::new();
+    for observation in observations {
+        let row = row(observation, true, now, 0);
+        told.insert((row.entity.clone(), row.period), row);
+    }
+    let stored = view.declared(&declaration.relation());
+    let stored_width = stored.as_ref().map_or(0, |s| s.declaration().fields.len());
+    let mut found = Found::default();
+    for ((entity, period), row) in &told {
+        found.checked += 1;
+        let shown = stored.as_ref().and_then(|stored| {
+            shown_state(stored, stored_width, row.fields.len(), entity, *period, now)
+        });
+        let kind = match shown {
+            None => {
+                found.missing += 1;
+                "missing"
+            }
+            Some(state) if state == (row.period_end, row.fields.clone()) => {
+                found.agree += 1;
+                continue;
+            }
+            Some(_) => {
+                found.differ += 1;
+                "differ"
+            }
+        };
+        found.span = Some(found.span.map_or((*period, *period), |(first, last)| {
+            (first.min(*period), last.max(*period))
+        }));
+        if found.examples.len() < EXAMPLES {
+            found.examples.push(json!({
+                "entity": entity, "period": period_text(declaration, *period), "kind": kind,
+            }));
+        }
+    }
+    found
+}
+
 #[cfg(test)]
 mod chain_test;
 #[cfg(test)]
 mod csv_compare_test;
+#[cfg(test)]
+mod csv_silent_zero_base_test;
 #[cfg(test)]
 mod daily_bars_test;
 #[cfg(test)]

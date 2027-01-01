@@ -140,6 +140,13 @@ QuantsDig（Service）  ⇄  プロバイダー（あなたのプログラム）
      & "$env:LOCALAPPDATA\Quants Dig Studio\dist\quantsdig.exe" provider data my-provider my-dataset
      & "$env:LOCALAPPDATA\Quants Dig Studio\dist\quantsdig.exe" provider data my-provider my-dataset --yes
      ```
+   - **ファイルの前の期間の値を直した時**: 続きの印(`next_cursor`)を返さない提供元(ファイルを読んで返す見本など)は、ふだんの取り込み(3行目)で、前に取った最後の期から先だけを頼まれるので、それより前の期の値を直しても読み直されません。取り込みの答えの「足した行 0」は、直していないのか、前の期を聞いていないのか、これだけでは分かりません(答えの「確かめた範囲: ○○ 以降だけ」が、聞いた所の始まりです)。確かめて読み直すには、次の順に打ちます。
+     ```
+     quantsdig provider data my-provider my-dataset --check --yes --period-from 2026-03-03 --period-to 2026-03-04
+     quantsdig provider data my-provider my-dataset --yes --from-now --period-from 2026-03-03 --period-to 2026-03-04
+     ```
+     `my-provider` と `my-dataset` は自分の取り込み元の名前と dataset の id に、日付は直した期間(`--period-to` は、その期を含まないので、最後の期の次の日)に替えます。**Windows のアプリ版では、上の Windows の項のとおり、`quantsdig` をフルパスに替えて打ちます**。
+     1行目は照合です。提供元に聞いて、今の値と取り込み済みの値を鍵ごとに突き合わせ、「同じ・値が違う・手元に無い」の数と例を出します。**何も保存せず、取り込みの進み具合も動かしません**。期間を付けると、その期間だけ読みます。**付けないと全範囲を読み**、約2000行ごとに要求1回で、目安は10万行で約1分、20万行で約2分10秒です(合成の値で測った数。提供元の速さで変わります)。違いがあると、答えの最後に、読み直す期間(`--period-to` はその期を含まないので、最後の期の次の日)を入れた2行目の形が出ます。2行目の `--from-now` を付けると、読み直した値は取り込みの時刻から読まれるので、**過去の時点の答えは変わりません**。付けない読み直しは、値が公表時刻から読まれるので、その期間の過去の時点の答えが変わります。読み直したあと、もう一度1行目を打つと「値が違う 0・手元に無い 0」になります。提供元で消した行は、この照合では見つかりません(取り込み済みの値として残ります)。
    - 毎日自動で取り込むなら、QuantsDig のホームの `provider-data-follow` というファイルに、`<名前> <dataset の id>` を1行ずつ書きます。最初の取り込みを手で最後まで流したあとの分だけ、自動で取ります（規格 [data.md](../spec/data.md) 4.23）。
    - **読む先は QQL です**: `{"kind": "series_catalog"}` で名前と欄を見て、`{"kind": "series_rows", "relation": "<取り込み先>", "entity": "<鍵>", "as_of": "<日付>"}` で、その時点で読めた行を見ます（MCP の `qql_run`、HTTP の `POST /api/qql/run`。書き方は取説 `docs/handbook/08-qql.md` の「足したデータの目録と行を見る」）。Strategy の式からは `import alt` で読みます（配る版では塞いであります）。
    - 1回の `data.read` の返事は、30 秒で時間切れになります。大きなファイルや遅い API は、途中で区切って `next_cursor` で続きを返してください（規格 provider.md 4.8）。
