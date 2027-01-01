@@ -4971,6 +4971,10 @@ pub(crate) fn look(desks: &[Looked<'_>], live: &crate::fx_live::FxLive) {
         guard_terms(data_root, hub, live, tell);
     }
     if !RUNNING.load(Ordering::SeqCst) {
+        // No plan is open, so nothing reads the ledgers: that one of them cannot be read is found by a light look now and then.
+        if probe_ledgers(desks) {
+            wake();
+        }
         return;
     }
     let wakes = WAKES.load(Ordering::SeqCst);
@@ -4986,6 +4990,97 @@ pub(crate) fn look(desks: &[Looked<'_>], live: &crate::fx_live::FxLive) {
             RUNNING.store(false, Ordering::SeqCst);
         }
     }
+}
+
+/// How often the ledgers are read while the worker has nothing to look at (no plan open), so that one that cannot be read is
+/// found, and is told of after [`LEDGER_UNREAD_TELLS_MS`] as when a plan is open. The read of an unchanged ledger is one look
+/// at the size of each month's file (the lines are kept).
+const LEDGER_PROBE_EVERY_MS: i64 = 30_000;
+
+/// When the ledgers are next read by [`probe_ledgers`] (UTC ms).
+static LEDGER_PROBE_AT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+/// A light look, at most every [`LEDGER_PROBE_EVERY_MS`], at the ledgers of the accounts that have one while no plan is open: it
+/// says of each what a look of the worker says ([`ledger_look`]: the state, and the notice once after two minutes). Whether any
+/// is unreadable for now (so that the worker goes on looking at each second, as it does with a plan open).
+fn probe_ledgers(desks: &[Looked<'_>]) -> bool {
+    let now = crate::clock::now_millis() as i64;
+    if now < LEDGER_PROBE_AT.load(Ordering::SeqCst) {
+        return false;
+    }
+    LEDGER_PROBE_AT.store(now + LEDGER_PROBE_EVERY_MS, Ordering::SeqCst);
+    let mut open = false;
+    for (data_root, _, tell) in desks {
+        let Ok(accounts) = qrp_strategy::live::AccountStore::new(data_root).list() else {
+            continue;
+        };
+        for account in accounts {
+            let qrp_strategy::live::Account::Bound(account) = account else {
+                continue;
+            };
+            open |= probe_account(data_root, &account, now, *tell, &|line| {
+                crate::fx_view::fx_log(data_root, line)
+            });
+        }
+    }
+    open
+}
+
+/// One account of [`probe_ledgers`]: the manual ledger is read (an account with no ledger and no mark has nothing to read).
+fn probe_account(
+    data_root: &Path,
+    account: &BoundAccount,
+    now: i64,
+    tell: &dyn Fn(&str, &str),
+    write: &dyn Fn(Value),
+) -> bool {
+    let ledger = Ledger::new(data_root, &account.account_id);
+    if !ledger.dir.is_dir() && !made(&ledger.dir).unwrap_or(true) {
+        return false;
+    }
+    Found::start();
+    let read = ledger.lines();
+    let key = format!("manual/{}/{}", data_root.display(), account.account_id);
+    let (lines, open) = ledger_look(&key, Found::of(&read, &ledger.dir), now);
+    for line in lines {
+        if line["event"] == "fx_ledger_unreadable_long" {
+            tell(auto::LEDGER_UNREAD_SUBJECT, auto::LEDGER_UNREAD_TEXT);
+        }
+        if line["event"] == "fx_ledger_missing_long" {
+            tell(auto::LEDGER_MISSING_SUBJECT, auto::LEDGER_MISSING_TEXT);
+        }
+        write(line);
+    }
+    open
+}
+
+/// For the tests: the manual worker is put to sleep (no plan open, the light look due at once), whether it is awake, and the state
+/// of the ledgers of an account as the list answers.
+#[cfg(test)]
+pub(crate) fn sleep_for_test() {
+    RUNNING.store(false, Ordering::SeqCst);
+    LEDGER_PROBE_AT.store(0, Ordering::SeqCst);
+    GUARD_LOOK_AT.store(i64::MAX, Ordering::SeqCst);
+}
+
+/// The worker's state as a start leaves it (awake, the guards' terms due).
+#[cfg(test)]
+pub(crate) fn reset_look_for_test() {
+    RUNNING.store(true, Ordering::SeqCst);
+    GUARD_LOOK_AT.store(0, Ordering::SeqCst);
+}
+
+#[cfg(test)]
+pub(crate) fn awake_for_test() -> bool {
+    RUNNING.load(Ordering::SeqCst)
+}
+
+#[cfg(test)]
+pub(crate) fn ledger_states_for_test(data_root: &Path, account: &str) -> Value {
+    let Ok(account) = crate::accounts::bound(data_root, account) else {
+        panic!("no such account")
+    };
+    serde_json::from_slice(&ledger_states(data_root, &account).body).unwrap()
 }
 
 /// The look at one data root; whether it is to be looked at again.
