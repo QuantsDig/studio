@@ -1,5 +1,6 @@
 import { jaFx } from "./ja.fx";
 import { jaOrder } from "./ja.order";
+import { jaLedger } from "./ja.ledger";
 
 /**
  * The screen's words, in Japanese: the source of the words (docs/i18n/README.md). One flat object, `key → text`; a key is `place.meaning`
@@ -3211,6 +3212,7 @@ export const ja = {
   // 為替・暗号資産の画面の続き(ja.fx.ts: 辞書を領域ごとのファイルに分け、同じ末尾への追記でぶつからないようにする)
   ...jaFx,
   ...jaOrder,
+  ...jaLedger,
   "ind.sma.help": "終値の単純移動平均。",
   "ind.sma2.name": "SMA（2本目）",
   "ind.sma2.help": "2本目の単純移動平均（長短の交差を見るとき）。",
@@ -3343,6 +3345,9 @@ export const ja = {
   "fxam.makeAuto": "自動にする",
   "fxam.makeAutoAria": "{name} を自動にする",
   "fxam.taken": "印を外しました。",
+  "fxam.unmarkStopped": "再開の後も、印は外れたままです。この口座の全自動の記録が見つからない（または読めない）間は、決済も出ません。取引先の画面で、建玉と注文を確かめてください。",
+  "fxam.unmarkStoppedBefore": "印を外すと、その印は、記録を作り直して再開した後も外れたままです。この口座の全自動の記録が見つからない（または読めない）間は、印を外しても決済は出ません。取引先の画面で、建玉と注文を確かめてください。",
+  "fxam.unmarkUnknown": "全自動の記録の状態は、まだ確かめられていません。記録が見つからない・読めない間は、上の決済は出ません。",
   "fxam.title": "{name} を自動にする",
   "fxam.intro": "{name}（{id} 版{version}）の合図から、選んだ口座に注文を送ります。印を外すと新しい建てが止まります。持っている建玉は、合図が手じまいを言えば決済します。",
   "fxam.madeUp": "合成（作りものの約定）: 架空のペアの模擬の口座に送ります。本物の取引先には届かず、QuantsDig を起動し直すと建玉は消えます。",

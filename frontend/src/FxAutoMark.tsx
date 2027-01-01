@@ -5,6 +5,7 @@ import { useEffect, useRef, useState } from "react";
 import Modal from "./Modal";
 import { accountApi, fxViewApi, isBound, madeUpAccount, qqlApi, type FxAuto, type FxWatched, type FxWatchRow } from "./api";
 import { MADE_UP_PAIR, assetOfPair } from "./fxViewLogic";
+import { useAutoLedger } from "./FxLedger";
 import { t, useLang, plural } from "./i18n";
 import { num } from "./i18n/fmt";
 
@@ -14,7 +15,9 @@ export function onThisMachine(host = typeof location === "undefined" ? "" : loca
 }
 
 /** What taking a mark off does and does not do: said while a binding is marked and again once its mark is off. */
-export const unmarkFacts = (): string => t("fxam.unmarkFacts");
+export const unmarkFacts = (ledger: "ok" | "stopped" | "unknown" = "ok", before = false): string =>
+  ledger === "stopped" ? (before ? t("fxam.unmarkStoppedBefore") : t("fxam.unmarkStopped"))
+  : ledger === "unknown" ? `${t("fxam.unmarkFacts")}${t("fxam.unmarkUnknown")}` : t("fxam.unmarkFacts");
 
 /** The mark in a few words for the table: the account, the size of each entry and how far the limit crosses (as saved, not changed), and the guard stop when set. */
 export function autoText(a: FxAuto, accountName?: string): string {
@@ -101,9 +104,12 @@ export function AutoCell({ pair, binding, name, busy, done, failed }: {
   const [taken, setTaken] = useState(false);
   useLang();
   const auto = binding.auto ?? undefined;
+  // The account the mark was for, kept after it is off: what is said of the ledger is about that account.
+  const [wasFor, setWasFor] = useState<string>();
+  const ledger = useAutoLedger(auto ? [auto.account] : wasFor ? [wasFor] : []);
   const off = async () => {
     setSending(true);
-    try { done(await fxViewApi.mark(pair, binding.strategy.id, null)); setTaken(true); } catch (e) { failed(e instanceof Error ? e.message : String(e)); }
+    try { setWasFor(auto?.account); done(await fxViewApi.mark(pair, binding.strategy.id, null)); setTaken(true); } catch (e) { failed(e instanceof Error ? e.message : String(e)); }
     setSending(false);
   };
   return <>
@@ -111,7 +117,7 @@ export function AutoCell({ pair, binding, name, busy, done, failed }: {
     {auto
       ? <button type="button" className="link-button" disabled={busy || sending} aria-label={t("fxam.takeOffAria", { name })} onClick={off}>{t("fxam.takeOff")}</button>
       : <button ref={opener} type="button" className="link-button" disabled={busy || sending} aria-label={t("fxam.makeAutoAria", { name })} onClick={() => setOpen(true)}>{t("fxam.makeAuto")}</button>}
-    {taken && !auto && <small className="muted" role="status">{t("fxam.taken")}{unmarkFacts()}</small>}
+    {taken && !auto && <small className="muted" role="status">{t("fxam.taken")}{unmarkFacts(ledger)}</small>}
     {open && <MarkDialog pair={pair} binding={binding} name={name} opener={opener.current} close={() => setOpen(false)}
       done={w => { setOpen(false); setTaken(false); done(w); }} />}
   </>;

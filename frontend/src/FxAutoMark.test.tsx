@@ -1,6 +1,7 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { afterEach, expect, test, vi } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
 import { AutoCell, autoText, unmarkFacts } from "./FxAutoMark";
+import { LedgerContext } from "./FxLedger";
 import { setLang } from "./i18n";
 import { rawKeysIn } from "./i18n/rawKeys";
 import { accountApi, fxViewApi, qqlApi, setupApi, type FxWatchRow } from "./api";
@@ -139,4 +140,46 @@ test("the dialog of a new mark reads in English: the terms, the fields, the stop
 test("says in English too that taking the mark off stops following an entry order with no known result", () => {
   setLang("en");
   expect(unmarkFacts()).toContain("If an entry order has no known result, taking the mark off makes QuantsDig stop following it. Before putting the mark back, check at the broker whether a position was opened.");
+});
+
+describe("what taking a mark off says while the ledger of the automatic orders cannot be found or read", () => {
+  const stoppedFact = { account: "a1", name: "GMO", kind: "auto" as const, state: "MISSING" as const, since: null, checkedAt: 1, months: [] };
+  const done = vi.fn();
+  const cell = (auto: FxWatchRow["auto"], ctx: { facts: typeof stoppedFact[]; read: (a: string) => boolean }) =>
+    <LedgerContext.Provider value={ctx}><AutoCell pair="USD_JPY" binding={row(auto)} name="EMA cross" busy={false} done={done} failed={() => {}} /></LedgerContext.Provider>;
+  const press = async (ctx: Parameters<typeof cell>[1]) => {
+    vi.spyOn(fxViewApi, "mark").mockResolvedValue({ pairs: {} });
+    const shown = render(cell(mark, ctx));
+    fireEvent.click(screen.getByRole("button", { name: /EMA cross/ }));
+    await waitFor(() => expect(done).toHaveBeenCalled());
+    shown.rerender(cell(null, ctx));
+    return (await screen.findByRole("status")).textContent ?? "";
+  };
+  test("says the mark stays off, that no close is sent, and to check the broker; and does not say the usual (a close by the signal, no longer following an entry)", async () => {
+    const said = await press({ facts: [stoppedFact], read: () => true });
+    expect(said).toContain("印を外しました。再開の後も、印は外れたままです。");
+    expect(said).toContain("決済も出ません。取引先の画面で、建玉と注文を確かめてください。");
+    expect(said).not.toContain("合図が手じまいを言ったときに決済します");
+    expect(said).not.toContain("結果を追うのをやめます");
+  });
+  test("the same in English", async () => {
+    setLang("en");
+    const said = await press({ facts: [stoppedFact], read: () => true });
+    expect(said).toContain("It stays off after the ledger is recreated");
+    expect(said).toContain("no close is sent either");
+    expect(said).not.toContain("they are settled when the signal says to close");
+    expect(said).not.toContain("stop following it");
+  });
+  test("says the usual when the ledger is fine, and the usual with a word that it was not checked yet when it was not read", async () => {
+    expect(await press({ facts: [], read: () => true })).toContain("合図が手じまいを言ったときに決済します");
+    cleanup();
+    const unread = await press({ facts: [], read: () => false });
+    expect(unread).toContain("合図が手じまいを言ったときに決済します");
+    expect(unread).toContain("全自動の記録の状態は、まだ確かめられていません。記録が見つからない・読めない間は、上の決済は出ません。");
+  });
+  test("the note said before the mark is taken off (unmarkFacts as the marked bindings say it) says the same for a stopped ledger", () => {
+    expect(unmarkFacts("stopped", true)).toContain("印を外しても決済は出ません");
+    setLang("en");
+    expect(unmarkFacts("stopped", true)).toContain("no close is sent even with the mark off");
+  });
 });

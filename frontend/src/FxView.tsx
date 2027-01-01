@@ -17,6 +17,7 @@ import { useLives } from "./fxStream";
 import { holdOverscroll, releaseOverscroll } from "./chartWindow";
 import { LabelRoom } from "./chartLabels";
 import { AutoCell, unmarkFacts } from "./FxAutoMark";
+import { LedgerBand, LedgerContext, useAutoLedger, useLedgerFacts } from "./FxLedger";
 import { ExitRow, ExitUnsettledContext, UnsettledBand, UnsettledContext, UnsettledRow, exitsFor, unsettledFor, useExitUnsettledList, useUnsettledFacts, useUnsettledList } from "./FxUnsettled";
 import { useScreenHandle } from "./screenBridge";
 import { offerFxTrading } from "./fxAiSeat";
@@ -259,7 +260,8 @@ export default function FxView() {
   const lostNote = liveState.lost ? <p role="status" className="muted fx-view-note">{t("fxv.lost")}</p> : null;
   // Entries whose result is not known, for the accounts the bindings order for: said over the screen and in the row of the binding.
   const unsettled = useUnsettledFacts(watch);
-  return <UnsettledContext.Provider value={unsettled.entries}><ExitUnsettledContext.Provider value={unsettled.exits}><section className="fx-view">
+  const ledger = useLedgerFacts(watch, publicDemo);
+  return <UnsettledContext.Provider value={unsettled.entries}><ExitUnsettledContext.Provider value={unsettled.exits}><LedgerContext.Provider value={ledger.context}><section className="fx-view">
     {/* The title, its line and the layout on one row, so the chart starts higher. */}
     <div className="fx-view-head">
       <h1>{t("fxv.title")}</h1>
@@ -271,6 +273,7 @@ export default function FxView() {
       </div>}
     </div>
     <UnsettledBand pairText={pairText} />
+    <LedgerBand facts={ledger.facts} refresh={ledger.refresh} />
     {error && <p role="alert">{error}</p>}
     {!rows && !error && <p className="muted">{t("fxv.loading")}</p>}
     {making && <p role="status" className="fx-view-none">{t("fxv.making")}</p>}
@@ -306,7 +309,7 @@ export default function FxView() {
         {lostNote}
       </div>
     </div>}
-  </section></ExitUnsettledContext.Provider></UnsettledContext.Provider>;
+  </section></LedgerContext.Provider></ExitUnsettledContext.Provider></UnsettledContext.Provider>;
 }
 
 type Timing = { server: number; total: number; bars: number; draw?: number; /** Bars drawn (not read). */ shown?: number; /** Working out the lines laid over (ms). */ calc?: number };
@@ -1808,7 +1811,7 @@ export function callWord(c: FxCall): string {
 }
 
 /** Why the signals, unbinding and the version of a marked binding cannot be changed (the Service refuses them, 409 FX_AUTO_MARKED). */
-const markedNote = () => t("fxs.marked", { facts: unmarkFacts() });
+const markedNote = (ledger: "ok" | "stopped" | "unknown" = "ok") => t("fxs.marked", { facts: unmarkFacts(ledger, true) });
 
 /** The most Strategies the Service binds to one pair. */
 const MAX_BOUND = 4;
@@ -1823,6 +1826,8 @@ function SignalPanel({ pair, chosen, bindings, names, busy, bind, show, marked, 
   marked: (w: FxWatched) => void; failed: (message: string) => void;
 }) {
   useLang();
+  // The ledger of the automatic orders of the accounts the marks are for: what taking a mark off does is said by it.
+  const ledgerOf = useAutoLedger([...new Set(bindings.flatMap(b => b.auto ? [b.auto.account] : []))]);
   const mine = chosen ? bindings.find(b => b.strategy.id === chosen.strategy_id) : undefined;
   const held = heldSides(bindings);
   const both = held.some(h => h.side === "long") && held.some(h => h.side === "short");
@@ -1836,16 +1841,16 @@ function SignalPanel({ pair, chosen, bindings, names, busy, bind, show, marked, 
       <thead><tr><th>{t("fxs.th.strategy")}</th><th>{t("fxs.th.signal")}</th><th>{t("fxs.th.last")}</th><th>{t("fxs.th.orders")}</th><th></th></tr></thead>
       <tbody>{bindings.map(b => { const open = unsettledFor(unsettled, pair, b.strategy.id); return <Fragment key={b.strategy.id}><tr aria-current={b === mine ? "true" : undefined}>
         <td>{t("fxs.nameVersion", { name: nameOf(names, b.strategy.id), id: b.strategy.id, version: b.strategy.version })}</td>
-        <td><button type="button" className={b.signal ? undefined : "secondary"} aria-pressed={b.signal} aria-label={t("fxs.signal.aria", { name: nameOf(names, b.strategy.id) })} disabled={busy || Boolean(b.auto)} title={b.auto ? markedNote() : undefined} onClick={() => bind(b.strategy.id, b.strategy.version, !b.signal)}>{b.signal ? t("fxs.on") : t("fxs.off")}</button></td>
+        <td><button type="button" className={b.signal ? undefined : "secondary"} aria-pressed={b.signal} aria-label={t("fxs.signal.aria", { name: nameOf(names, b.strategy.id) })} disabled={busy || Boolean(b.auto)} title={b.auto ? markedNote(ledgerOf) : undefined} onClick={() => bind(b.strategy.id, b.strategy.version, !b.signal)}>{b.signal ? t("fxs.on") : t("fxs.off")}</button></td>
         <td className="num">{b.error ? t("fxs.stopped") : watchText([b])}</td>
         <td className="fx-signal-acts">{publicDemo ? <span className="muted">{t("fxs.demo.none")}</span> : <AutoCell pair={pair} binding={b} name={nameOf(names, b.strategy.id)} busy={busy} done={marked} failed={failed} />}</td>
         <td className="fx-signal-acts">
           {b !== mine && <button type="button" className="link-button" onClick={() => show(b.strategy.id)}>{t("fxs.show")}</button>}
-          <button type="button" className="link-button" aria-label={t("fxs.unbind.aria", { name: nameOf(names, b.strategy.id) })} disabled={busy || Boolean(b.auto)} title={b.auto ? markedNote() : undefined} onClick={() => bind(b.strategy.id, null, false)}>{t("fxs.unbind")}</button>
+          <button type="button" className="link-button" aria-label={t("fxs.unbind.aria", { name: nameOf(names, b.strategy.id) })} disabled={busy || Boolean(b.auto)} title={b.auto ? markedNote(ledgerOf) : undefined} onClick={() => bind(b.strategy.id, null, false)}>{t("fxs.unbind")}</button>
         </td>
       </tr>{open && <UnsettledRow unsettled={open} columns={5} />}<ExitRow exits={exitsFor(exits, pair, b.strategy.id)} columns={5} /></Fragment>; })}</tbody>
     </table></div>}
-    {bindings.some(b => b.auto) && <p className="muted fx-view-note">{markedNote()}</p>}
+    {bindings.some(b => b.auto) && <p className="muted fx-view-note">{markedNote(ledgerOf)}</p>}
     {both && <p className="muted fx-view-note" role="status">
       {t("fxs.both", { held: held.map(h => t(h.side === "long" ? keyOf("fxs.held.long") : keyOf("fxs.held.short"), { id: h.id })).join(t("fxv.join")) })}
     </p>}
@@ -1857,7 +1862,7 @@ function SignalPanel({ pair, chosen, bindings, names, busy, bind, show, marked, 
     {chosen && mine && <>
       <div className="fx-signal-row">
         <span>{t("fxs.mine", { name: chosen.name, version: mine.strategy.version })}</span>
-        {mine.strategy.version !== chosen.version && <button type="button" disabled={busy || Boolean(mine.auto)} title={mine.auto ? markedNote() : undefined} onClick={() => bind(chosen.strategy_id, chosen.version, mine.signal)}>{t("fxs.switch", { version: chosen.version })}</button>}
+        {mine.strategy.version !== chosen.version && <button type="button" disabled={busy || Boolean(mine.auto)} title={mine.auto ? markedNote(ledgerOf) : undefined} onClick={() => bind(chosen.strategy_id, chosen.version, mine.signal)}>{t("fxs.switch", { version: chosen.version })}</button>}
       </div>
       <p className="muted fx-view-note">{mine.signal && mine.since !== null
         ? t("fxs.since", { at: jstText(mine.since) })

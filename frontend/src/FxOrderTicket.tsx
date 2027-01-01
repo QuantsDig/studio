@@ -2,6 +2,7 @@ import { SHORT_NAME } from "./brand";
 import { t } from "./i18n";
 import { DEFAULT_SIZE, SPECS, fieldProblem, problemOf, settingsProblems, sizeRuleOf, textOf, type NumKey, type SizeRule } from "./fxOrderInput";
 import { Term } from "./Term";
+import { refusalText } from "./FxLedger";
 import { Link } from "./nav";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import Modal from "./Modal";
@@ -411,7 +412,7 @@ export default function FxOrderButtons({ trade, quote, pair, pip, bars, settings
       if (seq.current !== n) return;
       if (e instanceof ApiError && e.code === "FX_ORDER_REFUSED") setArmed(a => a && { ...a, refused: (e.details as { checks?: FxOrderCheck[] })?.checks ?? [], note: undefined });
       else if (noEntry(e)) setArmed(a => a && { ...a, ask: undefined, note: undefined });
-      else setArmed(a => a && { ...a, note: e instanceof Error ? e.message : String(e) });
+      else setArmed(a => a && { ...a, note: refusalText(e) });
     });
   };
   const failed = armed ? (armed.refused ?? armed.plan?.checks ?? []).filter(c => !c.ok) : [];
@@ -430,7 +431,7 @@ export default function FxOrderButtons({ trade, quote, pair, pip, bars, settings
       else if (code === "FX_PLAN_STALE") disarm("値が範囲を超えて動いたので送っていません。もう一度押してください。");
       else if (code === "FX_PLAN_EXPIRED") disarm("時間が経ったので送っていません。もう一度押してください。");
       else if (code === "FX_ORDER_REFUSED") setArmed(a => a && { ...a, plan: undefined, refused: ((e as ApiError).details as { checks?: FxOrderCheck[] })?.checks ?? [] });
-      else disarm(`送れませんでした: ${e instanceof Error ? e.message : String(e)}`);
+      else disarm(`送れませんでした: ${refusalText(e)}`);
     } finally { setSending(false); }
   };
   const press = (side: OrderSide) => {
@@ -688,7 +689,7 @@ function CancelResting({ trade, pair, clientId }: { trade: FxTrading; pair: stri
       const failed = p.checks.filter(c => !c.ok);
       if (failed.length > 0 || p.dry_run_only) { setNote(failed.length > 0 ? failed.map(checkText).join("・") : "実口座の入口がまだ開いていないので、送れません（予行）。"); return; }
       setPlan(p); setNote("");
-    }, e => setNote(e instanceof Error ? e.message : String(e)));
+    }, e => setNote(refusalText(e)));
   };
   const second = async () => {
     if (!plan || Date.now() - at < ARM_GAP) return;
@@ -698,7 +699,7 @@ function CancelResting({ trade, pair, clientId }: { trade: FxTrading; pair: stri
       const run = await fxOrdersApi.send(plan.plan_id, Date.now());
       setPlan(undefined); setNote(run.state === "STOPPED" ? `取り消していません: ${run.stopped?.message != null ? wordsOf(run.stopped.message, run.words_code) : run.stopped?.code ?? ""}` : "取り消しを送りました。"); trade.refresh();
     }
-    catch (e) { setPlan(undefined); setNote(`送れませんでした: ${e instanceof Error ? e.message : String(e)}`); }
+    catch (e) { setPlan(undefined); setNote(`送れませんでした: ${refusalText(e)}`); }
     finally { setSending(false); }
   };
   return <span className="fx-order-cancel">
@@ -758,7 +759,7 @@ function FxOrderTicket({ trade, intent, pair, pip, quote }: { trade: FxTrading; 
         setPlan(undefined);
         if (e instanceof ApiError && e.code === "FX_ORDER_REFUSED") { setRefused((e.details as { checks?: FxOrderCheck[] })?.checks ?? []); setPlanNote(""); }
         else if (noEntry(e)) setPlanNote("Service 側の注文の入口がまだ無いので、画面の見込みだけを出しています（送れません）。");
-        else setPlanNote(e instanceof Error ? e.message : String(e));
+        else setPlanNote(refusalText(e));
       });
     }, 400);
     return () => { stop.abort(); clearTimeout(wait); };
@@ -787,7 +788,7 @@ function FxOrderTicket({ trade, intent, pair, pip, quote }: { trade: FxTrading; 
       if (code === "FX_PLAN_BUSY") setNote("前の注文の並びがまだ途中なので送っていません。終わってから押してください。");
       else if (code === "FX_PLAN_EXPIRED" || code === "FX_PLAN_STALE") { setNote(code === "FX_PLAN_STALE" ? "値が範囲を超えて動いたので送っていません。並びを確かめ直しました。もう一度確かめてから押してください。" : "確かめてから時間が経ったので送っていません。並びを確かめ直しました。"); setAgain(n => n + 1); }
       else if (code === "FX_ORDER_REFUSED") { setRefused(((e as ApiError).details as { checks?: FxOrderCheck[] })?.checks ?? []); setPlan(undefined); }
-      else setNote(`送れませんでした: ${e instanceof Error ? e.message : String(e)}`);
+      else setNote(`送れませんでした: ${refusalText(e)}`);
     } finally { setSending(false); }
   };
   const local = (intent.action === "open" || intent.action === "add") && !inputBad ? ticketOf({ side, size, boundPips, stopPips, takePips }, quote, pip) : undefined;
