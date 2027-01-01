@@ -1,7 +1,7 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { AutoCell, autoText, unmarkFacts } from "./FxAutoMark";
-import { LedgerContext } from "./FxLedger";
+import { LedgerContext, type HeldOutside } from "./FxLedger";
 import { setLang } from "./i18n";
 import { rawKeysIn } from "./i18n/rawKeys";
 import { accountApi, fxViewApi, qqlApi, setupApi, type FxWatchRow } from "./api";
@@ -182,4 +182,46 @@ describe("what taking a mark off says while the ledger of the automatic orders c
     setLang("en");
     expect(unmarkFacts("stopped", true)).toContain("no close is sent even with the mark off");
   });
+});
+
+test("the usual sentence of a mark taken off is as it was when the record has every position; a position the record does not have (left after the ledger was recreated, or opened outside) is said first, with or without the mark, and a signal does not close it", () => {
+  const usual = unmarkFacts("ok");
+  expect(usual).toBe(unmarkFacts("ok", false, 0));
+  expect(usual).toContain("持っている建玉と待っている指値はすぐには消えず、合図が手じまいを言ったときに決済します");
+  expect(usual).not.toContain("記録に無い建玉");
+  for (const ledger of ["ok", "unknown"] as const) for (const before of [false, true]) {
+    const said = unmarkFacts(ledger, before, 2);
+    expect(said.startsWith("QuantsDig の記録に無い建玉が2件あります。合図が手じまいを言っても、これらは決済しません。取引先の画面で決済してください。")).toBe(true);
+    expect(said).toContain(usual);
+  }
+  setLang("en");
+  const en = unmarkFacts("ok", false, 2);
+  expect(en).toMatch(/^There are 2 position\(s\) at the broker that are not in QuantsDig's record\. They are not closed even when a signal says to close; close them on the broker's screen\./);
+  expect(en).toContain(unmarkFacts("ok"));
+  expect(unmarkFacts("ok")).not.toContain("not in QuantsDig's record");
+});
+
+test("after a mark is taken off the words are about the account it was for: positions the record does not have there are said first, not read says so, and none says the usual words alone", async () => {
+  vi.spyOn(fxViewApi, "mark").mockResolvedValue({ pairs: {} });
+  const run = async (outsideOf: (a: string) => HeldOutside) => {
+    cleanup();
+    const done = vi.fn();
+    const cell = (auto: FxWatchRow["auto"]) => <AutoCell pair="USD_JPY" binding={row(auto)} name="EMAの交差" busy={false} done={done} failed={() => {}} outsideOf={outsideOf} />;
+    const shown = render(cell(mark));
+    fireEvent.click(screen.getByRole("button", { name: /EMAの交差/ }));
+    await waitFor(() => expect(done).toHaveBeenCalled());
+    shown.rerender(cell(null));
+    return (await screen.findByRole("status")).textContent ?? "";
+  };
+  const asked: string[] = [];
+  const said = await run(a => { asked.push(a); return { state: "read", n: 2 }; });
+  expect(said).toContain("QuantsDig の記録に無い建玉が2件あります。合図が手じまいを言っても、これらは決済しません。");
+  expect(asked.at(-1)).toBe("a1");
+  expect(await run(() => ({ state: "unread" }))).toContain("取引先の建玉をまだ読めていないので、記録に無い建玉があるかは分かりません。");
+  expect(await run(() => ({ state: "pending" }))).toContain("取引先の建玉をまだ読めていないので、記録に無い建玉があるかは分かりません。");
+  const none = await run(() => ({ state: "read", n: 0 }));
+  expect(none).toBe(`印を外しました。${unmarkFacts("ok")}`);
+  expect(none).not.toContain("記録に無い建玉");
+  setLang("en");
+  expect(await run(() => ({ state: "unread" }))).toContain("have not been read, so it is not known whether there are positions that are not in QuantsDig's record.");
 });

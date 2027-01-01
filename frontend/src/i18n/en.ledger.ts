@@ -27,6 +27,7 @@ export const enLedger: Partial<Record<MessageKey, string>> = {
   "fxl.left.auto.positions": "Of these, positions that were in the ledger that cannot be found will not be closed after the restart, even when a signal says to close. A new entry signal can then make two positions.",
   "fxl.left.auto.orders": "Waiting limit orders that were in that ledger will not be cancelled. A new entry signal can then leave two live orders.",
   "fxl.left.auto.go": "Close or cancel those on the broker's screen first, or take the “自動” (Auto) mark of the binding off on the FX chart, and then resume.",
+  "fxl.left.auto.goOff": "Close or cancel those on the broker's screen first, and then resume.",
   "fxl.left.manual": "Close the positions that were in that ledger and cancel its waiting orders on the broker's screen.",
   "fxl.done.changed": "What the broker holds has changed since it was shown. ",
   "fxl.holds.guards": "{guards} stop-loss or take-profit order(s) attached to positions (the legs of IFD and IFDOCO orders) are waiting at the broker. They are not counted in the number of unfilled orders.",

@@ -983,3 +983,33 @@ it("never reads a plan that stopped because the ledger's mark could not be writt
   expect(box.textContent).toContain("送らず");
   expect(box.textContent).not.toContain("送信中");
 });
+
+it("keeps which account the positions are of, and says the last read of them failed (the table stays, what is said of them by others does not rely on it)", async () => {
+  let fail = false;
+  const accounts = ["a3", "a4"].map(id => ({ account_id: id, version: 1, name: id, provider: "gmo-fx", account: "", currency: "JPY", stage: 2, consent_at: "", saved_at: "" }));
+  vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+    const json = (status: number, v: unknown) => new Response(JSON.stringify(v), { status, headers: { "content-type": "application/json" } });
+    if (url === "/api/accounts") return json(200, { accounts });
+    if (url.startsWith("/api/fx/positions")) {
+      if (fail) throw new TypeError("network down");
+      if (url.includes("account=a4")) await new Promise(r => setTimeout(r, 80));
+      return json(200, positionsAnswer());
+    }
+    return json(404, { error: { code: "NOT_FOUND", message: "x" } });
+  }));
+  function Probe() {
+    const trade = useFxTrading();
+    return <><output data-testid="of">{`${trade.account}|${trade.positionsOf}|${trade.stale}|${trade.positions?.positions.length ?? "-"}`}</output><button onClick={() => trade.setAccount("a4")}>switch</button></>;
+  }
+  render(<Probe />);
+  await waitFor(() => expect(screen.getByTestId("of").textContent).toMatch(/^a3\|a3\|false\|\d+$/));
+  // Switched: the positions are still the old account's, said so until the new account's answer comes.
+  fireEvent.click(screen.getByRole("button", { name: "switch" }));
+  expect(screen.getByTestId("of").textContent).toMatch(/^a4\|a3\|false\|\d+$/);
+  await waitFor(() => expect(screen.getByTestId("of").textContent).toMatch(/^a4\|a4\|false\|\d+$/));
+  // A read that did not reach the Service: the table stays as it was, and it is said so.
+  fail = true;
+  cleanup();
+  render(<Probe />);
+  await waitFor(() => expect(screen.getByTestId("of").textContent).toMatch(/^a3\|undefined\|true\|-$/));
+});

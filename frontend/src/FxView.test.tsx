@@ -69,6 +69,8 @@ let strategiesDelay = 0;
 
 /** The account's positions (`GET /api/fx/positions`) while a test sets them; otherwise the read is not answered as positions. */
 let positionsAnswer: unknown;
+/** The positions of one account (`?account=`) while a test sets them: an answer, `"refuse"` (the Service refuses them, as while the ledger cannot be found) or `"wait"` (never answered). */
+let positionsBy: Record<string, unknown> = {};
 /** The rates written down (`GET /api/fx/ticks/held`) while a test sets them; otherwise none. */
 let ticksHeld: { first: number; last: number } | null = null;
 /** The Service's refusal of a binding (its code and words) while a test sets it. */
@@ -84,7 +86,13 @@ function serve(bound: Record<string, unknown> = {}, quotes?: { pair: string; bid
     const watched = () => json({ pairs: Object.fromEntries(Object.entries(watch).map(([pair, row]) => [pair, { bindings: row }])) });
     if (url === "/api/fx/watch") return watched();
     if (url.startsWith("/api/fx/auto?")) { asked.push(`auto ${decodeURIComponent(url.split("account=")[1])}`); return json({ account: "a1", day: "2026-11-24", standing: autoStanding ?? [] }); }
-    if (url.startsWith("/api/fx/positions") && positionsAnswer) return json(positionsAnswer);
+    if (url.startsWith("/api/fx/positions")) {
+      const of = decodeURIComponent(url.split("account=")[1]?.split("&")[0] ?? "");
+      if (positionsBy[of] === "refuse") return new Response(JSON.stringify({ error: { code: "FX_LEDGER_MISSING", message: "記録が見つかりません" } }), { status: 503, headers: { "content-type": "application/json" } });
+      if (positionsBy[of] === "wait") return new Promise<Response>(() => {});
+      if (positionsBy[of]) return json(positionsBy[of]);
+      if (positionsAnswer) return json(positionsAnswer);
+    }
     if (url.startsWith("/api/fx/ticks/held/")) return json({ pair: url.split("/")[5], held: ticksHeld && { ...ticksHeld, days: 1 }, widths: [1, 5, 15, 30] });
     if (url.startsWith("/api/fx/ticks/bars/")) {
       const t = [end - 20_000, end - 15_000, end - 5_000];
@@ -1056,6 +1064,8 @@ it("says the pair's signals in the list for one or several Strategies bound", as
 });
 
 it("marks a binding 自動 at this machine, says when the rule has no stop, and holds its switches while marked", async () => {
+  // The positions of the account are read (none the record does not have): the words of the mark are said with them known.
+  positionsAnswer = { positions: [], balance: { cash: "0", available: "0", margin: null, margin_ratio: null }, limits: { size_unit: "1" }, as_of: end };
   const row = { strategy: { id: "s50", version: 1 }, signal: true, since: end - DAY, changed: end - DAY, checked: end, last_bar: end - 300_000, error: null, calls: [], total_calls: 0, has_stop_loss: false, has_take_profit: false };
   const asked = serve({ USD_JPY: row });
   render(<FxView />);
@@ -1076,6 +1086,93 @@ it("marks a binding 自動 at this machine, says when the rule has no stop, and 
   fireEvent.click(screen.getByRole("button", { name: "EMAの交差 の自動の印を外す" }));
   await waitFor(() => expect(asked).toContain('mark s50 {"human_confirmed":true,"auto":null}'));
   await waitFor(() => expect(screen.getByRole("button", { name: "EMAの交差 のシグナル" })).toBeEnabled());
+  positionsAnswer = undefined;
+});
+
+it("says under the bound Strategies that a position the record does not have is not closed by a signal, with a mark and without one, and says nothing of it when the record has every position", async () => {
+  const row = { strategy: { id: "s50", version: 1 }, signal: true, since: end - DAY, changed: end - DAY, checked: end, last_bar: end - 300_000, error: null, calls: [], total_calls: 0, has_stop_loss: false, has_take_profit: false };
+  const held = (position: string, origin: string) => ({ position, pair: pairs[0].pair, side: "BUY", size: "1000", avg_price: "150.123", opened_at: end - DAY, unrealized_pnl: "120", unrealized_pips: "1.2", protect: null, origin });
+  const answer = (...positions: unknown[]) => ({ positions, balance: { cash: "0", available: "0", margin: null, margin_ratio: null }, limits: { size_unit: "1" }, as_of: end });
+  try {
+    // The record has it: nothing said, and the usual words of a mark taken off.
+    positionsAnswer = answer(held("p1", "qrp"));
+    serve({ USD_JPY: row });
+    const first = render(<FxView />);
+    await screen.findByRole("table", { name: "このペアに結び付けているStrategy" });
+    await waitFor(() => expect(document.querySelector("[data-outside]")).toBeNull());
+    first.unmount();
+    // Two positions the record does not have: said under the table, with no mark on the binding.
+    positionsAnswer = answer(held("p1", "qrp"), held("p2", "outside"), held("p3", "outside"));
+    serve({ USD_JPY: row });
+    render(<FxView />);
+    const note = await waitFor(() => { const n = document.querySelector("[data-outside]"); expect(n).not.toBeNull(); return n!; });
+    expect(note.textContent).toBe("取引先に、QuantsDig の記録に無い建玉が2件あります（記録を作り直した後に残った物や、QuantsDig の外で建てた物）。合図が手じまいを言っても、これらは決済しません。取引先の画面で決済してください。");
+    expect(note.getAttribute("data-outside")).toBe("2");
+    cleanup();
+    // The same with the mark on: the words of the mark say that a signal does not close them, before the usual words.
+    serve({ USD_JPY: { ...row, auto: { account: "a3", size: "1000", cross_pips: "0.3", guard_stop_pips: null, marked_at: end - DAY } } });
+    render(<FxView />);
+    const marked = await screen.findByText(/自動の印がある間は、シグナルのオフ・外す・版の差し替えはできません/);
+    await waitFor(() => expect(marked.textContent).toContain("QuantsDig の記録に無い建玉が2件あります。合図が手じまいを言っても、これらは決済しません。取引先の画面で決済してください。"));
+    expect(marked.textContent).toContain("持っている建玉と待っている指値はすぐには消えず、合図が手じまいを言ったときに決済します");
+    expect(document.querySelector("[data-outside]")).not.toBeNull();
+  } finally { positionsAnswer = undefined; }
+});
+
+it("counts the positions the record does not have in the account the mark is for (not the screen's account), says it is not known when they cannot be read, and says nothing before they are read", async () => {
+  const marked = (account: string) => ({ strategy: { id: "s50", version: 1 }, signal: true, since: end - DAY, changed: end - DAY, checked: end, last_bar: end - 300_000, error: null, calls: [], total_calls: 0, has_stop_loss: false, has_take_profit: false, auto: { account, size: "1000", cross_pips: "0.3", guard_stop_pips: null, marked_at: end - DAY } });
+  const held = (position: string, origin: string) => ({ position, pair: pairs[0].pair, side: "BUY", size: "1000", avg_price: "150.123", opened_at: end - DAY, unrealized_pnl: "120", unrealized_pips: "1.2", protect: null, origin });
+  const answer = (...positions: unknown[]) => ({ positions, balance: { cash: "0", available: "0", margin: null, margin_ratio: null }, limits: { size_unit: "1" }, as_of: end });
+  const NOTE = /自動の印がある間は、シグナルのオフ・外す・版の差し替えはできません/;
+  try {
+    // The screen's account (a3) has none; the mark's account (a4) has one the record does not: it is said, with the usual words after it.
+    positionsBy = { a3: answer(held("p1", "qrp")), a4: answer(held("p9", "outside")) };
+    serve({ USD_JPY: marked("a4") });
+    const first = render(<FxView />);
+    const line = await waitFor(() => { const n = document.querySelector("[data-outside]"); expect(n).not.toBeNull(); return n!; });
+    expect(line.getAttribute("data-outside")).toBe("1");
+    expect(line.textContent).toContain("QuantsDig の記録に無い建玉が1件あります");
+    expect((await screen.findByText(NOTE)).textContent).toContain("QuantsDig の記録に無い建玉が1件あります。");
+    first.unmount();
+    // The mark's account has one, the screen's account has not: the other way is not mixed in either.
+    positionsBy = { a3: answer(held("p1", "outside")), a4: answer(held("p9", "qrp")) };
+    serve({ USD_JPY: marked("a4") });
+    const second = render(<FxView />);
+    await screen.findByText(NOTE);
+    await waitFor(() => expect(screen.getByText(NOTE).textContent).toContain("持っている建玉と待っている指値はすぐには消えず"));
+    expect(document.querySelector("[data-outside]")).toBeNull();
+    expect(screen.getByText(NOTE).textContent).not.toContain("記録に無い建玉");
+    second.unmount();
+    // The positions of the mark's account cannot be read (the Service refuses them): not known, and the usual words alone are not said as if it were known.
+    positionsBy = { a3: "refuse" };
+    serve({ USD_JPY: marked("a3") });
+    const third = render(<FxView />);
+    const unknown = await waitFor(() => { const n = document.querySelector("[data-outside]"); expect(n).not.toBeNull(); return n!; });
+    expect(unknown.getAttribute("data-outside")).toBe("unknown");
+    expect(unknown.textContent).toBe("取引先の建玉をまだ読めていないので、QuantsDig の記録に無い建玉があるかは分かりません。記録に無い建玉は、合図が手じまいを言っても決済しません。");
+    expect((await screen.findByText(NOTE)).textContent).toContain("取引先の建玉をまだ読めていないので、記録に無い建玉があるかは分かりません。");
+    third.unmount();
+    // Two accounts marked on the pair: each line says which account it is about.
+    positionsBy = { a3: answer(held("p1", "outside")), a4: answer(held("p9", "outside"), held("p8", "outside")) };
+    serve({ USD_JPY: [marked("a3"), { ...marked("a4"), strategy: { id: "s52", version: 1 } }] });
+    const fourth = render(<FxView />);
+    await waitFor(() => expect(document.querySelectorAll("[data-outside]")).toHaveLength(2));
+    expect(Array.from(document.querySelectorAll("[data-outside]")).map(n => n.textContent!.split("取引先に")[0])).toEqual(["GMO: ", "a4: "]);
+    expect(Array.from(document.querySelectorAll("[data-outside]")).map(n => n.getAttribute("data-outside"))).toEqual(["1", "2"]);
+    fourth.unmount();
+    // Before they are read, nothing of it is said, and the words of the mark are not shown with the usual sentence alone.
+    positionsBy = { a3: "wait" };
+    serve({ USD_JPY: marked("a3") });
+    render(<FxView />);
+    await screen.findByRole("table", { name: "このペアに結び付けているStrategy" });
+    await new Promise(r => setTimeout(r, 50));
+    expect(screen.queryByText(NOTE)).toBeNull();
+    expect(document.querySelector("[data-outside]")).toBeNull();
+    // The tooltips of the switches say the same as the paragraph: not the usual sentence alone while it is not read yet.
+    const title = screen.getByRole("button", { name: "EMAの交差 のシグナル" }).getAttribute("title") ?? "";
+    expect(title).toContain("自動の印がある間は、シグナルのオフ・外す・版の差し替えはできません");
+    expect(title).not.toContain("決済します");
+  } finally { positionsBy = {}; positionsAnswer = undefined; }
 });
 
 it("puts the widths the trial's trades went against them beside the guard stop, as facts", async () => {
