@@ -1109,7 +1109,9 @@ impl App {
                 .unwrap_or_else(|| Err(Response::error(404, "NOT_FOUND", "no such API")))
             }
             // Whether the ledgers of an account are there, and making a ledger that was made and is gone again (this screen only).
-            (_, ["fx", "ledger"]) | (_, ["fx", "ledger", "restart"]) => {
+            (_, ["fx", "ledger"])
+            | (_, ["fx", "ledger", "restart"])
+            | (_, ["fx", "ledger", "checked"]) => {
                 let made_up = self.fx_orders_of(request, &body);
                 crate::fx_orders::route(
                     made_up.as_ref().map_or(&self.data_root, |s| &s.place),
@@ -3267,6 +3269,7 @@ mod tests {
         for (method, path) in [
             ("GET", "/api/fx/ledger?account=x1"),
             ("POST", "/api/fx/ledger/restart"),
+            ("POST", "/api/fx/ledger/checked"),
         ] {
             let (status, answer) = ask("192.168.1.20", "192.168.1.5:8000", method, path, json!({}));
             assert_eq!(
@@ -5806,6 +5809,7 @@ mod tests {
             // Whether the ledgers are there, and making one again: this machine's screen only.
             ("GET", "/api/fx/ledger?account=a1", false),
             ("POST", "/api/fx/ledger/restart", false),
+            ("POST", "/api/fx/ledger/checked", false),
             ("PUT", "/api/fx/watch/USD_JPY/s1/auto", false),
             ("PUT", "/api/fx/ticks/capture", false),
             ("GET", "/api/fx/ticks/capture", false),

@@ -671,7 +671,7 @@ fn attempt(
     } else {
         None
     };
-    let hold = if !marked {
+    let mut hold = if !marked {
         // The mark was taken off, or moved to another account, while the entry waited.
         Some(Hold::Skip("UNMARKED"))
     } else if signal["waiting"] != true {
@@ -695,6 +695,20 @@ fn attempt(
     } else {
         None
     };
+    // Decided before the Service started, when the fills of the last day cannot say whether its order was sent before (decided
+    // longer ago than they go, or not all of them read): not taken. Not read yet: waited for.
+    if hold.is_none() {
+        // The ledgers were found behind the broker and nobody has said otherwise: no plan is made (the one that found it was
+        // stopped and told of).
+        hold = match super::behind::blocked(ledger, now) {
+            Some(code) => Some(Hold::Skip(code)),
+            None => match super::behind::before_start(ledger, account, venue, decided, now) {
+                super::behind::Before::Take => None,
+                super::behind::Before::Wait => Some(Hold::Wait),
+                super::behind::Before::Skip(reason) => Some(Hold::Skip(reason)),
+            },
+        };
+    }
     let facts =
         json!({"spread_pips": spread.map(text), "rate_age_ms": age, "late_ms": now - decided});
     let skip = |reason: &str| {
@@ -873,6 +887,20 @@ fn send(
     wake_auto();
     advance(account, ledger, venue, &mut plan, now, log)?;
     failed(&plan, log);
+    // Stopped as it was made, by the comparison with the broker (nothing was sent): the person is told (a look that finds a plan
+    // stopped tells only of a plan that was running). The entries after it are left out with no plan, so this is once.
+    if let Some(stopped) = plan.stopped.as_ref().filter(|s| {
+        matches!(
+            s["code"].as_str(),
+            Some(code @ ("LEDGER_BEHIND" | "LEDGER_CHECK_UNREAD"))
+                if super::behind::to_tell(ledger, code)
+        )
+    }) {
+        log(json!({
+            "event": "fx_plan_stopped", "auto": true, "pair": plan.plan["pair"],
+            "action": plan.plan["action"], "code": stopped["code"],
+        }));
+    }
     Ok(())
 }
 
@@ -2185,17 +2213,30 @@ fn look_at(
         let qrp_strategy::live::Account::Bound(account) = account else {
             continue;
         };
-        // A ledger that was made and is gone is looked at too (its mark is there): the look says it cannot be read.
+        // A ledger that was made and is gone is looked at too (its mark is there): the look says it cannot be read. So is the
+        // account of a call that was handed over when nothing of its ledger is there (the folder and the mark gone together, the
+        // Service started again): the first order of it is compared with the broker ([`super::behind`]), not left to be dropped.
         let dir = ledger(data_root, &account.account_id).dir.clone();
-        if !dir.is_dir() && !super::made(&dir).unwrap_or(true) {
-            continue;
-        }
+        let called_for = lock(&SIGNALS.0)
+            .iter()
+            .any(|(root, auto, _)| root == data_root && auto.account == account.account_id);
         let venue = HubVenue {
             hub,
             live,
             provider: &account.provider,
             data_root,
         };
+        // The fills of the last day are read now, for every account of a provider with currency pairs (with or without a ledger:
+        // the first order is not to wait for them).
+        super::behind::read_ahead(
+            &ledger(data_root, &account.account_id),
+            &account,
+            &venue,
+            crate::clock::now_millis() as i64,
+        );
+        if !dir.is_dir() && !super::made(&dir).unwrap_or(true) && !called_for {
+            continue;
+        }
         // What is to be told after the look: the first of each look (a stopped plan before the others).
         let told: std::cell::Cell<Option<(&str, &str)>> = std::cell::Cell::new(None);
         let log = |line: Value| {

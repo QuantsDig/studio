@@ -742,6 +742,8 @@ fn serve(home: &Home, port: &str) -> Result<()> {
         );
     }
     crate::provider_data_follow::start(data_follow, Arc::clone(&app));
+    // When this Service started: a signal decided before it is taken only when the broker's fills can tell whether it was sent.
+    crate::fx_orders::behind::started_now();
     // The steps of the orders pressed for by hand that wait (a stop after its fill): looked at
     // each second while a plan is not through, and not at all otherwise.
     {

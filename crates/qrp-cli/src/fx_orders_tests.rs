@@ -57,6 +57,12 @@ struct Fake {
     positions_fail: Cell<bool>,
     /// The broker does not answer the look-ups of orders (`orders.list`) while this is set.
     list_fails: Cell<bool>,
+    /// The provider does not answer the list of fills while this is set.
+    fills_fail: Cell<bool>,
+    /// Fields added to the answer of the list of fills (`x-possibly_truncated`).
+    fills_more: RefCell<Value>,
+    /// A second page of fills, read with the cursor `c2` that the first page gives.
+    fills_page2: RefCell<Option<Vec<Value>>>,
     /// The market order fills this far from the rate, against the one who orders.
     slip: Cell<Decimal>,
     /// The widest hours of the spread, as the history would measure them.
@@ -99,6 +105,9 @@ impl Fake {
             stale_for: Cell::new(None),
             fail_after_stale: Cell::new(false),
             list_fails: Cell::new(false),
+            fills_fail: Cell::new(false),
+            fills_more: RefCell::new(json!({})),
+            fills_page2: RefCell::new(None),
             slip: Cell::new(Decimal::ZERO),
             wide: Cell::new(None),
             rest_entries: Cell::new(0),
@@ -341,7 +350,20 @@ impl Venue for Fake {
                 "currency": "JPY", "cash": *self.equity.borrow(),
                 "buying_power": *self.equity.borrow(), "net_liquidation": *self.equity.borrow(),
             }]})),
-            "fills.list" => Called::Ok(json!({"fills": *self.fills.borrow()})),
+            "fills.list" if self.fills_fail.get() => Called::Unknown("TIMEOUT".to_owned()),
+            "fills.list" if params["cursor"] == "c2" => {
+                Called::Ok(json!({"fills": self.fills_page2.borrow().clone().unwrap_or_default()}))
+            }
+            "fills.list" => {
+                let mut answer = json!({"fills": *self.fills.borrow()});
+                if self.fills_page2.borrow().is_some() {
+                    answer["next_cursor"] = json!("c2");
+                }
+                for (key, value) in self.fills_more.borrow().as_object().into_iter().flatten() {
+                    answer[key.as_str()] = value.clone();
+                }
+                Called::Ok(answer)
+            }
             "orders.list" if self.list_fails.get() => Called::Unknown("TIMEOUT".to_owned()),
             "orders.list" => Called::Ok(json!({"orders": self
                 .orders
@@ -455,7 +477,16 @@ struct Desk {
 }
 
 impl Desk {
+    /// A desk whose ledgers are said to match the broker (the person's check, as after the first order of a start): what
+    /// the tests of an order do not start from a broker that holds what the ledger does not.
     fn new() -> Desk {
+        let desk = Desk::unreviewed();
+        behind::reviewed(&Ledger::new(desk.dir.path(), &desk.account.account_id));
+        desk
+    }
+
+    /// A desk as a Service that has just started has it: nothing of the ledgers is compared with the broker yet.
+    fn unreviewed() -> Desk {
         Desk {
             dir: tempfile::tempdir().unwrap(),
             account: account(2, false),
@@ -3893,6 +3924,28 @@ mod made {
         forgotten(&Ledger::new(desk.dir.path(), &desk.account.account_id).dir);
     }
 
+    /// The person's restart of a ledger that was made and is gone has looked at what the broker holds: the orders after it are not
+    /// stopped for the same thing again.
+    #[test]
+    fn a_restart_the_person_made_is_a_check_of_the_broker() {
+        let desk = Desk::unreviewed();
+        let (_, plan) = desk.arm(buy(None));
+        desk.press(&plan);
+        let ledger = Ledger::new(desk.dir.path(), &desk.account.account_id);
+        assert!(behind::is_reviewed(&ledger), "nothing held: it passed");
+        // The Service started again, and the ledger is gone.
+        behind::forget_account(&desk.dir.path().join("fx").join(&desk.account.account_id));
+        gone(&desk);
+        assert!(!behind::is_reviewed(&ledger));
+        let (status, answer) = restart_after_wait(&desk, "manual", true);
+        assert_eq!(
+            (status, &answer["restarted"]),
+            (200, &json!(true)),
+            "{answer}"
+        );
+        assert!(behind::is_reviewed(&ledger));
+    }
+
     /// QV scenario 4: the result of the first order is not known, the Service is started again, the ledger is gone, and a second
     /// order is pressed: it is not sent, as it is not while the ledger is there.
     #[test]
@@ -5473,4 +5526,160 @@ fn a_time_the_ledger_cannot_be_read_is_said_once_however_it_flaps() {
             && super::auto::told_of(&json!({"event": "fx_ledger_unreadable", "state": "begin"}))
                 .is_none()
     );
+}
+
+/// A ledger behind the broker (R67), for the orders pressed by hand and the person's check.
+mod behind_the_broker {
+    use super::*;
+
+    fn stopped(pressed: &Value) -> Value {
+        pressed["stopped"].clone()
+    }
+
+    fn checked(desk: &Desk, accept: Value) -> (u16, Value) {
+        let mut body_ = json!({"account": desk.account.account_id, "human_confirmed": true});
+        if !accept.is_null() {
+            body_["accept_open"] = accept;
+        }
+        body(behind::checked(
+            desk.dir.path(),
+            &desk.account,
+            &desk.fake,
+            &body_,
+            desk.fake.now.get(),
+            &none,
+        ))
+    }
+
+    /// A position nobody's ledger explains stops the first order pressed, nothing is sent; the person's check (with the counts
+    /// they saw) lets the next go, and the check is asked of again when the Service has started again.
+    #[test]
+    fn a_pressed_order_is_stopped_for_what_no_ledger_explains_until_the_person_checks() {
+        let desk = Desk::unreviewed();
+        desk.fake.holds("p7", "EUR_USD", "BUY", "100", "1.1");
+        let (_, plan) = desk.arm(buy(None));
+        let (_, pressed) = desk.press(&plan);
+        assert_eq!(stopped(&pressed)["code"], "LEDGER_BEHIND", "{pressed}");
+        assert!(desk.fake.placed().is_empty());
+        // Said again, with what it is: and the counts they must name.
+        let (status, answer) = checked(&desk, Value::Null);
+        assert_eq!(
+            (status, &answer["error"]["code"]),
+            (409, &json!("FX_LEDGER_BROKER_HOLDS")),
+            "{answer}"
+        );
+        assert_eq!(
+            (
+                answer["positions"].clone(),
+                answer["orders"].clone(),
+                answer["executions"].clone()
+            ),
+            (json!(1), json!(0), json!(0))
+        );
+        assert_eq!(answer["ids"]["positions"], json!(["p7"]));
+        // Counts that are not what is there: not accepted.
+        let wrong = json!({"positions": 2, "orders": 0, "executions": 0});
+        assert_eq!(checked(&desk, wrong).0, 409);
+        // `true` does not say what it was.
+        assert_eq!(checked(&desk, json!(true)).0, 400);
+        let right = json!({"positions": 1, "orders": 0, "executions": 0});
+        // The counts alone are not what was shown: the numbers too.
+        assert_eq!(checked(&desk, right.clone()).0, 409);
+        // The same count, another position (put in its place since it was shown): not accepted.
+        let swapped = json!({"positions": 1, "orders": 0, "executions": 0,
+            "ids": {"positions": ["p8"], "orders": [], "executions": []}});
+        assert_eq!(checked(&desk, swapped).0, 409);
+        let right = json!({"positions": 1, "orders": 0, "executions": 0,
+            "ids": {"positions": ["p7"], "orders": [], "executions": []}});
+        let (status, answer) = checked(&desk, right);
+        assert_eq!(
+            (status, &answer["checked"]),
+            (200, &json!(true)),
+            "{answer}"
+        );
+        assert_eq!(answer["lasts_until"], "SERVICE_STOPPED");
+        desk.fake
+            .rate("USD_JPY", "150.000", "150.004", desk.fake.now.get());
+        let (_, plan) = desk.arm(buy(None));
+        let (_, pressed) = desk.press(&plan);
+        assert!(stopped(&pressed).is_null(), "{pressed}");
+        assert_eq!(desk.fake.placed().len(), 1);
+        // A Service that started again asks again.
+        behind::forget_account(&desk.dir.path().join("fx").join(&desk.account.account_id));
+        let (_, plan) = desk.arm(buy(None));
+        let (_, pressed) = desk.press(&plan);
+        assert_eq!(stopped(&pressed)["code"], "LEDGER_BEHIND");
+    }
+
+    /// Two positions that no ledger explains, whose numbers do not come in the order the text of them sorts in: the person's check
+    /// passes with the numbers as shown, or in any order.
+    #[test]
+    fn the_numbers_of_several_positions_are_compared_whatever_their_order() {
+        let desk = Desk::unreviewed();
+        desk.fake.holds("9", "EUR_USD", "BUY", "100", "1.1");
+        desk.fake.holds("10", "USD_JPY", "BUY", "100", "150");
+        let (status, shown) = checked(&desk, Value::Null);
+        assert_eq!(status, 409);
+        let ids = shown["ids"]["positions"].clone();
+        assert_eq!(ids, json!(["10", "9"]));
+        let said = |order: Value| {
+            json!({"positions": 2, "orders": 0, "executions": 0,
+                "ids": {"positions": order, "orders": [], "executions": []}})
+        };
+        assert_eq!(checked(&desk, said(json!(["9", "10"]))).0, 200);
+        behind::forget_account(&desk.dir.path().join("fx").join(&desk.account.account_id));
+        assert_eq!(checked(&desk, said(ids)).0, 200);
+    }
+
+    #[test]
+    fn the_check_needs_the_person_and_a_broker_that_can_be_read() {
+        let desk = Desk::unreviewed();
+        let no = body(behind::checked(
+            desk.dir.path(),
+            &desk.account,
+            &desk.fake,
+            &json!({"account": desk.account.account_id}),
+            T0,
+            &none,
+        ));
+        assert_eq!(no.0, 400);
+        desk.fake.positions_fail.set(true);
+        let (status, answer) = checked(&desk, Value::Null);
+        assert_eq!(
+            (status, &answer["error"]["code"]),
+            (503, &json!("FX_LEDGER_BROKER_UNREAD"))
+        );
+        desk.fake.positions_fail.set(false);
+        // Nothing unexplained: no counts are asked for.
+        assert_eq!(checked(&desk, Value::Null).0, 200);
+    }
+
+    /// The state of the list of ledgers says `UNREADABLE` while the worker's last look could not read the ledger, and is `OK`
+    /// again once it reads.
+    #[test]
+    fn the_state_says_unreadable_while_the_lines_cannot_be_read() {
+        use self::unread::{readable, unreadable};
+        let desk = Desk::new();
+        let (_, plan) = desk.arm(buy(None));
+        desk.press(&plan);
+        let ledger = Ledger::new(desk.dir.path(), &desk.account.account_id);
+        let state = || {
+            let answer = ledger_states(desk.dir.path(), &desk.account);
+            serde_json::from_slice::<Value>(&answer.body).unwrap()["ledgers"]["manual"]["state"]
+                .clone()
+        };
+        assert_eq!(state(), "OK");
+        let aside = unreadable(&ledger);
+        // Not read by a look yet: nothing says it. The look does.
+        let key = format!(
+            "manual/{}/{}",
+            desk.dir.path().display(),
+            desk.account.account_id
+        );
+        let (_, _) = ledger_look(&key, Found::Unread, T0);
+        assert_eq!(state(), "UNREADABLE");
+        readable(&aside);
+        let (_, _) = ledger_look(&key, Found::Read, T0 + 1_000);
+        assert_eq!(state(), "OK");
+    }
 }
