@@ -346,6 +346,7 @@ mod tests {
             ("GET", "fx/daily/x"),
             ("PUT", "fx/daily/x"),
             ("GET", "crypto/symbols"),
+            ("GET", "crypto/live/BTC_JPY"),
             ("GET", "crypto/shapes/BTC_JPY/m15"),
             ("GET", "qql/history"),
             ("GET", "qql/results/r1"),

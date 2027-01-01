@@ -1160,7 +1160,7 @@ const TOP = 10;
 const BOTTOM_WIDE = 22;
 
 /** The candles on a canvas, evenly spaced by bar (the hours without bars are closed up), with the last price at the right. */
-export function Candles({ kept, trails, holding, trial, calls, shapes, shapePick, shapeTop, takenTo, band, closed, version, side, span, setSpan, pip, frame, first, end, onDraw, overlay, compact, short, label: name, quote, minSpan = 30 * MINUTE, inside = false, emptyAction, waiting = false }: {
+export function Candles({ kept, trails, holding, trial, calls, shapes, shapePick, shapeTop, takenTo, band, closed, version, side, span, setSpan, pip, frame, first, end, onDraw, overlay, compact, short, label: name, quote, minSpan = 30 * MINUTE, inside = false, emptyAction, waiting = false, madeFrom }: {
   /** The times the market is shut (a crypto symbol's weekly maintenance): no bars there, so a dashed line where the bars step over one. */
   closed?: { from: number; to: number }[];
   /** The swing points (a thin zigzag, with a small ring where each became known) and the candidate picked (its points, the open tip dotted, the band of its next point). */
@@ -1193,8 +1193,14 @@ export function Candles({ kept, trails, holding, trial, calls, shapes, shapePick
   emptyAction?: ReactNode;
   /** A small chart whose bars are being read or about to be: it says so in place of "no bars in this range". */
   waiting?: boolean;
+  /**
+   * The minutes after the last one taken in are made of the market's trades written down (a crypto symbol), not of live rates: they are told so
+   * (not 「リアルタイム」), and a minute with no trade is an empty slot at its time (a market open all day has no closed hours to close up).
+   */
+  madeFrom?: "trades";
 }) {
   useLang();
+  const liveWord = t(madeFrom ? keyOf("cry.made") : keyOf("fxv.live"));
   const canvas = useRef<HTMLCanvasElement>(null);
   const box = useRef<HTMLDivElement>(null);
   // Bars of seconds (a crypto symbol's, made from the trades written down) write their times to the second.
@@ -1272,7 +1278,10 @@ export function Candles({ kept, trails, holding, trial, calls, shapes, shapePick
   // made the chart draw at every render, each drawing setting a timing state and rendering again (a loop of 100+ drawings a second).
   const after = useMemo(() => merged ? fresh.slice(1) : fresh, [merged, fresh]);
   // `end` reaches the newest live minute, so the live bars count as bars of the span (the candles keep their width as they come).
-  const items = n + after.length;
+  // The slot of a bar after the last one held, counted from the slot after it (-1: the last bar held itself, made whole with the live minutes): one
+  // after another, or at its own time where the market is open all day (a minute with no trade stays an empty slot, not closed up).
+  const slotOf = (x: LiveBar, k: number) => madeFrom ? x.at - 1 : k;
+  const items = n + (madeFrom ? Math.max(0, after.at(-1)?.at ?? 0) : after.length);
   // The bars up to `end` (scaled when the span starts before the first bar), then the empty slots after it counted in bars of the
   // frame, so the room on the right is a number of bars whatever the width (RIGHT_BARS while the latest bar is in view).
   // Counted over the bars kept, not over the whole history: a span running past the bars read so far (a swipe ahead of the read)
@@ -1322,7 +1331,7 @@ export function Candles({ kept, trails, holding, trial, calls, shapes, shapePick
         const at = Math.floor((c.decided - lastT) / w);
         const k = after.findIndex(f => f.at === at);
         if (k < 0) continue;
-        out.push({ c, x: (n + k + .5) * step, price: c.price ?? after[k].c });
+        out.push({ c, x: (n + slotOf(after[k], k) + .5) * step, price: c.price ?? after[k].c });
       }
     }
     return out.length > markRoom(plot) ? { shown: [], hidden: out.length } : { shown: out, hidden: 0 };
@@ -1397,8 +1406,8 @@ export function Candles({ kept, trails, holding, trial, calls, shapes, shapePick
     if (heldLive !== undefined && heldLive < plot) {
       g.fillStyle = tone(LIVE_GROUND); g.fillRect(heldLive, TOP, Math.min(plot, (b - a) * step) - heldLive, priceBottom - TOP);
       if (!compact && Math.min(plot, (b - a) * step) - heldLive + (fresh.length > 0 ? plot : 0) > 70) {
-        const at = room.place(heldLive + 4, priceBottom - 4, g.measureText(t("fxv.live")).width, 3);
-        if (at !== undefined) { g.fillStyle = tone("#6b7280"); g.fillText(t("fxv.live"), heldLive + 4, at); }
+        const at = room.place(heldLive + 4, priceBottom - 4, g.measureText(liveWord).width, 3);
+        if (at !== undefined) { g.fillStyle = tone("#6b7280"); g.fillText(liveWord, heldLive + 4, at); }
       }
     }
     // Candles: blue both ways, rising hollow and falling filled.
@@ -1532,20 +1541,21 @@ export function Candles({ kept, trails, holding, trial, calls, shapes, shapePick
       }
       // The bars made from the live rates (not taken in yet) on a faint ground, so they read apart from the bars taken in.
       if (fresh.length > 0) {
-        const x0 = Math.max(0, (b - a + (merged ? -1 : 0)) * step), x1 = Math.min(plot, (b - a + (merged ? fresh.length - 1 : fresh.length)) * step);
+        const slot0 = slotOf(fresh[0], merged ? -1 : 0), slot1 = slotOf(fresh[fresh.length - 1], merged ? fresh.length - 2 : fresh.length - 1);
+        const x0 = Math.max(0, (b - a + (madeFrom ? slot0 : merged ? -1 : 0)) * step), x1 = Math.min(plot, (b - a + (madeFrom ? slot1 + 1 : merged ? fresh.length - 1 : fresh.length)) * step);
         // The part already on the ground of the bars held (above) is not laid twice.
         const from = heldLive !== undefined ? Math.max(x0, (b - a) * step) : x0;
         if (x1 > from) {
           g.fillStyle = tone(LIVE_GROUND); g.fillRect(from, TOP, x1 - from, priceBottom - TOP);
           if (!compact && heldLive === undefined && x1 - x0 > 70) {
-            const at = room.place(x0 + 4, priceBottom - 4, g.measureText(t("fxv.live")).width, 3);
-            if (at !== undefined) { g.fillStyle = tone("#6b7280"); g.fillText(t("fxv.live"), x0 + 4, at); }
+            const at = room.place(x0 + 4, priceBottom - 4, g.measureText(liveWord).width, 3);
+            if (at !== undefined) { g.fillStyle = tone("#6b7280"); g.fillText(liveWord, x0 + 4, at); }
           }
         }
       }
       // The last bar held, made whole with the live minutes inside it, takes its own slot; the bars after it the next ones.
       fresh.forEach((x, k) => {
-        const px = Math.round((b - a + (merged ? k - 1 : k) + .5) * step) + .5;
+        const px = Math.round((b - a + (madeFrom ? x.at - 1 : merged ? k - 1 : k) + .5) * step) + .5;
         if (px >= plot) return;
         const colour = x.forming ? "#6b7280" : x.gap ? "rgba(49,92,155,.45)" : "#315c9b";
         // As faint as the bars held for their spread (2026-11-29, the user: 箱、ローソクもスプレッド悪い時は薄く); a day's bar never.
@@ -1722,7 +1732,7 @@ export function Candles({ kept, trails, holding, trial, calls, shapes, shapePick
   const lastHeld = kept && kept.t.length > 0 ? kept.t[kept.t.length - 1] : takenTo;
   return <div ref={box} className="fx-view-candles">
     {/* Above the chart: the time axis strip is placed at the bottom of this box, so nothing may follow the canvas. */}
-    {!compact && <MarkKey spread={spreadSeen} live={fresh.length > 0 || (liveFrom !== undefined && shown !== undefined && liveFrom < shown.b)} trades={marks.shown.length > 0} calls={called.shown.length > 0} shapes={Boolean(shapes)} top={Boolean(shapeTop)} pick={Boolean(shapePick)} segments={Boolean(shapes?.segments?.length)} trailsShown={Boolean(trails?.some(t => t.line.length > 0))} holding={holding?.length ? side : undefined} />}
+    {!compact && <MarkKey madeFrom={madeFrom} spread={spreadSeen} live={fresh.length > 0 || (liveFrom !== undefined && shown !== undefined && liveFrom < shown.b)} trades={marks.shown.length > 0} calls={called.shown.length > 0} shapes={Boolean(shapes)} top={Boolean(shapeTop)} pick={Boolean(shapePick)} segments={Boolean(shapes?.segments?.length)} trailsShown={Boolean(trails?.some(t => t.line.length > 0))} holding={holding?.length ? side : undefined} />}
     {marks.hidden > 0 && <p role="status" className="muted fx-view-note">{t("fxv.marks.hidden", { n: num(marks.hidden) })}</p>}
     {called.hidden > 0 && <p role="status" className="muted fx-view-note">{t("fxv.calls.hidden", { n: num(called.hidden) })}</p>}
     {!compact && <p className="fx-view-readout" aria-live="off">{told ?? (h !== undefined
@@ -1746,7 +1756,7 @@ export function Candles({ kept, trails, holding, trial, calls, shapes, shapePick
 }
 
 /** What the marks on the chart are, only those drawn now (folded; the words say what a mark is, never what it means for a trade). */
-export function MarkKey({ spread, live, trades, calls, shapes, top, pick, segments, trailsShown, holding }: { spread?: boolean; live: boolean; trades: boolean; calls: boolean; shapes: boolean; top: boolean; pick: boolean; segments?: boolean; trailsShown?: boolean; holding?: Side }) {
+export function MarkKey({ madeFrom, spread, live, trades, calls, shapes, top, pick, segments, trailsShown, holding }: { madeFrom?: "trades"; spread?: boolean; live: boolean; trades: boolean; calls: boolean; shapes: boolean; top: boolean; pick: boolean; segments?: boolean; trailsShown?: boolean; holding?: Side }) {
   useLang();
   // Once the key has been shown, its line keeps its place when nothing is drawn (the chart moved to the past, where there is no live bar and
   // no mark in view): the chart under it does not move up by the line and down again when it is moved back (about 20px).
@@ -1761,7 +1771,7 @@ export function MarkKey({ spread, live, trades, calls, shapes, top, pick, segmen
     <summary>{t("fxk.title")}</summary>
     <ul>
       {spread && <li>{tn("fxk.spread", { glyph: <span className="fx-key-glyph fx-key-spread">▮</span>, spread: <Term name={TERM.spread} />, full: SPREAD_FULL, pips: <Term name={TERM.pips} /> })}</li>}
-      {live && <li>{tn("fxk.live", { glyph: <span className="fx-key-glyph fx-key-live">▮</span> })}</li>}
+      {live && <li>{tn(madeFrom ? keyOf("cry.key.made") : keyOf("fxk.live"), { glyph: <span className="fx-key-glyph fx-key-live">▮</span> })}</li>}
       {trades && <li>{tn("fxk.trades", { g1: <span className="fx-key-glyph fx-key-trade">▲▼</span>, g2: <span className="fx-key-glyph fx-key-trade">●</span> })}</li>}
       {calls && <li>{tn("fxk.calls", { g1: <span className="fx-key-glyph">△▽</span>, g2: <span className="fx-key-glyph">□</span> })}</li>}
       {shapes && <li>{tn("fxk.shapes", { g1: <span className="fx-key-glyph fx-key-shape">╱╲</span>, g2: <span className="fx-key-glyph fx-key-shape">○</span> })}</li>}

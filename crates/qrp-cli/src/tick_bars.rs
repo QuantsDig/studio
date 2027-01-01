@@ -397,8 +397,16 @@ struct Folded {
     lines: u64,
 }
 
-/// The bars of `width` (ms) that begin in `from`..`to`, folded from the day files.
-fn fold(source: Source, data_root: &Path, key: &str, width: i64, from: i64, to: i64) -> Folded {
+/// The bars of `width` (ms) that begin in `from`..`to`, folded from the day files. Only ticks
+/// before `until` (their own time) are taken in (`i64::MAX`: all of them).
+fn fold(
+    source: Source,
+    data_root: &Path,
+    key: &str,
+    width: i64,
+    (from, to): (i64, i64),
+    until: i64,
+) -> Folded {
     let mut done = Folded {
         bars: BTreeMap::new(),
         gaps: Vec::new(),
@@ -443,6 +451,9 @@ fn fold(source: Source, data_root: &Path, key: &str, width: i64, from: i64, to: 
             if t >= to + LATE_MS {
                 break 'files;
             }
+            if t >= until {
+                continue;
+            }
             let start = t.div_euclid(width) * width;
             if start < from || start >= to {
                 continue;
@@ -482,6 +493,42 @@ fn fold(source: Source, data_root: &Path, key: &str, width: i64, from: i64, to: 
     done
 }
 
+/// One minute made of the crypto trades written down: its open, high, low and close (the trade
+/// prices), how many lines it is made of, and the times of its first and its
+/// last trade (UTC ms).
+pub(crate) struct TradeMinute {
+    pub t: i64,
+    pub prices: [f64; 4],
+    pub ticks: u32,
+    pub first: i64,
+    pub last: i64,
+}
+
+/// The minutes of the crypto symbol `key` that begin in `from..to` (UTC ms, both on a minute),
+/// made of the trades written down, in time order. A minute with no trade has none: nothing is
+/// made up for it. The same lines [`bars`] folds, of the day files the span touches; only the
+/// trades before `until` (UTC ms, their own time) are taken in.
+pub(crate) fn crypto_minutes(
+    data_root: &Path,
+    key: &str,
+    (from, to): (i64, i64),
+    until: i64,
+) -> (Vec<TradeMinute>, u64) {
+    let folded = fold(Source::Crypto, data_root, key, 60_000, (from, to), until);
+    let minutes = folded
+        .bars
+        .iter()
+        .map(|(&t, bar)| TradeMinute {
+            t,
+            prices: [bar.bid.open, bar.bid.high, bar.bid.low, bar.bid.close],
+            ticks: bar.ticks,
+            first: bar.opened.0,
+            last: bar.closed.0,
+        })
+        .collect();
+    (minutes, folded.lines)
+}
+
 /// `GET /api/{fx,crypto}/ticks/bars/<key>/<width>/<from>/<to>`: the bars of `width` seconds (one
 /// of [`WIDTHS`]) that begin in `from`..`to` (UTC ms, `to` excluded), in the columns of the
 /// minute bars' answer (`t`, the BID and the ASK open/high/low/close; a crypto symbol's both
@@ -517,7 +564,7 @@ fn bars(
     };
     let started = Instant::now();
     Ok(previews.run(Priority::Interactive, Weight::Light, |job| {
-        let folded = fold(source, data_root, key, width, from, to);
+        let folded = fold(source, data_root, key, width, (from, to), i64::MAX);
         let bars = &folded.bars;
         let n = bars.len();
         let column = |f: &dyn Fn(&Bar) -> f64| bars.values().map(f).collect::<Vec<f64>>();

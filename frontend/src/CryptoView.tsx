@@ -2,7 +2,7 @@
 // on the crypto symbols' 1-minute bars (GET /api/crypto/…): traded prices, so no BID/ASK and no spread to show, a volume pane,
 // and a dashed line where the bars step over the weekly maintenance. Nothing here is mixed with the currency pairs' figures.
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ApiError, cryptoApi, cryptoFollowApi, cryptoTicksApi, providerApi, qqlApi, strategyApi, type StrategyVersion, type CryptoClosedWindow, type CryptoSymbols, type CryptoSymbolRow, type CryptoRecentPlace, type CryptoTrade, type CryptoTickCapture, type FxCall, type FxFollow, type FxQuote } from "./api";
+import { ApiError, cryptoApi, cryptoFollowApi, cryptoTicksApi, providerApi, qqlApi, strategyApi, type StrategyVersion, type CryptoClosedWindow, type CryptoSymbols, type CryptoSymbolRow, type CryptoRecentPlace, type CryptoTrade, type CryptoTickCapture, type FxCall, type FxFollow, type FxLiveBar, type FxQuote } from "./api";
 import CryptoSignals from "./CryptoSignals";
 import { AHEAD_DAYS, Candles, MINI_BARS, OverlayTools, ShapesPanel, UPPER_BARS, frameLabelOf, priceOnly, UPPER_WIDE, initialSpan, upperFrames, useBars, useNarrow, useShapes, useTicksHeldState, type BarsRead, type Quote } from "./FxView";
 import { cryptoShapesPath } from "./fxShapes";
@@ -12,7 +12,7 @@ import {
   tradeMarks, tradeSummary, tradedFrame, tradedFrameWithSeconds, trialTotals, type ChartFrameId, type FrameId, type TradeMark,
 } from "./fxViewLogic";
 import { CRYPTO_AI } from "./cryptoViewAi";
-import { RECENT_KEPT, TAPE, applyPush, emptyHeld, type Held, type TradeWay } from "./cryptoStream";
+import { RECENT_KEPT, TAPE, addTrades, applyPush, emptyHeld, liveOf, mergeBefore, type Held, type TradeWay } from "./cryptoStream";
 import { keyOf, plural, t, useLang } from "./i18n";
 import { num } from "./i18n/fmt";
 import { tn } from "./i18n/nodes";
@@ -79,13 +79,22 @@ export function useRecentTrades(symbol: string, on: boolean): { quote?: Quote; t
     let stop = false, polling = false, timer: ReturnType<typeof setTimeout> | undefined, frame = 0, source: EventSource | undefined, quiet: ReturnType<typeof setInterval> | undefined;
     // --- Pushed.
     let held: Held = emptyHeld;
+    // The minutes before the trades this page has (made of the files' trades, read once): asked when a run of minutes begins (the first snapshot, a Service
+    // started again, trades lost), not at each minute and not again for the same start. Where it cannot be had (an older Service, no answer) the minutes
+    // are those of the trades seen, the first of them marked as possibly short of trades.
+    let askedFor: number | undefined;
+    const backfill = (origin: number | undefined, apply: (minutes: ReturnType<typeof addTrades>) => void) => {
+      if (origin === undefined || askedFor === origin) return;
+      askedFor = origin;
+      cryptoApi.live(symbol, origin, ask.signal).then(r => { if (!stop && r && Array.isArray(r.bars) && r.bars.length > 0) apply(r.bars); }, () => {});
+    };
     const show = () => {
       if (frame) return;
       const draw = () => {
         frame = 0;
         if (stop) return;
         const now = held.seen.at(-1);
-        setState({ quote: now ? { now, seen: held.seen } : undefined, tape: held.tape, writing: held.writing, way: "push", lost: false });
+        setState({ quote: now ? { now, seen: held.seen, live: liveOf(symbol, held.minutes, held.seen) } : undefined, tape: held.tape, writing: held.writing, way: "push", lost: false });
       };
       frame = typeof requestAnimationFrame === "function" ? requestAnimationFrame(draw) : (setTimeout(draw, 16) as unknown as number);
     };
@@ -95,6 +104,8 @@ export function useRecentTrades(symbol: string, on: boolean): { quote?: Quote; t
     let writing = true;
     const seen: FxQuote[] = [];
     let tape: CryptoTrade[] = [], failed = 0;
+    // The minutes of the trades read (the place followed makes none repeat): begun again with the first read after the writing was off.
+    let minutes: FxLiveBar[] = [], origin: number | undefined;
     const wait = () => writing ? RECENT_EVERY : RECENT_NOT_WRITING_EVERY;
     const again = () => { if (!stop) timer = setTimeout(read, wait()); };
     const read = () => {
@@ -106,15 +117,19 @@ export function useRecentTrades(symbol: string, on: boolean): { quote?: Quote; t
         writing = r.writing;
         // The place is let go too: when the writing starts again, the first read gives the newest few trades, not only those after the old place
         // (which are none until a new trade comes QV).
-        if (!r.writing) { next = null; seen.length = 0; tape = []; setState(was => was.writing === false && was.tape.length === 0 && was.quote === undefined && !was.lost ? was : { tape: [], writing: false, way: "poll" }); again(); return; }
+        if (!r.writing) { next = null; seen.length = 0; tape = []; minutes = []; origin = undefined; askedFor = undefined; setState(was => was.writing === false && was.tape.length === 0 && was.quote === undefined && !was.lost ? was : { tape: [], writing: false, way: "poll" }); again(); return; }
         next = r.next;
         if (r.trades.length === 0) { setState(was => was.writing === false || was.lost ? { ...was, writing: true, lost: false } : was); again(); return; }
         for (const [t, , price] of r.trades) seen.push({ pair: symbol, bid: price, ask: price, t });
+        if (origin === undefined) { origin = Math.min(...r.trades.map(x => x[0])); minutes = addTrades([], r.trades); minutes[0] = { ...minutes[0], gap: true }; }
+        else minutes = addTrades(minutes, r.trades);
+        const began = origin;
+        backfill(began, before => { if (origin === began) { minutes = mergeBefore(minutes, before); setState(was => was.quote ? { ...was, quote: { ...was.quote, live: liveOf(symbol, minutes, seen) } } : was); } });
         // In the order received; the times put in order for the bars (a trade may come a little after a later one).
         seen.sort((a, b) => a.t - b.t);
         if (seen.length > RECENT_KEPT) seen.splice(0, seen.length - RECENT_KEPT);
         tape = [...r.trades].reverse().concat(tape).slice(0, TAPE);
-        setState({ quote: { now: seen.at(-1)!, seen: [...seen] }, tape, writing: true, way: "poll", lost: false });
+        setState({ quote: { now: seen.at(-1)!, seen: [...seen], live: liveOf(symbol, minutes, seen) }, tape, writing: true, way: "poll", lost: false });
         again();
       }, e => {
         // Refused to a LAN peer: there it is not asked again (a failure of a moment is, at the next second).
@@ -131,6 +146,9 @@ export function useRecentTrades(symbol: string, on: boolean): { quote?: Quote; t
       const handler = (type: string) => (e: MessageEvent) => {
         heard = performance.now();
         try { held = applyPush(held, symbol, type, JSON.parse(e.data)); } catch { return; }
+        const origin = held.origin;
+        if (origin === undefined) askedFor = undefined;
+        backfill(origin, before => { if (held.origin === origin) { held = { ...held, minutes: mergeBefore(held.minutes ?? [], before) }; show(); } });
         show();
       };
       for (const type of ["snapshot", "trades", "writing"]) source.addEventListener(type, handler(type) as EventListener);
@@ -570,7 +588,7 @@ function SymbolChart({ symbol, first, last, follow, closed, onShown }: { symbol:
     {seconds && <p className="second-bars-note" role="note">{secondBarsNote()}</p>}
     <Candles kept={kept} trial={tried.trial} calls={calls} shapes={sh.shapesOn ? sh.shapes : undefined} shapeTop={sh.shapeTop}
       shapePick={sh.shapesOn && sh.shapes && typeof sh.shapePick === "number" ? sh.shapes.candidates[sh.shapePick] : undefined} closed={closed} version={version} side="mid" span={span} setSpan={setSpan} pip={1} frame={keptFrame} first={barsFirst} end={end}
-      quote={recent.quote} overlay={overlay} onDraw={() => {}} minSpan={ticks ? MINUTE : 30 * MINUTE}
+      quote={recent.quote} takenTo={isSecondFrame(keptFrame) ? undefined : last} madeFrom="trades" overlay={overlay} onDraw={() => {}} minSpan={ticks ? MINUTE : 30 * MINUTE}
       emptyAction={!isSecondFrame(keptFrame) && last < span.from ? <button type="button" className="secondary" onClick={toBars}>{t("cry.behind.toBars")}</button> : undefined} />
     {/* On a phone, under the main chart (as the currency chart's). */}
     {upper && narrow && uppers.length > 0 && upperRow}
