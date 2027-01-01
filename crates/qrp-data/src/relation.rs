@@ -82,6 +82,13 @@ impl<'a> Columns<'a> {
             Columns::Sealed(sealed) => sealed.batch(),
         }
     }
+
+    /// Reads the columns `cs` of a sealed segment through one opening of its file (a mapped segment has nothing to open).
+    fn together(self, cs: &[usize]) {
+        if let Columns::Sealed(sealed) = self {
+            sealed.together(cs);
+        }
+    }
 }
 
 impl Debug for Columns<'_> {
@@ -144,6 +151,11 @@ impl<'a> Chunk<'a> {
     /// These rows as a record batch (new column handles; the data is still not copied).
     pub fn to_batch(&self) -> RecordBatch {
         self.segment.batch().slice(self.start, self.len)
+    }
+
+    /// The columns `cs` are about to be read: a sealed segment reads them through one opening of its file.
+    fn together(&self, cs: &[usize]) {
+        self.segment.together(cs);
     }
 
     fn dates(&self, column: usize) -> &'a [i32] {
@@ -341,6 +353,7 @@ pub struct BarColumns<'a> {
 
 impl<'a> BarColumns<'a> {
     pub fn new(chunk: &Chunk<'a>) -> Self {
+        chunk.together(&[1, 2, 3, 4, 5, 6, 7]);
         BarColumns {
             session_dates: chunk.dates(1),
             open: chunk.f64s(2),
@@ -355,6 +368,7 @@ impl<'a> BarColumns<'a> {
     /// Only the session dates and closes of a `daily_market` chunk (what the population
     /// rules read per cell), without the other column handles.
     pub fn closes(chunk: &Chunk<'a>) -> (&'a [i32], &'a [f64]) {
+        chunk.together(&[1, 5]);
         (chunk.dates(1), chunk.f64s(5))
     }
 }
@@ -422,6 +436,7 @@ pub struct FactorColumns<'a> {
 
 impl<'a> FactorColumns<'a> {
     pub fn new(chunk: &Chunk<'a>) -> Self {
+        chunk.together(&[1, 2]);
         FactorColumns {
             session_dates: chunk.dates(1),
             adjustment_factor: chunk.nullable_f64(2),
@@ -764,6 +779,7 @@ pub struct ValuationColumns<'a> {
 
 impl<'a> ValuationColumns<'a> {
     pub fn new(chunk: &Chunk<'a>) -> Self {
+        chunk.together(&[1, 2]);
         ValuationColumns {
             session_dates: chunk.dates(1),
             market_cap: chunk.nullable_f64(2),

@@ -474,6 +474,40 @@ pub(crate) fn is_sealed(file: &File) -> io::Result<bool> {
     Ok(read_exact_at(file, &mut magic, 0).is_ok() && &magic == MAGIC)
 }
 
+/// How often a file that cannot be opened for want of open files (the process's or the system's) is tried, and the wait between.
+const OPEN_TRIES: u32 = 6;
+const OPEN_WAIT: Duration = Duration::from_millis(20);
+
+/// Whether the error is the process (or the system) being out of open files: other reads close theirs in a moment.
+fn out_of_files(error: &io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        matches!(error.raw_os_error(), Some(23 | 24))
+    }
+    #[cfg(windows)]
+    {
+        matches!(error.raw_os_error(), Some(4))
+    }
+}
+
+/// Opens with a few tries (about 100 ms at most) while the error is "out of open files". Any other error, and the last one, is
+/// returned: a column is never read from a file that was not opened.
+fn open_again<T>(
+    mut attempt: impl FnMut() -> io::Result<T>,
+    sleep: &dyn Fn(Duration),
+) -> io::Result<T> {
+    let mut tried = 1;
+    loop {
+        match attempt() {
+            Err(error) if out_of_files(&error) && tried < OPEN_TRIES => {
+                tried += 1;
+                sleep(OPEN_WAIT);
+            }
+            other => return other,
+        }
+    }
+}
+
 fn read_exact_at(file: &File, buffer: &mut [u8], offset: u64) -> io::Result<()> {
     #[cfg(unix)]
     {
@@ -492,6 +526,12 @@ fn read_exact_at(file: &File, buffer: &mut [u8], offset: u64) -> io::Result<()> 
         }
         Ok(())
     }
+}
+
+// How many times this thread opened a sealed file for a read (tests count them).
+#[cfg(test)]
+thread_local! {
+    static OPENED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 static DECRYPTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -685,9 +725,17 @@ impl Drop for Plain {
 }
 
 /// An open sealed file: its columns are decrypted one by one, each when first read.
+///
+/// The file is not held open: it is opened for the read of a column and closed after it, so that a view of thousands of
+/// sealed segments holds no file for them (a process may open a few hundred to a few thousand files at once, and a view held one
+/// for every segment). What was opened first is remembered (its length and the tag of its header), and a file opened later that is
+/// not the same is an error, never a column read from it. The view's `readers/<n>.lock` keeps the file on disk while the view is
+/// open (garbage collection leaves the files of an open view), as it does for a [`crate::store::Window`], which maps them again later.
 pub(crate) struct Sealed {
     path: PathBuf,
-    file: File,
+    /// The length of the file and the tag of its header when the view opened it.
+    len: u64,
+    header_tag: [u8; TAG],
     key: LessSafeKey,
     rows: usize,
     schema: SchemaRef,
@@ -703,7 +751,8 @@ impl Sealed {
         let count = schema.fields().len();
         let mut header = vec![0u8; header_len(count) + TAG];
         read_exact_at(&file, &mut header, 0).map_err(|_| corrupt("sealed header"))?;
-        let tag = Tag::try_from(&header[header_len(count)..]).expect("tag length");
+        let tag_bytes = header[header_len(count)..].to_vec();
+        let tag = Tag::try_from(&tag_bytes[..]).expect("tag length");
         header.truncate(header_len(count));
         let u32_at = |at: usize| u32::from_le_bytes(header[at..at + 4].try_into().expect("4"));
         let u64_at = |at: usize| u64::from_le_bytes(header[at..at + 8].try_into().expect("8"));
@@ -716,12 +765,15 @@ impl Sealed {
             .map(|c| (u64_at(fixed + 12 + c * 16), u64_at(fixed + 20 + c * 16)))
             .collect();
         let key = file_key(key, &header[MAGIC.len()..fixed]);
+        let header_tag: [u8; TAG] = <[u8; TAG]>::try_from(tag_bytes).expect("tag length");
         key.open_in_place_separate_tag(header_nonce(), Aad::from(&header[..]), tag, &mut [], 0..)
             .map_err(|_| Error::KeyMismatch)?;
+        let len = file.metadata()?.len();
         Ok(Sealed {
             path: path.to_owned(),
             key,
-            file,
+            len,
+            header_tag,
             rows,
             schema: schema.clone(),
             places,
@@ -738,6 +790,21 @@ impl Sealed {
     /// machine's, or changed) is a corrupt Data Plane: the view was opened with it, so this
     /// panics as a mapped file's lost pages would.
     pub(crate) fn column(&self, c: usize) -> &ArrayRef {
+        self.column_via(c, &mut None)
+    }
+
+    /// The columns `cs` read together: the file is opened once for those not read yet (and closed when they are). Each is the same
+    /// as [`Sealed::column`] would return.
+    pub(crate) fn together(&self, cs: &[usize]) {
+        let mut file = None;
+        for &c in cs {
+            self.column_via(c, &mut file);
+        }
+    }
+
+    /// As [`Sealed::column`], with the file opened for it kept in `file` for the next column of the same read (the file is opened
+    /// once for the columns a read takes together, and closed when the read is over).
+    fn column_via(&self, c: usize, file: &mut Option<File>) -> &ArrayRef {
         self.columns[c].get_or_init(|| {
             // A column this process still holds is shared, not decrypted again (published
             // files are never rewritten, so the path names the bytes). The lock is not held
@@ -767,7 +834,7 @@ impl Sealed {
             // The mark is taken off, and the waiting threads woken, when this ends (also by a panic).
             let _flight = Flight(name.clone());
             let column = self
-                .read(c)
+                .read_via(c, file)
                 .unwrap_or_else(|error| panic!("{}: column {c}: {error}", self.path.display()));
             let bytes = self.places[c].1 as usize;
             let mut shared = SHARED.lock().expect("shared columns lock");
@@ -810,14 +877,45 @@ impl Sealed {
     /// Every column, as a record batch.
     pub(crate) fn batch(&self) -> &RecordBatch {
         self.whole.get_or_init(|| {
+            // One opening of the file for all the columns.
+            let mut file = None;
             let columns = (0..self.places.len())
-                .map(|c| self.column(c).clone())
+                .map(|c| self.column_via(c, &mut file).clone())
                 .collect();
             RecordBatch::try_new(self.schema.clone(), columns).expect("columns of the schema")
         })
     }
 
+    /// The file, opened for a read: the one the view opened (the same length and the same header tag), or an error (it could not be
+    /// opened, or it is another file). A process out of open files is waited for a moment ([`open_again`]).
+    fn opened(&self) -> Result<File> {
+        #[cfg(test)]
+        OPENED.with(|n| n.set(n.get() + 1));
+        let corrupt = |what: String| Error::Corrupt(format!("{}: {what}", self.path.display()));
+        let file = open_again(|| File::open(&self.path), &std::thread::sleep)
+            .map_err(|error| corrupt(format!("sealed file cannot be opened again: {error}")))?;
+        let length = file
+            .metadata()
+            .map_err(|error| corrupt(format!("sealed file cannot be looked at: {error}")))?
+            .len();
+        let mut tag = [0u8; TAG];
+        let at = header_len(self.places.len()) as u64;
+        read_exact_at(&file, &mut tag, at)
+            .map_err(|error| corrupt(format!("sealed header cannot be read again: {error}")))?;
+        if length != self.len || tag != self.header_tag {
+            return Err(corrupt(
+                "the sealed file is not the one the view opened".to_owned(),
+            ));
+        }
+        Ok(file)
+    }
+
+    #[cfg(test)]
     fn read(&self, c: usize) -> Result<ArrayRef> {
+        self.read_via(c, &mut None)
+    }
+
+    fn read_via(&self, c: usize, file: &mut Option<File>) -> Result<ArrayRef> {
         let corrupt = |what: &str| Error::Corrupt(format!("{}: {what}", self.path.display()));
         let (offset, length) = self.places[c];
         let parts = (length as usize).div_ceil(PART);
@@ -825,8 +923,12 @@ impl Sealed {
         // arrays point into it, as a plain file's point into the file's mapping.
         let mut plain = Plain::of(length as usize)?;
         let mut tags = vec![0u8; parts * TAG];
-        read_exact_at(&self.file, &mut plain[..length as usize], offset)
-            .and_then(|()| read_exact_at(&self.file, &mut tags, offset + length))
+        if file.is_none() {
+            *file = Some(self.opened()?);
+        }
+        let file = file.as_ref().expect("opened above");
+        read_exact_at(file, &mut plain[..length as usize], offset)
+            .and_then(|()| read_exact_at(file, &mut tags, offset + length))
             .map_err(|_| corrupt("sealed column"))?;
         let (columns, rows) = (self.places.len() as u32, self.rows as u64);
         for (p, part) in plain[..length as usize].chunks_mut(PART).enumerate() {
@@ -957,6 +1059,166 @@ mod tests {
             Sealed::open(&path, File::open(&path).unwrap(), &batch.schema(), &key),
             Err(Error::KeyMismatch)
         ));
+    }
+
+    /// How many of this process's open files are this file (other tests open files of their own meanwhile).
+    #[cfg(target_os = "linux")]
+    fn open_files_of(path: &std::path::Path) -> usize {
+        let path = path.canonicalize().unwrap();
+        std::fs::read_dir("/proc/self/fd").map_or(0, |entries| {
+            entries
+                .filter_map(Result::ok)
+                .filter(|entry| std::fs::read_link(entry.path()).is_ok_and(|to| to == path))
+                .count()
+        })
+    }
+
+    /// A sealed file holds no file open: opened, it adds none; a column read opens it and closes it again.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_sealed_file_holds_no_file_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let batch = batch(2_000);
+        let key = [5u8; 32];
+        let path = dir.path().join("held.arrow");
+        std::fs::write(&path, seal(&batch, &key).unwrap()).unwrap();
+        let sealed =
+            Sealed::open(&path, File::open(&path).unwrap(), &batch.schema(), &key).unwrap();
+        assert_eq!(open_files_of(&path), 0, "nothing is held after the open");
+        assert_eq!(sealed.column(1), batch.column(1));
+        assert_eq!(
+            open_files_of(&path),
+            0,
+            "nothing is held after a column is read"
+        );
+        assert_eq!(sealed.batch(), &batch);
+        assert_eq!(open_files_of(&path), 0, "nor after the whole batch");
+    }
+
+    /// The columns a read takes together share one opening of the file: `batch` opens it once for all of them, a column read by
+    /// itself opens it once, and a column already read opens nothing.
+    #[test]
+    fn the_columns_of_one_batch_are_read_through_one_opening() {
+        let dir = tempfile::tempdir().unwrap();
+        let batch = batch(2_500);
+        let key = [8u8; 32];
+        let make = |name: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, seal(&batch, &key).unwrap()).unwrap();
+            Sealed::open(&path, File::open(&path).unwrap(), &batch.schema(), &key).unwrap()
+        };
+        let opened = || OPENED.with(std::cell::Cell::get);
+        let whole = make("whole.arrow");
+        let before = opened();
+        assert_eq!(whole.batch(), &batch);
+        assert_eq!(opened() - before, 1, "two columns, one opening");
+        assert_eq!(whole.batch(), &batch);
+        assert_eq!(whole.column(0), batch.column(0));
+        assert_eq!(opened() - before, 1, "what is read is not opened again");
+        let alone = make("alone.arrow");
+        let before = opened();
+        assert_eq!(alone.column(1), batch.column(1));
+        assert_eq!(opened() - before, 1);
+        let together = make("together.arrow");
+        let before = opened();
+        together.together(&[0, 1]);
+        assert_eq!(
+            opened() - before,
+            1,
+            "two columns read together, one opening"
+        );
+        assert_eq!(together.column(0), batch.column(0));
+        assert_eq!(together.column(1), batch.column(1));
+        together.together(&[0, 1]);
+        assert_eq!(opened() - before, 1, "what is read is not opened again");
+        // The column read by itself first: the rest of the batch opens it once more.
+        assert_eq!(alone.batch(), &batch);
+        assert_eq!(opened() - before, 2);
+    }
+
+    /// What cannot be opened again is an error, never a column made of nothing: the file is gone, or it is not the one that was
+    /// opened (another file in its place, the same file cut short).
+    #[test]
+    fn a_file_that_cannot_be_opened_again_or_is_another_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let batch = batch(3_000);
+        let key = [6u8; 32];
+        let bytes = seal(&batch, &key).unwrap();
+        let open = |name: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, &bytes).unwrap();
+            let sealed =
+                Sealed::open(&path, File::open(&path).unwrap(), &batch.schema(), &key).unwrap();
+            (path, sealed)
+        };
+        // Gone.
+        let (path, sealed) = open("gone.arrow");
+        std::fs::remove_file(&path).unwrap();
+        let error = sealed.read(1).expect_err("an error");
+        assert!(
+            matches!(&error, Error::Corrupt(why) if why.contains("cannot be opened again")),
+            "{error}"
+        );
+        let panicked =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sealed.column(1).len()));
+        assert!(panicked.is_err(), "no column of nothing is returned");
+        // Another sealed file of the same shape (another salt) in its place: noticed by the header's tag, the length being the same.
+        let (path, sealed) = open("replaced.arrow");
+        let other = seal(&batch, &key).unwrap();
+        assert_eq!(other.len(), bytes.len());
+        assert_ne!(other, bytes);
+        std::fs::write(&path, &other).unwrap();
+        let error = sealed.read(1).expect_err("an error");
+        assert!(
+            matches!(&error, Error::Corrupt(why) if why.contains("not the one the view opened")),
+            "{error}"
+        );
+        // Cut short.
+        let (path, sealed) = open("cut.arrow");
+        std::fs::write(&path, &bytes[..bytes.len() - 40]).unwrap();
+        assert!(matches!(sealed.read(1), Err(Error::Corrupt(_))));
+        // Unchanged: read as before.
+        let (_, sealed) = open("same.arrow");
+        assert_eq!(&sealed.read(1).unwrap(), batch.column(1));
+    }
+
+    /// A process out of open files is waited for a little, and nothing else is tried again.
+    #[test]
+    fn running_out_of_open_files_is_waited_for_and_nothing_else_is() {
+        let slept = std::cell::Cell::new(0u32);
+        let sleep = |_: Duration| slept.set(slept.get() + 1);
+        let out = || io::Error::from_raw_os_error(if cfg!(windows) { 4 } else { 24 });
+        let mut left = 2;
+        let done = open_again(
+            || {
+                if left > 0 {
+                    left -= 1;
+                    Err(out())
+                } else {
+                    Ok(1)
+                }
+            },
+            &sleep,
+        );
+        assert_eq!(done.unwrap(), 1);
+        assert_eq!(slept.get(), 2);
+        slept.set(0);
+        let tries = std::cell::Cell::new(0u32);
+        let failed: io::Result<()> = open_again(
+            || {
+                tries.set(tries.get() + 1);
+                Err(out())
+            },
+            &sleep,
+        );
+        assert!(failed.is_err());
+        assert_eq!(tries.get(), OPEN_TRIES);
+        assert!(OPEN_WAIT * (OPEN_TRIES - 1) <= Duration::from_millis(150));
+        slept.set(0);
+        let other: io::Result<()> =
+            open_again(|| Err(io::Error::from(io::ErrorKind::NotFound)), &sleep);
+        assert!(other.is_err());
+        assert_eq!(slept.get(), 0);
     }
 
     /// Drops the latest columns, as reading many other columns does.

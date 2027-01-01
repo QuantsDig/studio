@@ -553,3 +553,158 @@ fn a_declared_relation_is_sealed_when_its_declaration_says_so() {
     );
     assert_eq!(levels("mock.kept.v1"), expected);
 }
+
+/// A view that is open keeps what it reads while the Data Plane is changed under it: the files it has not read yet are still
+/// there when it reads them (the reader lock of the view keeps garbage collection from them, though no file is held open), and
+/// the rows are those it was opened with. Once it is let go, a later change removes them.
+#[test]
+fn an_open_view_reads_the_same_rows_after_the_plane_is_changed_and_cleaned() {
+    let scope = scoped(None);
+    let plain_root = tempfile::tempdir().unwrap();
+    let plain = DataPlane::new(plain_root.path());
+    fill(&plain);
+    let expected = closes(&plain.open_view().unwrap());
+    let keys = tempfile::tempdir().unwrap();
+    scope.install(Arc::new(FileKeys::new(keys.path())));
+    let root = tempfile::tempdir().unwrap();
+    let plane = DataPlane::new(root.path());
+    plane.seal(true).unwrap();
+    fill(&plane);
+    let names = || -> std::collections::BTreeSet<String> {
+        fs::read_dir(root.path().join("data-plane/files"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect()
+    };
+    // Opened, and not read: nothing of it is decrypted yet.
+    let view = plane.open_view().unwrap();
+    let opened = names();
+    // The files that are sealed (the others may be kept by the views that follow, as the instrument list is).
+    let sealed: Vec<String> = opened
+        .iter()
+        .filter(|name| {
+            fs::read(root.path().join("data-plane/files").join(name))
+                .is_ok_and(|bytes| bytes.starts_with(b"QRPSEAL1"))
+        })
+        .cloned()
+        .collect();
+    assert!(sealed.len() >= 4, "{sealed:?}");
+    // The plane is changed under it: every segment written again plain, and a day more (each publish cleans up).
+    plane.seal(false).unwrap();
+    publish(&plane, vec![row("2024-03-01", "13010", 120.0)]);
+    publish(&plane, vec![row("2024-03-04", "13010", 121.0)]);
+    let now = names();
+    assert!(
+        opened.is_subset(&now),
+        "the files of the open view are still there: {:?}",
+        opened.difference(&now).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        closes(&view),
+        expected,
+        "read after the change, the same rows"
+    );
+    // Let go, and the next change cleans them up.
+    drop(view);
+    publish(&plane, vec![row("2024-03-05", "13010", 122.0)]);
+    let later = names();
+    assert!(
+        sealed.iter().all(|name| !later.contains(name)),
+        "the files nobody holds are removed"
+    );
+}
+
+/// A process with no file left to open does not read a column of nothing: the read is an error (a panic with the file's name, as a
+/// mapped file's lost pages are), and once files are free again the same rows are read. The limit is set in a child process, so
+/// that the other tests keep theirs.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_process_out_of_open_files_fails_the_read_and_reads_again_when_files_are_free() {
+    if std::env::var_os("QRP_OUT_OF_FILES_CHILD").is_none() {
+        let exe = std::env::current_exe().unwrap();
+        let status = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("ulimit -n 256; exec \"$0\" --exact a_process_out_of_open_files_fails_the_read_and_reads_again_when_files_are_free --test-threads=1")
+            .arg(exe)
+            .env("QRP_OUT_OF_FILES_CHILD", "1")
+            .status()
+            .unwrap();
+        assert!(status.success(), "the child failed");
+        return;
+    }
+    let scope = scoped(None);
+    let plain_root = tempfile::tempdir().unwrap();
+    let plain = DataPlane::new(plain_root.path());
+    fill(&plain);
+    let expected = closes(&plain.open_view().unwrap());
+    let keys = tempfile::tempdir().unwrap();
+    scope.install(Arc::new(FileKeys::new(keys.path())));
+    let root = tempfile::tempdir().unwrap();
+    let plane = DataPlane::new(root.path());
+    plane.seal(true).unwrap();
+    fill(&plane);
+    let view = plane.open_view().unwrap();
+    // Every file the process may open is taken.
+    let mut taken = Vec::new();
+    while let Ok(file) = fs::File::open("/dev/null") {
+        taken.push(file);
+    }
+    assert!(taken.len() > 10);
+    let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| closes(&view)));
+    let message = match read {
+        Ok(rows) => panic!("the read went on with {} rows, without a file", rows.len()),
+        Err(payload) => payload
+            .downcast_ref::<String>()
+            .cloned()
+            .unwrap_or_default(),
+    };
+    assert!(message.contains("cannot be opened again"), "{message}");
+    // Free again: the same rows.
+    drop(taken);
+    assert_eq!(closes(&view), expected);
+}
+
+/// A read that failed (a file missing, as when it was taken away by hand) leaves the view and the process as they were: the same
+/// view reads the same rows once the file is back, with no start again. No lock is poisoned, no column of the failed read is kept
+/// (the read of it is begun again), and a view opened afterwards reads the same too.
+#[test]
+fn a_failed_read_leaves_the_view_able_to_read_once_the_file_is_back() {
+    let scope = scoped(None);
+    let plain_root = tempfile::tempdir().unwrap();
+    let plain = DataPlane::new(plain_root.path());
+    fill(&plain);
+    let expected = closes(&plain.open_view().unwrap());
+    let keys = tempfile::tempdir().unwrap();
+    scope.install(Arc::new(FileKeys::new(keys.path())));
+    let root = tempfile::tempdir().unwrap();
+    let plane = DataPlane::new(root.path());
+    plane.seal(true).unwrap();
+    fill(&plane);
+    let view = plane.open_view().unwrap();
+    let files = root.path().join("data-plane/files");
+    let aside = root.path().join("aside");
+    fs::create_dir_all(&aside).unwrap();
+    let market: Vec<_> = fs::read_dir(&files)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .filter(|name| name.to_string_lossy().contains("-daily_market-"))
+        .collect();
+    assert!(!market.is_empty());
+    for name in &market {
+        fs::rename(files.join(name), aside.join(name)).unwrap();
+    }
+    // Twice: the second failure is the same one, not a lock left poisoned by the first.
+    for _ in 0..2 {
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| closes(&view)));
+        let message = failed
+            .err()
+            .and_then(|payload| payload.downcast_ref::<String>().cloned())
+            .expect("the read is an error, not rows of nothing");
+        assert!(message.contains("cannot be opened again"), "{message}");
+    }
+    for name in &market {
+        fs::rename(aside.join(name), files.join(name)).unwrap();
+    }
+    assert_eq!(closes(&view), expected, "the same view, the file back");
+    assert_eq!(closes(&plane.open_view().unwrap()), expected);
+}
