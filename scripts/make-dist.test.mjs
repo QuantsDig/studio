@@ -574,3 +574,25 @@ test("--connectors-dir: the account declaration is held to the version of the tr
   assert.match(r.stderr, /gmo-fx: the version of .*\/make-dist-gmo-fx\/Cargo\.toml \(0\.7\.0\) is not the declaration's \(0\.7\.2\)/);
   assert.equal(r.log, "");
 });
+
+test("--public-commit: handed to the kit build when it is HEAD; without it the kit build gets no commit; one that is not HEAD stops before any build", () => {
+  const f = fixture({ sources: true });
+  fs.writeFileSync(path.join(f.root, ".gitignore"), "target/\ndist/\n");
+  commit(f);
+  const head = spawnSync("git", ["rev-parse", "HEAD"], { cwd: f.root, encoding: "utf8" }).stdout.trim();
+  const plain = run(f, []);
+  assert.equal(plain.status, 0, plain.stderr);
+  assert.match(plain.log, /provider-kit\.mjs build --out [^\n]*provider-kit\n/);
+  assert.doesNotMatch(plain.log, /--public-commit/);
+  fs.rmSync(plain.out, { recursive: true });
+  const named = run(f, ["--public-commit", head]);
+  assert.equal(named.status, 0, named.stderr);
+  assert.match(named.log, new RegExp(`provider-kit\\.mjs build --out [^\\n]*provider-kit --public-commit ${head}\\n`));
+  fs.rmSync(named.out, { recursive: true });
+  const other = run(f, ["--public-commit", "0".repeat(40)]);
+  assert.equal(other.status, 1);
+  assert.match(other.stderr, /--public-commit 0{40} is not HEAD/);
+  assert.equal(other.log, "", "nothing is built before the stop");
+  assert.equal(fs.existsSync(other.out), false);
+  assert.equal(run(f, ["--public-commit"]).status, 2);
+});

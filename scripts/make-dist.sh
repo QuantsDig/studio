@@ -14,7 +14,13 @@
 # The paths of the builder's home are not left in the binary.
 # Refuses a dirty working tree and an existing out-dir. Needs node and npm.
 #
-#   scripts/make-dist.sh <out-dir> [--direct-read] [--with-demo] [--handed-out] [--without-connectors | --connectors-dir <dir> [--connector-sources <file>]]
+#   scripts/make-dist.sh <out-dir> [--direct-read] [--with-demo] [--handed-out] [--without-connectors | --connectors-dir <dir> [--connector-sources <file>]] [--public-commit <sha>]
+#
+# --public-commit <sha> (40 hex digits) says that this commit is the one in the public repository: the links of provider-kit/
+# that go outside the kit are then the addresses of that commit (scripts/provider-kit.mjs). It must be HEAD (the tree is clean
+# already: this stops on a dirty one) or the make stops at the start. Without it the kit names those files by their path in
+# the repository, with no address and no commit, and the make never looks at tags. Whether the commit is in the public repository
+# is for the release procedure to make sure (docs/release/README.md); nothing is fetched here.
 #
 # --direct-read builds the command with the older direct moomoo read of an account saved
 # before providers (the feature `direct-read`): for one's own machine that has such an account.
@@ -65,7 +71,7 @@
 set -eu
 
 usage() {
-    echo "usage: scripts/make-dist.sh <out-dir> [--direct-read] [--with-demo] [--handed-out] [--without-connectors | --connectors-dir <dir> [--connector-sources <file>]]" >&2
+    echo "usage: scripts/make-dist.sh <out-dir> [--direct-read] [--with-demo] [--handed-out] [--without-connectors | --connectors-dir <dir> [--connector-sources <file>]] [--public-commit <sha>]" >&2
     exit 2
 }
 [ "$#" -ge 1 ] || usage
@@ -77,6 +83,7 @@ handed_out=
 without_connectors=
 connectors_dir=
 connector_sources=
+public_commit=
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --direct-read) feature_list="${feature_list:+$feature_list,}direct-read" ;;
@@ -87,6 +94,12 @@ while [ "$#" -gt 0 ]; do
             [ "$#" -ge 2 ] && [ -n "$2" ] || usage
             [ -z "$connectors_dir" ] || usage
             connectors_dir=$2
+            shift
+            ;;
+        --public-commit)
+            [ "$#" -ge 2 ] && [ -n "$2" ] || usage
+            [ -z "$public_commit" ] || usage
+            public_commit=$2
             shift
             ;;
         --connector-sources)
@@ -129,6 +142,10 @@ if [ -n "$(git -C "$root" status --porcelain)" ]; then
 fi
 if [ -e "$out" ]; then
     echo "make-dist: $out already exists" >&2
+    exit 1
+fi
+if [ -n "$public_commit" ] && [ "$public_commit" != "$(git -C "$root" rev-parse HEAD)" ]; then
+    echo "make-dist: --public-commit $public_commit is not HEAD ($(git -C "$root" rev-parse HEAD)); the kit's links would point at texts that are not these" >&2
     exit 1
 fi
 
@@ -306,7 +323,11 @@ else
     node "$root/scripts/third-party-notices.mjs" --out "$out/THIRD-PARTY-NOTICES.txt" --without-connectors
 fi
 # How to write a provider of one's own, for the person and their AI (docs/provider-guide/README.md §8).
-node "$root/scripts/provider-kit.mjs" build --out "$out/provider-kit"
+if [ -n "$public_commit" ]; then
+    node "$root/scripts/provider-kit.mjs" build --out "$out/provider-kit" --public-commit "$public_commit"
+else
+    node "$root/scripts/provider-kit.mjs" build --out "$out/provider-kit"
+fi
 # The terms of use (LICENSE) and the data-handling document (PRIVACY) made from docs/legal/terms.md and privacy.md,
 # directly under the root as the notices are;
 # the desktop app bundles this dist, so they reach its installer too. A dist without them stops here.
