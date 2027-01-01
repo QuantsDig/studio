@@ -72,6 +72,7 @@ const SEND_REASON: Record<string, string> = {
   HELD_OVER: "保留", PASSED: "見送り",
   ACCOUNT_POWER_SHORT: "口座の買付余力が足りない", NOT_A_MULTIPLE_OF_UNIT: "株数が売買単位の倍数でない", INSTRUMENT_NOT_MAPPED: "プロバイダーの銘柄に写せない",
   NOT_AT_PROVIDER: "プロバイダーに記録がない", RECORD_GONE: "プロバイダーに記録が残っていない。口座で確かめてください",
+  SELL_OVER_HOLDING: "口座の保有を超える売り。株数は変えず出さない", POSITIONS_UNREADABLE: "口座の保有を読めなかった", POSITIONS_NOT_SEEN: "口座の保有にこの銘柄が見えない",
   FILL_PRICE_UNAVAILABLE: "約定の価格が取れていない", CANCELLED: "一部だけ約定して取り消し", EXPIRED: "一部だけ約定して期限切れ",
 };
 /** An order's state in words, with its reason. */
@@ -200,6 +201,12 @@ function SendBox({ account, proposals, onSent }: { account: BoundAccount; propos
       .finally(() => setBusy(false));
   };
   const counted = (state: string) => result?.sent?.orders.filter(o => o.state === state).length ?? 0;
+  // A SELL left proposed because the account's holdings could not be read, or did not show its instrument, is told apart from an
+  // order the provider was too busy for.
+  const heldBack = (o: { state: string; reason?: string | null }) => o.state === "PROPOSED" && (o.reason === "POSITIONS_UNREADABLE" || o.reason === "POSITIONS_NOT_SEEN");
+  const unread = result?.sent?.orders.filter(heldBack).length ?? 0;
+  const busyLeft = counted("PROPOSED") - unread;
+  const buysSent = result?.sent?.orders.filter(o => o.side === "BUY" && o.state === "SENT").length ?? 0;
   return <div className="report-send">
     {waiting.length > 0 && !asking && <p>
       <button type="button" disabled={busy} onClick={() => setAsking(true)}>寄付きの成行で送る（{waiting.length}件）</button>
@@ -214,9 +221,10 @@ function SendBox({ account, proposals, onSent }: { account: BoundAccount; propos
     {result?.error && <p role="alert">送れませんでした: {result.error}</p>}
     {result?.sent && <div role="status">
       <p>{result.sent.orders.length === 0 ? "送る注文案はありませんでした。"
-        : `送信済み${counted("SENT")}・断られた${counted("REJECTED")}・確かめ中${counted("UNKNOWN")}・出さなかった${counted("SKIPPED")}${counted("PROPOSED") ? `・混んでいて出せなかった${counted("PROPOSED")}（もう一度押すと出します）` : ""}。`}</p>
+        : `送信済み${counted("SENT")}・断られた${counted("REJECTED")}・確かめ中${counted("UNKNOWN")}・出さなかった${counted("SKIPPED")}${busyLeft ? `・混んでいて出せなかった${busyLeft}（もう一度押すと出します）` : ""}${unread ? `・口座の保有が確かめられず出せなかった売り${unread}` : ""}。`}</p>
+      {unread > 0 && <p role="alert">売りは出していません。{buysSent > 0 ? "買いは出ています。" : ""}口座の保有が確かめられた時だけ売りを出します。寄付きの締め切り（日本時間8:59）までにもう一度押して売りが出なければ、その日の売りは出せません。</p>}
       {result.sent.orders.length > 0 && <ul className="report-order-lines">{result.sent.orders.map(o => <li key={o.client_id}>
-        {instrumentCode(o.instrument_id)} {o.side === "BUY" ? "買い" : "売り"} {yen(o.quantity)}株: {o.state === "PROPOSED" ? "混んでいて出せなかった" : stateText(o)}
+        {instrumentCode(o.instrument_id)} {o.side === "BUY" ? "買い" : "売り"} {yen(o.quantity)}株: {o.state === "PROPOSED" ? (heldBack(o) ? `出せなかった（${SEND_REASON[o.reason ?? ""] ?? o.reason}）` : "混んでいて出せなかった") : stateText(o)}
       </li>)}</ul>}
       {counted("UNKNOWN") > 0 && <p className="muted">確かめ中の注文は、もう一度は送りません。プロバイダーの注文一覧で確かめてください。</p>}
     </div>}

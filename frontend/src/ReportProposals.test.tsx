@@ -94,6 +94,32 @@ it("sends the orders still to go at a second press and says what the provider an
   expect(within(section).queryByRole("button", { name: /寄付きの成行で送る/ })).toBeNull();
 });
 
+it("says a SELL over the account's holding was left out whole, and SELLs the account's holdings did not let go are not called busy", async () => {
+  vi.stubGlobal("fetch", vi.fn(async (url: RequestInfo | URL) => {
+    const u = String(url);
+    if (u === "/api/accounts") return json({ accounts: [account] });
+    if (u === "/api/accounts/a1/proposals") return json(proposals(buy("SEND")));
+    if (u === "/api/accounts/a1/proposals/send") return json({ account_id: "a1", decision_day: "2026-11-24", orders: [
+      { operation_id: "o20", client_id: "s1", instrument_id: "JP_6758", side: "SELL", quantity: 200, state: "SKIPPED", reason: "SELL_OVER_HOLDING" },
+      { operation_id: "o20", client_id: "s2", instrument_id: "JP_6501", side: "SELL", quantity: 100, state: "PROPOSED", reason: "POSITIONS_UNREADABLE" },
+      { operation_id: "o20", client_id: "s3", instrument_id: "JP_6502", side: "SELL", quantity: 100, state: "PROPOSED", reason: "POSITIONS_NOT_SEEN" },
+      { operation_id: "o21", client_id: "b2", instrument_id: "JP_7203", side: "BUY", quantity: 100, state: "PROPOSED", reason: null },
+      { operation_id: "o21", client_id: "b3", instrument_id: "JP_7204", side: "BUY", quantity: 100, state: "SENT", reason: "PENDING" },
+    ] });
+    return json({ error: { code: "NOT_FOUND", message: "x" } }, 404);
+  }));
+  render(<ReportProposals names={new Map()} />);
+  const section = await screen.findByRole("region", { name: /IBKRペーパー（a\d+・ペーパー）の注文案/ });
+  fireEvent.click(await within(section).findByRole("button", { name: /寄付きの成行で送る/ }));
+  fireEvent.click(within(section).getByRole("button", { name: "送る" }));
+  await within(section).findByText(/送信済み1・断られた0・確かめ中0・出さなかった1・混んでいて出せなかった1（もう一度押すと出します）・口座の保有が確かめられず出せなかった売り2。/);
+  expect(within(section).getByRole("alert")).toHaveTextContent("売りは出していません。買いは出ています。口座の保有が確かめられた時だけ売りを出します。寄付きの締め切り（日本時間8:59）までにもう一度押して売りが出なければ、その日の売りは出せません。");
+  expect(within(section).getByText("6758 売り 200株: 出さなかった（口座の保有を超える売り。株数は変えず出さない）")).toBeInTheDocument();
+  expect(within(section).getByText("6501 売り 100株: 出せなかった（口座の保有を読めなかった）")).toBeInTheDocument();
+  expect(within(section).getByText("6502 売り 100株: 出せなかった（口座の保有にこの銘柄が見えない）")).toBeInTheDocument();
+  expect(within(section).getByText("7203 買い 100株: 混んでいて出せなかった")).toBeInTheDocument();
+});
+
 it("says why nothing was sent when the Service refuses the time", async () => {
   vi.stubGlobal("fetch", vi.fn(async (url: RequestInfo | URL) => {
     const u = String(url);
