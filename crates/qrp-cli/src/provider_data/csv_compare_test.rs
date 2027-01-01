@@ -46,12 +46,12 @@ use crate::python_tools;
 #[path = "../../../qrp-strategy/tests/common/mod.rs"]
 mod csv_world;
 
-const DATASET: &str = "signal.d1";
-const CODES: [&str; 4] = ["1301", "1302", "1303", "1304"];
+pub(super) const DATASET: &str = "signal.d1";
+pub(super) const CODES: [&str; 4] = ["1301", "1302", "1303", "1304"];
 const HEADER: &str = "code,date,published_at,value\n";
 
 /// The six rows of the hands-on, as written there.
-const HANDS_ON: &str = "1301,2026-03-02,2026-03-02T16:30:00+09:00,12
+pub(super) const HANDS_ON: &str = "1301,2026-03-02,2026-03-02T16:30:00+09:00,12
 1302,2026-03-02,2026-03-02T17:00:00+09:00,6
 1303,2026-03-02,2026-03-02T18:30:00+09:00,14
 1301,2026-03-02,2026-03-03T09:00:00+09:00,8
@@ -60,15 +60,22 @@ const HANDS_ON: &str = "1301,2026-03-02,2026-03-02T16:30:00+09:00,12
 ";
 
 /// A copy of the sample provider in a folder of its own, never run before.
-struct Template {
-    dir: tempfile::TempDir,
+pub(super) struct Template {
+    pub(super) dir: tempfile::TempDir,
     name: String,
 }
 
 impl Template {
-    fn new(name: &str, rows: &str) -> Template {
+    pub(super) fn new(name: &str, rows: &str) -> Template {
+        Template::from_source(name, rows, "provider.py")
+    }
+
+    /// The same, from another copy of the sample (the measurement copy pages its answers).
+    pub(super) fn from_source(name: &str, rows: &str, file: &str) -> Template {
         let dir = tempfile::tempdir().unwrap();
-        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/csv_compare/provider.py");
+        let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/csv_compare")
+            .join(file);
         let text = std::fs::read_to_string(source).unwrap();
         // The name of the series is the name the provider tells (the second copy of the
         // hands-on is made by changing this one line).
@@ -89,15 +96,19 @@ impl Template {
     }
 
     /// The rows the file holds from now on (the next intake reads these).
-    fn rows(&self, rows: &str) {
+    pub(super) fn rows(&self, rows: &str) {
         std::fs::write(self.dir.path().join("data.csv"), format!("{HEADER}{rows}")).unwrap();
     }
 
-    fn relation(&self) -> String {
+    pub(super) fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub(super) fn relation(&self) -> String {
         format!("{}.{DATASET}.v1", self.name)
     }
 
-    fn session(&self) -> Session {
+    pub(super) fn session(&self) -> Session {
         let provider = self.dir.path().join("provider.py");
         let text = json!({"name": self.name, "version": "0.1.0", "protocol": {"min": "0.1", "max": "0.2"},
             "command": python_tools::command(&[provider.to_str().unwrap()])});
@@ -183,7 +194,7 @@ fn comparison_established(took: &Took) -> Result<(), String> {
 /// The prices the strategies read: every instrument closes at 9, and at 11 on the `spike`th
 /// session (0 is 02-26 Thu, 2 is 03-02 Mon, 4 is 03-04 Wed), so the entry condition on the price
 /// holds for all four instruments on that day only.
-fn plane_with_prices(spike: usize) -> (tempfile::TempDir, DataPlane) {
+pub(super) fn plane_with_prices(spike: usize) -> (tempfile::TempDir, DataPlane) {
     let mut world = csv_world::World::new("2026-02-26", "2026-03-06");
     for code in CODES {
         let name = format!("{code}0");
@@ -200,7 +211,7 @@ fn plane_with_prices(spike: usize) -> (tempfile::TempDir, DataPlane) {
 
 /// What the question a person asks (`series_rows`) shows for `code` as of `at` (JST): the
 /// value of each period that could be read by then, by period.
-fn shown(plane: &DataPlane, relation: &str, code: &str, at: &str) -> Vec<(String, f64)> {
+pub(super) fn shown(plane: &DataPlane, relation: &str, code: &str, at: &str) -> Vec<(String, f64)> {
     let view = plane.open_view().unwrap();
     let query = json!({"kind": "series_rows", "relation": relation, "entity": code,
         "as_of": instant_text(jst(at)), "limit": 100});
@@ -220,7 +231,7 @@ fn shown(plane: &DataPlane, relation: &str, code: &str, at: &str) -> Vec<(String
     rows
 }
 
-fn at(rows: &[(&str, f64)]) -> Vec<(String, f64)> {
+pub(super) fn at(rows: &[(&str, f64)]) -> Vec<(String, f64)> {
     rows.iter().map(|(p, v)| ((*p).to_owned(), *v)).collect()
 }
 
@@ -228,7 +239,7 @@ fn at(rows: &[(&str, f64)]) -> Vec<(String, f64)> {
 /// "the price is above 10 and the number of `relation` is at least `threshold`" (no number
 /// condition when `read` is `None`). The number is read the way the hands-on says: `import alt`
 /// by the 4-character code, no older than the day of the decision (`max_age 0d`).
-fn trades(plane: &DataPlane, read: Option<(&str, u32)>) -> [usize; 4] {
+pub(super) fn trades(plane: &DataPlane, read: Option<(&str, u32)>) -> [usize; 4] {
     use qrp_qql::instruments::{compile, trace};
     use qrp_qql::portfolio::Resolved;
     use qrp_strategy::script::{lift, lower};
