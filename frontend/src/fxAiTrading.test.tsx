@@ -155,3 +155,18 @@ it("the day's orders say an order the browser's AI sent, by its name", async () 
   const { byText } = await import("./FxOrderTicket");
   expect(byText("webmcp:claude")).toBe("ブラウザの AI（claude）");
 });
+
+it("tells an AI that a position that is not in QuantsDig's record has no known stop-loss (not none), and leaves the others' answer as it was", async () => {
+  render(<WebMcpNotice />);
+  act(() => offerFxTrading({ accounts: [{ id: "a1", name: "GMO" }], refresh: () => {} }));
+  const held = (position: string, origin: string, covered: boolean | null) => ({ position, pair: "USD_JPY", side: "BUY", size: "100", avg_price: "150", opened_at: 0, unrealized_pnl: "0", unrealized_pips: "0", origin,
+    protect: covered === null ? null : { stop_price: "149", take_price: null, size: "100", client_ids: ["c"], covered } });
+  service(() => json(positions([held("o1", "outside", null), held("o2", "outside", true), held("q1", "qrp", null)])));
+  const tool = ctx.tools.get("quantsdig_fx_positions")!;
+  expect(tool.description).toContain("取引先に損切りがあるかは分かりません(stop_known: false)");
+  const out = JSON.parse((await tool.execute({})).content[0].text) as { accounts: { positions: { positions: { position: string; stop_known?: boolean }[] } }[] };
+  const byId = Object.fromEntries(out.accounts[0].positions.positions.map(p => [p.position, p]));
+  expect(byId.o1.stop_known).toBe(false);
+  expect(byId.o2).not.toHaveProperty("stop_known");
+  expect(byId.q1).not.toHaveProperty("stop_known");
+});

@@ -309,6 +309,40 @@ it("keeps the terms set beforehand in this browser, with no size limit of its ow
   expect(screen.getByRole("button", { name: "売買設定" }).title).toContain("損切り15pips");
 });
 
+it("says of a position that is not in the record that it is not known whether it has a stop-loss, of one that is in the record with none that it has none, and both in the heading when both are there", async () => {
+  const held = (position: string, origin: string, protect: unknown = null) => ({ position, pair: "USD_JPY", side: "BUY", size: "100", avg_price: "150.050", opened_at: 0, unrealized_pnl: "5", unrealized_pips: "0.5", protect, origin });
+  const covered = { stop_price: "149.800", take_price: null, size: "100", client_ids: ["m3b"], covered: true };
+  const run = async (...positions: unknown[]) => {
+    cleanup();
+    serve({ positions: positionsAnswer({ positions: positions as never }) });
+    render(<Desk />);
+    const table = await screen.findByRole("table", { name: "建玉" });
+    return { rows: within(table).getAllByRole("row").slice(1).map(r => r.textContent!), head: document.querySelector("details.fx-order-desk summary")!.textContent! };
+  };
+  const out = await run(held("o1", "outside"));
+  expect(out.rows[0]).toContain("損切りがあるか分かりません（QuantsDig の記録にありません。取引先に損切りが無いこともあります。取引先の画面で確かめてください。）");
+  expect(out.head).toContain("損切りがあるか分からない建玉あり");
+  expect(out.head).not.toContain("損切りの無い建玉あり");
+  const mine = await run(held("q1", "qrp"));
+  expect(mine.rows[0]).toContain("損切りが掛かっていません");
+  expect(mine.head).toContain("損切りの無い建玉あり");
+  expect(mine.head).not.toContain("分からない");
+  const both = await run(held("q1", "qrp"), held("o1", "outside"), held("c1", "qrp", covered));
+  expect(both.head).toContain("損切りの無い建玉あり");
+  expect(both.head).toContain("損切りがあるか分からない建玉あり");
+  // An outside position whose stop-loss QuantsDig put on (it is in the record) is shown as it was; one with every position covered says neither.
+  const fine = await run(held("o2", "outside", covered), held("c1", "qrp", covered));
+  expect(fine.rows[0]).toContain("149.800 / —");
+  expect(fine.head).not.toContain("損切りの無い");
+  expect(fine.head).not.toContain("分からない");
+  setLang("en");
+  const en = await run(held("o1", "outside"), held("q1", "qrp"));
+  expect(en.head).toContain("a position with no stop-loss");
+  expect(en.head).toContain("a position whose stop-loss is not known");
+  expect(en.rows[0]).toContain("It is not known whether there is a stop-loss（It is not in QuantsDig's record. There may be no stop-loss at the broker. Check on the broker's screen.）");
+  expect(en.rows[1]).toContain("No stop-loss is on it");
+});
+
 it("lists the positions with add, half and all, marks one without a stop, and shows a stopped sequence in large type", async () => {
   const calls = serve({ orders: ordersAnswer({ plans: [{ plan_id: "p0", at: Date.now(), pair: "USD_JPY", action: "open", state: "STOPPED",
     stopped: { code: "PROTECT_NOT_ATTACHED", message: "損切りを付けられませんでした" },
@@ -318,7 +352,9 @@ it("lists the positions with add, half and all, marks one without a stop, and sh
   expect(screen.getByText(/成行で 100 通貨を買う\(150\.134 まで\) — 約定/)).toBeTruthy();
   const table = await screen.findByRole("table", { name: "建玉" });
   const rows = within(table).getAllByRole("row");
-  expect(rows[2].textContent).toContain("損切りが掛かっていません");
+  // A position opened outside QuantsDig has no stop-loss in its record: whether the broker has one is not known, which is not said as none.
+  expect(rows[2].textContent).toContain("損切りがあるか分かりません");
+  expect(rows[2].textContent).not.toContain("損切りが掛かっていません");
   expect(rows[1].textContent).toContain("損切りまで 3.0 pips");
   expect(rows[1].textContent).toContain("スプレッドが最大12pipsまで広がりました");
   fireEvent.click(within(rows[1]).getByRole("button", { name: "100通貨を決済" }));
