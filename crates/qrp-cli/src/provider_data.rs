@@ -572,6 +572,8 @@ pub fn fetch(
 #[cfg(test)]
 mod chain_test;
 #[cfg(test)]
+mod csv_compare_test;
+#[cfg(test)]
 mod daily_bars_test;
 #[cfg(test)]
 mod edinet_pit_test;
