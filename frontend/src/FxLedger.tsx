@@ -92,9 +92,17 @@ const kindText = (k: LedgerKind) => k === "manual" ? t("fxl.kind.manual") : t("f
 /** Where the confirmation is: asking, the broker holds something (the person says it is known), a just-sent order is waited for, or the broker was not read. */
 type Step = { kind: "ask" } | { kind: "holds"; broker: FxBrokerHolds; changed?: boolean } | { kind: "wait"; broker: FxBrokerHolds; accepted: FxBrokerHolds | null } | { kind: "unread" };
 
-const brokerLines = (b: FxBrokerHolds) => b.positions + b.orders === 0
+const brokerLines = (b: FxBrokerHolds, kind: LedgerKind) => b.positions + b.orders === 0
   ? <p>{t("fxl.holds.none")}</p>
-  : <p>{t("fxl.holds.lead", { positions: String(b.positions), orders: String(b.orders) })}{b.pairs.length > 0 ? t("fxl.holds.pairs", { pairs: b.pairs.join(", ") }) : ""}</p>;
+  : <>
+    <p>{t("fxl.holds.lead", { positions: String(b.positions), orders: String(b.orders) })}{b.pairs.length > 0 ? t("fxl.holds.pairs", { pairs: b.pairs.join(", ") }) : ""}</p>
+    {/* The broker's count is of the whole account: what the other ledger and the months that were found still manage is in it too. */}
+    <p>{t("fxl.holds.scope", { other: kindText(kind === "auto" ? "manual" : "auto") })}</p>
+    {/* What happens to what is left, said for what is there (and for the kind of the ledger): the first of the places to go before resuming. */}
+    {kind === "auto"
+      ? <>{b.positions > 0 && <p>{t("fxl.left.auto.positions")}</p>}{b.orders > 0 && <p>{t("fxl.left.auto.orders")}</p>}<p>{t("fxl.left.auto.go")}</p></>
+      : <p>{t("fxl.left.manual")}</p>}
+  </>;
 
 /** Over the screen: one band for each ledger that cannot be found (with the button that makes it again, after a confirmation) or cannot be read (nothing to press: it is waited for). */
 export function LedgerBand({ facts, refresh }: { facts: LedgerFact[]; refresh: () => void }) {
@@ -113,7 +121,9 @@ export function LedgerBand({ facts, refresh }: { facts: LedgerFact[]; refresh: (
     try {
       const answer = await fxLedgerApi.restart(f.account, f.kind, accept);
       if (answer.kind === "restarted") {
-        setNote([t("fxl.done"), ...(answer.broker ? [t("fxl.done.seen", { positions: String(answer.broker.positions), orders: String(answer.broker.orders) })] : []), t("fxl.confirm.brokerOnly")].join(""));
+        // What was shown when the person said it is known, and what the broker held when the press came: said when they differ.
+        const changed = accept !== null && answer.broker !== null && (accept.positions !== answer.broker.positions || accept.orders !== answer.broker.orders);
+        setNote([t("fxl.done"), ...(changed ? [t("fxl.done.changed")] : []), ...(answer.broker ? [t("fxl.done.seen", { positions: String(answer.broker.positions), orders: String(answer.broker.orders) })] : []), t("fxl.confirm.brokerOnly")].join(""));
         close(); refresh();
       } else if (answer.kind === "wait") setStep({ kind: "wait", broker: answer.broker, accepted: accept });
       else setStep({ kind: "holds", broker: answer.broker, ...(accept ? { changed: true } : {}) });
@@ -134,7 +144,7 @@ export function LedgerBand({ facts, refresh }: { facts: LedgerFact[]; refresh: (
     {asking && <Modal title={t("fxl.confirm.title")} close={close} opener={opener.current}>
       <p>{t("fxl.confirm.lead", { account: asking.name, kind: kindText(asking.kind) })}</p>
       {step.kind === "holds" && step.changed && <p role="status"><strong>{t("fxl.holds.changed")}</strong></p>}
-      {(step.kind === "holds" || step.kind === "wait") && brokerLines(step.broker)}
+      {(step.kind === "holds" || step.kind === "wait") && brokerLines(step.broker, asking.kind)}
       {step.kind === "wait" && <p role="status">{t("fxl.wait", { seconds: String(Math.max(1, Math.ceil((step.broker.readyInMs ?? 30_000) / 1000))) })}</p>}
       {step.kind === "unread" && <p role="status">{t("fxl.unread")}</p>}
       <ul>
