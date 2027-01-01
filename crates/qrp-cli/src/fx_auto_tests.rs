@@ -3820,3 +3820,65 @@ fn lines_after_the_sent_line_gone_stop_the_next_entry_and_the_exit_is_not_sent_a
         "the close is not sent a second time over a position that is not known to be closed"
     );
 }
+
+/// The auto ledger is gone and made again by the person while the position its entry opened rests at the broker with its
+/// stop and take-profit (the legs of the filled limit). The ledger knows nothing of it now: no look and no exit of the marks
+/// puts a stop on it, takes one off or closes it, and a stop put by hand is refused for the legs that rest (the confirmation of the
+/// restart counted none of them among the orders and said 0; it says them apart now).
+#[test]
+fn after_the_auto_ledger_was_made_again_no_stop_is_put_on_the_position_it_does_not_know() {
+    let _one = super::super::auto::one_worker();
+    let m = Marked::new();
+    m.call(&mark(), &signal(true, T0));
+    assert_eq!(entries_sent(&m), 1);
+    let position = m.desk.fake.positions.borrow()[0]["position_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let root = m.desk.dir.path();
+    let dir = ledger(root, "a9").dir.clone();
+    std::fs::remove_dir_all(&dir).unwrap();
+    forgotten(&dir);
+    let was = m.desk.fake.now.get();
+    let log = |_: Value| {};
+    let ask = |accept: bool| {
+        body(crate::fx_orders::ledger_restart(
+            root,
+            &m.desk.account,
+            &m.desk.fake,
+            &json!({"kind": "auto", "human_confirmed": true, "accept_open": if accept { crate::fx_orders::seen_now(&m.desk.fake, &m.desk.account) } else { Value::Null }}),
+            m.desk.fake.now.get(),
+            &log,
+        ))
+    };
+    let (status, shown) = ask(false);
+    assert_eq!(status, 409, "{shown}");
+    assert_eq!(shown["positions"], json!(1));
+    assert_eq!(shown["orders"], json!(0), "the legs are not open orders");
+    assert_eq!(shown["guards"], json!(1), "and are counted apart");
+    m.desk.later(31_000);
+    assert_eq!(ask(true).0, 200);
+    // The clock is put back (see `restart_and_back` in the tests of the ledger's mark: no test arms after half a minute has passed).
+    m.desk.fake.now.set(was);
+    // By hand: a stop beside the legs that rest is refused.
+    let (status, answer) = m.desk.arm(json!({"pair": "USD_JPY", "action": "protect",
+        "position": position, "stop_price": "149.4"}));
+    assert_eq!(
+        (status, &answer["error"]["code"]),
+        (409, &json!("FX_GUARD_AT_BROKER")),
+        "{answer}"
+    );
+    // By the marks: looks and an exit signal do nothing to a position the ledger does not know.
+    let (sent, cancels) = (m.desk.fake.placed().len(), m.methods("orders.cancel"));
+    m.desk.later(2 * BAR);
+    m.look();
+    m.call(&mark(), &signal(false, T0 + 2 * BAR));
+    m.look();
+    assert_eq!(m.desk.fake.placed().len(), sent, "nothing sent");
+    assert_eq!(m.methods("orders.cancel"), cancels, "nothing taken off");
+    assert_eq!(
+        m.desk.fake.positions.borrow().len(),
+        1,
+        "the position stays"
+    );
+}

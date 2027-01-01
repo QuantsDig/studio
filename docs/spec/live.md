@@ -142,7 +142,7 @@
       - 約定した IFD・IFDOCO の脚（`x-legs`）のうち、損切り・利確がまだかかっていれば、その建玉の `protect` に出す。決済と付け直しでは、まずその注文を取り消し（脚がすべて `CANCELED` になったことを確かめる）、それから進む。
       - `cancel` で約定していない指値（IFD・IFDOCO）を取り消すときは、送る前に記録を見て、まだ待っている（`PENDING`）ときだけ取り消す。もう約定していれば止める（`ENTRY_FILLED`。約定した IFDOCO を取り消すと損切り・利確まで外れるため）。もう `CANCELLED`・`EXPIRED` なら送らずに取消済みとする（`reason: ALREADY_GONE`）。記録が読めなければ15秒まで読み直し、読めなければ取り消さずに止める（`ENTRY_UNKNOWN`）。
   - `close`（決済）: `position`（建玉の番号）と `size`。成行だけ。その建玉にかかっている損切り・利確があれば、先に取り消す。一部の決済なら、残りの数量に同じ値で付け直す。
-  - `protect`（損切り・利確の付け直し）: `position` と `stop_pips`／`stop_price`、`take_pips`／`take_price`（pips は建値から）。かかっているものを取り消してから置く。どれも書かなければ、取り消すだけ。
+  - `protect`（損切り・利確の付け直し）: `position` と `stop_pips`／`stop_price`、`take_pips`／`take_price`（pips は建値から）。かかっているもの（台帳にあるもの）を取り消してから置く。どれも書かなければ、取り消すだけ。取引先の注文の一覧を読み、台帳に名前の無い、この建玉の決済の注文（または、そうかもしれない注文）が待っていれば、置かない（409 `FX_GUARD_AT_BROKER`。読めなければ503 `FX_ORDERS_UNREAD`。取り消しはしない。押した時の最初の送信の前にも読み直し、見つけたら何も送らず並びを止める `GUARD_AT_BROKER`・`GUARD_UNREAD`）。`close` は止めず、構えの答えの `warnings`（各 `{message, words_code, words_values}`）にその事を書く。断りの `error` と止まった並びには、画面が別の言葉で言うための `words_code`（`GUARD_AT_BROKER_OF`・`GUARD_AT_BROKER_MAYBE`・`GUARD_UNREAD`）と、文に入る値 `words_values`（件数 `count`）が付く。押した時に建玉の一覧が読めなければ何も送らず止める（`GUARD_UNREAD`。建玉がもう無い時は進み、取引先の断りで止まる）。限界は known-limits R67 (12)。
   - `cancel`: `client_ids`。QRP が出して今かかっている注文だけ。
   - 1回の押下で許可するのは、その並びの全部。並びにない注文は出さない。
 - 検査（`checks[]` は `{name, ok, message?, warning?}`。1つでも `ok: false` なら409 `FX_ORDER_REFUSED` で `checks` を添える）
