@@ -167,7 +167,7 @@ if [ "$what" != rust ] && [ "$what" != deps ]; then
     step node --test "$root/scripts/installer-name.test.mjs"
     step node --test "$root/scripts/place-check.test.mjs"
     step node "$root/scripts/provider-kit.mjs" check
-    step node --test "$root/scripts/provider-kit.test.mjs"
+    step node --test "$root/scripts/provider-kit.test.mjs" "$root/scripts/provider-kit-links.test.mjs"
     # The English editions of the docs are as new as their Japanese originals (docs/provider-guide/*.en.md and the like).
     step node "$root/scripts/i18n-sync.mjs" check
     step node --test "$root/scripts/i18n-sync.test.mjs"

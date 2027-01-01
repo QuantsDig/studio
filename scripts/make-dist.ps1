@@ -9,7 +9,11 @@
 # the desktop app saves once at its first start (docs/spec/runtime.md 1.5).
 # Refuses a dirty working tree and an existing out-dir. Needs node and npm.
 #
-#   powershell -ExecutionPolicy Bypass -File scripts\make-dist.ps1 <out-dir> [-DirectRead] [-WithDemo] [-HandedOut] [-WithoutConnectors | -ConnectorsDir <dir> [-ConnectorSources <file>]]
+#   powershell -ExecutionPolicy Bypass -File scripts\make-dist.ps1 <out-dir> [-DirectRead] [-WithDemo] [-HandedOut] [-WithoutConnectors | -ConnectorsDir <dir> [-ConnectorSources <file>]] [-PublicCommit <sha>]
+#
+# -PublicCommit <sha> (40 hex digits), as make-dist.sh --public-commit does: this commit is the one in the public repository, so
+# the links of provider-kit\ that go outside the kit are the addresses of that commit. It must be HEAD, or the make stops at the
+# start. Without it the kit names those files by their path, with no address and no commit; tags are never looked at.
 #
 # -DirectRead builds the command with the older direct moomoo read of an account saved before
 # providers (the feature `direct-read`), as make-dist.sh --direct-read does. Without it the
@@ -36,7 +40,7 @@
 # A connector that is not in <dir> is built from this tree when the tree has its source (the connectors of the public part), and the
 # account part of gmo-fx alone (<dir>\provider-gmo-fx\account\, no Cargo.toml) is laid over this tree's gmo-fx in a copy under target\
 # (as make-dist.sh does); connectors.json says which (`origin: host-tree`, and `overlay`). A <dir> that holds none of them stops.
-param([Parameter(Mandatory = $true)][string]$OutDir, [switch]$DirectRead, [switch]$WithDemo, [switch]$HandedOut, [switch]$WithoutConnectors, [string]$ConnectorsDir, [string]$ConnectorSources)
+param([Parameter(Mandatory = $true)][string]$OutDir, [switch]$DirectRead, [switch]$WithDemo, [switch]$HandedOut, [switch]$WithoutConnectors, [string]$ConnectorsDir, [string]$ConnectorSources, [string]$PublicCommit)
 $ErrorActionPreference = 'Stop'
 
 function Invoke-Native {
@@ -77,6 +81,13 @@ if (git -C $root status --porcelain) {
 if (Test-Path -LiteralPath $OutDir) {
     [Console]::Error.WriteLine("make-dist: $OutDir already exists")
     exit 1
+}
+if ($PublicCommit) {
+    $headCommit = (git -C $root rev-parse HEAD).Trim()
+    if ($PublicCommit -cne $headCommit) {
+        [Console]::Error.WriteLine("make-dist: -PublicCommit $PublicCommit is not HEAD ($headCommit); the kit's links would point at texts that are not these")
+        exit 1
+    }
 }
 
 # The shipped providers: built from their sources in examples\. A tree without a source stops here (before any
@@ -284,7 +295,9 @@ if ($notIncluded) { $noticeArgs += '--without-connectors' }
 if ($ConnectorsDir) { $noticeArgs += @('--connectors-dir', $ConnectorsDir, '--connector-source', "gmo-fx=$gmoSrc", '--connector-source', "gmo-coin=$gmoCoinSrc") }
 Invoke-Native node $noticeArgs
 # How to write a provider of one's own, for the person and their AI (docs/provider-guide/README.md 8).
-Invoke-Native node @((Join-Path $root 'scripts\provider-kit.mjs'), 'build', '--out', (Join-Path $OutDir 'provider-kit'))
+$kitArgs = @((Join-Path $root 'scripts\provider-kit.mjs'), 'build', '--out', (Join-Path $OutDir 'provider-kit'))
+if ($PublicCommit) { $kitArgs += @('--public-commit', $PublicCommit) }
+Invoke-Native node $kitArgs
 # The terms of use (LICENSE) and the data-handling document (PRIVACY) made from docs\legal\terms.md and privacy.md,
 # directly under the root as the notices are;
 # the desktop app bundles this dist, so they reach its installer too. A dist without them stops here.
