@@ -10,6 +10,20 @@
 - データ形式の版（いまは `crates/qrp-data/src/store.rs` の `FORMAT`）は、別の番号です。配布物・リリースノートの先頭の「データ形式」に必ず書き、形式が上がる版は「更新前に必ず読む」の先頭に置きます。
 - 配布前の確認版（RC）は prerelease で、名前は正式版と同じ形にします。
 
+### 番号の書き方（3つの形）
+
+同じ版を、場所によって3つの形で書きます。**形を取り違えると、置き場・更新の案内・照合が合わなくなる**ので、次の表のとおりに書きます（例は v2027.01.01.1。月日の0の有無と、最後の区切りが `.` か `+` かが違います）。
+
+| 形 | 使う所 | 例 | 決めている所 |
+|---|---|---|---|
+| `vYYYY.MM.DD.N`（月日は2桁） | タグ、`docs/release/notes/<タグ>.md`、`CHANGELOG.md`、Release | `v2027.01.01.1` | `scripts/release-notes.mjs` の `TAG` |
+| `YYYY.M.D+N`（先頭の 0 を付けない） | アプリの版、`latest.json` の `version` | `2027.1.1+1` | `.github/workflows/desktop.yml`（タグから作る）、`scripts/make-installer.ps1` の `-Version`、`scripts/place-check.mjs` の `app_version` |
+| `YYYY.M.D.N`（先頭の 0 を付けない） | インストーラの名前、置き場のフォルダ、`release.json` の `version`、`place-check` に渡す版 | `2027.1.1.1`、`QuantsDig-Setup-2027.1.1.1.exe` | `scripts/installer-name.ps1`、`scripts/make-installer.ps1`、`scripts/place-check.mjs` の `VERSION` |
+
+- 変換: タグから `v` を除き、月日の先頭の 0 を除き、最後の `.` を `+` にしたものがアプリの版です。アプリの版の `+` を `.` にしたものが3つめの形です。
+- `place-check` の `--latest` は、`version` を `YYYY.M.D+N` でも `YYYY.M.D.N` でも同じ版として読みます。書くのは `YYYY.M.D+N` です。
+- `scripts/release-docs.test.mjs` が、この表の例と、これらの道具の動きを照らします。道具の形を変える時は、この表も変えてください。
+
 ## 配る版の枝（`release`）の扱い（2026-12-25 決定）
 
 配る版は、main から切った枝（`release`）の上で仕上げます。**枝がある間も main は通常どおり開発します（凍結しません）**。以前の「候補を作り始めてから公開まで main を止める」形は、この決定で終わりです。
