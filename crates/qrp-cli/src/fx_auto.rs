@@ -702,7 +702,7 @@ fn attempt(
         // stopped and told of).
         hold = match super::behind::blocked(ledger, now) {
             Some(code) => Some(Hold::Skip(code)),
-            None => match super::behind::before_start(ledger, account, venue, decided, now) {
+            None => match super::behind::before_start(ledger, account, venue, decided, now, log) {
                 super::behind::Before::Take => None,
                 super::behind::Before::Wait => Some(Hold::Wait),
                 super::behind::Before::Skip(reason) => Some(Hold::Skip(reason)),
@@ -2233,6 +2233,7 @@ fn look_at(
             &account,
             &venue,
             crate::clock::now_millis() as i64,
+            &|line| crate::fx_view::fx_log(data_root, line),
         );
         if !dir.is_dir() && !super::made(&dir).unwrap_or(true) && !called_for {
             continue;

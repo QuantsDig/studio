@@ -51,6 +51,10 @@ static REVIEWED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 /// reason, and nobody is told again.
 static BLOCKED: Mutex<BTreeMap<String, (&'static str, i64)>> = Mutex::new(BTreeMap::new());
 
+/// What the log last said of the reading of the fills, by account: a failure is said once, and again only for another reason or
+/// after a read (the reading is tried again every [`READ_AGAIN_MS`]).
+static READ_SAID: Mutex<BTreeMap<String, &'static str>> = Mutex::new(BTreeMap::new());
+
 /// The accounts whose stop for not being able to read the broker was told of, and not read since (or checked by the person): the
 /// next one is not told again.
 static UNREAD_TOLD: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
@@ -202,6 +206,7 @@ fn evidence(
     account: &BoundAccount,
     venue: &dyn Venue,
     now: i64,
+    log: &dyn Fn(Value),
 ) -> Result<Evidence, ()> {
     if let Some(kept) = lock(&EVIDENCE).get(key) {
         return Ok(kept.clone());
@@ -212,6 +217,10 @@ fn evidence(
     {
         return Err(());
     }
+    let began = std::time::Instant::now();
+    // Where a failure was (the provider's words are not said: they may carry numbers of orders).
+    let mut failed: &'static str = "UNREAD";
+    let mut pages_read = 0;
     let read = (|| {
         let mut rows: Vec<Value> = Vec::new();
         let mut truncated = false;
@@ -222,12 +231,29 @@ fn evidence(
             if let Some(next) = &cursor {
                 params["cursor"] = json!(next);
             }
-            let Called::Ok(answer) = venue.call("fills.list", &params) else {
+            let answer = match venue.call("fills.list", &params) {
+                Called::Ok(answer) => answer,
+                Called::Refused(_) | Called::RefusedAs(..) => {
+                    failed = "REFUSED";
+                    return None;
+                }
+                Called::Later(_) => {
+                    failed = "NOT_READY";
+                    return None;
+                }
+                Called::Unknown(_) => {
+                    failed = "NO_ANSWER";
+                    return None;
+                }
+            };
+            let Some(fills) = answer["fills"].as_array() else {
+                failed = "NO_FILLS_LIST";
                 return None;
             };
-            rows.extend(answer["fills"].as_array()?.iter().cloned());
+            rows.extend(fills.iter().cloned());
             truncated |= answer["x-possibly_truncated"] == true;
             pages += 1;
+            pages_read = pages;
             match answer["next_cursor"].as_str() {
                 Some(next) if pages < FILLS_PAGES => cursor = Some(next.to_owned()),
                 // A cursor left after the most pages: what is after it is not read.
@@ -260,19 +286,40 @@ fn evidence(
                 Some((plan_of(id)?.to_owned(), id.to_owned()))
             })
             .collect();
-        Some(Evidence {
-            read_at: now,
-            complete,
-            of_quantsdig,
-        })
+        // How far back the oldest of them is from the time they were read: the only figure of them that is said.
+        let oldest = rows
+            .iter()
+            .filter_map(|row| ms_of(&row["at"]).as_i64())
+            .min();
+        let said = json!({"event": "fx_fills_read", "ok": true, "pairs": per_pair.len(), "pages": pages,
+            "rows": rows.len(), "complete": complete,
+            "oldest_hours_before": oldest.map(|at| ((now - at) as f64 / 360_000.0).round() / 10.0),
+            "took_ms": began.elapsed().as_millis() as u64});
+        Some((
+            Evidence {
+                read_at: now,
+                complete,
+                of_quantsdig,
+            },
+            said,
+        ))
     })();
     match read {
-        Some(read) => {
+        Some((read, said)) => {
+            lock(&READ_SAID).remove(key);
+            log(said);
             lock(&UNREAD_AT).remove(key);
             lock(&EVIDENCE).insert(key.to_owned(), read.clone());
             Ok(read)
         }
         None => {
+            // Said when it is a new kind of failure for the account, not at each try.
+            if lock(&READ_SAID).insert(key.to_owned(), failed) != Some(failed) {
+                log(
+                    json!({"event": "fx_fills_read", "ok": false, "why": failed, "pages": pages_read,
+                    "took_ms": began.elapsed().as_millis() as u64}),
+                );
+            }
             lock(&UNREAD_AT).insert(key.to_owned(), now);
             Err(())
         }
@@ -282,7 +329,13 @@ fn evidence(
 /// The fills are read ahead of the first order (the worker looks at an account that has a ledger): a read takes a provider that
 /// reads them a pair at a time some seconds, and the first order is not to wait for it. Nothing is said of a failure (the order
 /// reads them again, and stops when it cannot).
-pub(crate) fn read_ahead(ledger: &Ledger, account: &BoundAccount, venue: &dyn Venue, now: i64) {
+pub(crate) fn read_ahead(
+    ledger: &Ledger,
+    account: &BoundAccount,
+    venue: &dyn Venue,
+    now: i64,
+    log: &dyn Fn(Value),
+) {
     let Some((key, _, _)) = sides(ledger) else {
         return;
     };
@@ -294,7 +347,7 @@ pub(crate) fn read_ahead(ledger: &Ledger, account: &BoundAccount, venue: &dyn Ve
     if lock(&REVIEWED).contains(&key) || !venue.spec().is_ok_and(|spec| fx(&spec)) {
         return;
     }
-    let _ = evidence(&key, account, venue, now);
+    let _ = evidence(&key, account, venue, now, log);
 }
 
 /// Whether the person is to be told of the stop `code` of a plan made now: a stop for a broker that cannot be read is told of once,
@@ -323,6 +376,7 @@ fn behind_of(
     account: &BoundAccount,
     venue: &dyn Venue,
     now: i64,
+    log: &dyn Fn(Value),
 ) -> Result<Option<(String, Behind)>, Response> {
     let Some((key, manual, auto)) = sides(ledger) else {
         return Ok(None);
@@ -344,7 +398,7 @@ fn behind_of(
         return Err(unread());
     };
     let rows = answer["orders"].as_array().ok_or_else(unread)?;
-    let seen = evidence(&key, account, venue, now).map_err(|()| unread())?;
+    let seen = evidence(&key, account, venue, now, log).map_err(|()| unread())?;
     let mut behind = Behind {
         positions: held
             .iter()
@@ -428,7 +482,7 @@ pub(super) fn not_behind_the_broker(
     if lock(&REVIEWED).contains(&key) {
         return Ok(());
     }
-    let (code, message, values) = match behind_of(ledger, account, venue, now) {
+    let (code, message, values) = match behind_of(ledger, account, venue, now, log) {
         Ok(Some((_, found))) if found.is_none() => {
             lock(&UNREAD_TOLD).remove(&key);
             lock(&BLOCKED).remove(&key);
@@ -519,7 +573,7 @@ pub(super) fn checked(
     }
     let ledger = Ledger::new(data_root, &account.account_id);
     let _work = lock(&WORK);
-    let Some((key, found)) = behind_of(&ledger, account, venue, now)? else {
+    let Some((key, found)) = behind_of(&ledger, account, venue, now, log)? else {
         return Err(invalid("この記録は照らす物ではありません"));
     };
     let said = &body["accept_open"];
@@ -590,6 +644,7 @@ pub(crate) fn before_start(
     venue: &dyn Venue,
     decided: i64,
     now: i64,
+    log: &dyn Fn(Value),
 ) -> Before {
     let started = started_at();
     if started == 0 || decided >= started {
@@ -601,7 +656,7 @@ pub(crate) fn before_start(
     let Some((key, _, _)) = sides(ledger) else {
         return Before::Take;
     };
-    match evidence(&key, account, venue, now) {
+    match evidence(&key, account, venue, now, log) {
         Err(()) => Before::Wait,
         // Before the latest boundary of the provider's day, as of the time the fills were read: they may not reach back to it.
         Ok(read) if decided < latest_cut(read.read_at) => Before::Skip("BEFORE_START_LONG_AGO"),

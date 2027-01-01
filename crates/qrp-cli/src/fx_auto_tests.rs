@@ -4401,10 +4401,102 @@ fn the_fills_are_read_ahead_for_an_account_with_no_ledger() {
     let ledger = Ledger::new(desk.dir.path(), &desk.account.account_id);
     assert!(!ledger.dir.exists());
     for _ in 0..3 {
-        behind::read_ahead(&ledger, &desk.account, &desk.fake, desk.fake.now.get());
+        behind::read_ahead(
+            &ledger,
+            &desk.account,
+            &desk.fake,
+            desk.fake.now.get(),
+            &|_| {},
+        );
     }
     let calls = desk.fake.calls.borrow();
     assert_eq!(calls.iter().filter(|(m, _)| m == "fills.list").count(), 1);
+}
+
+/// The read of the fills is said once in the log, with how long it took, how many pairs, pages and rows, whether all were read and how
+/// long before the reading the oldest fill was: and none of the numbers of the account, the orders or the prices.
+#[test]
+fn the_read_of_the_fills_is_said_in_the_log_with_times_only() {
+    let desk = Desk::unreviewed();
+    let now = desk.fake.now.get();
+    let at = |hours: i64| crate::clock::utc_timestamp(now / 1000 - hours * 3600);
+    for (id, hours) in [("q1s1t1", 5), ("q2s1t1", 2)] {
+        desk.fake.fills.borrow_mut().push(json!({
+            "fill_id": format!("F-{id}"), "client_id": format!("q{id}"), "side": "BUY", "quantity": "700",
+            "price": "151.234", "instrument": {"market": "FX", "symbol": "USD_JPY"}, "at": at(hours),
+            "position_id": "P-SECRET", "position_effect": "OPEN",
+        }));
+    }
+    let ledger = Ledger::new(desk.dir.path(), &desk.account.account_id);
+    let said = RefCell::new(Vec::<Value>::new());
+    for _ in 0..3 {
+        behind::read_ahead(&ledger, &desk.account, &desk.fake, now, &|l| {
+            said.borrow_mut().push(l)
+        });
+    }
+    let said = said.into_inner();
+    assert_eq!(said.len(), 1, "read once, said once: {said:?}");
+    let line = &said[0];
+    assert_eq!(
+        (&line["event"], &line["ok"], &line["pairs"], &line["pages"]),
+        (&json!("fx_fills_read"), &json!(true), &json!(1), &json!(1))
+    );
+    assert_eq!(
+        (
+            &line["rows"],
+            &line["complete"],
+            &line["oldest_hours_before"]
+        ),
+        (&json!(2), &json!(true), &json!(5.0))
+    );
+    assert!(line["took_ms"].is_u64());
+    let text = line.to_string();
+    for secret in [
+        "a9",
+        &desk.account.account_id,
+        "151.234",
+        "700",
+        "P-SECRET",
+        "F-q1",
+        "q1s1t1",
+        "USD_JPY",
+    ] {
+        assert!(!text.contains(secret), "{secret} in {text}");
+    }
+}
+
+/// A read that fails is said once while it goes on failing (it is tried again every thirty seconds), and again for another
+/// reason or after a read.
+#[test]
+fn a_fills_read_that_keeps_failing_is_said_once() {
+    let desk = Desk::unreviewed();
+    let ledger = Ledger::new(desk.dir.path(), &desk.account.account_id);
+    let said = RefCell::new(Vec::<Value>::new());
+    let look = |ms: i64| {
+        desk.later(ms);
+        behind::read_ahead(
+            &ledger,
+            &desk.account,
+            &desk.fake,
+            desk.fake.now.get(),
+            &|l| said.borrow_mut().push(l),
+        );
+    };
+    desk.fake.fills_fail.set(true);
+    for _ in 0..4 {
+        look(31_000);
+    }
+    assert_eq!(said.borrow().len(), 1, "{:?}", said.borrow());
+    assert_eq!(
+        (&said.borrow()[0]["ok"], &said.borrow()[0]["why"]),
+        (&json!(false), &json!("NO_ANSWER"))
+    );
+    assert!(said.borrow()[0]["took_ms"].is_u64());
+    // Read at last: said, as a read.
+    desk.fake.fills_fail.set(false);
+    look(31_000);
+    assert_eq!(said.borrow().len(), 2);
+    assert_eq!(said.borrow()[1]["ok"], true);
 }
 
 /// A broker that cannot be read stops the entries one after another (after the wait), and the person is told of the first stop
@@ -4514,7 +4606,7 @@ fn the_boundary_is_counted_from_the_time_the_fills_were_read() {
     m.desk.fake.now.set(read_at);
     m.desk.fake.rate("USD_JPY", "150.000", "150.004", read_at);
     let ledger = Ledger::new(m.desk.dir.path(), &m.desk.account.account_id);
-    behind::read_ahead(&ledger, &m.desk.account, &m.desk.fake, read_at);
+    behind::read_ahead(&ledger, &m.desk.account, &m.desk.fake, read_at, &|_| {});
     // Ten minutes after, past 6:00 in Japan: a signal of 18:00 UTC is still taken (the fills read reach back to 15:00 UTC).
     m.desk.fake.now.set(read_at + 15 * minute);
     m.desk

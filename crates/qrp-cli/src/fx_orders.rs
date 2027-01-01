@@ -5019,6 +5019,7 @@ fn look_at(
             &account,
             &venue,
             now,
+            &|line| crate::fx_view::fx_log(data_root, line),
         );
         if !dir.is_dir() && !made(&dir).unwrap_or(true) {
             continue;
