@@ -17,7 +17,7 @@ export const LEDGER_NOTE: Record<string, string> = {
   NO_ESTIMATE: "概算価格がない",
   HELD_OVER: "前の日に保留した分",
 };
-const REASON: Record<string, string> = { HELD_OVER: "保留", PASSED: "見送り" };
+const REASON: Record<string, string> = { HELD_OVER: "保留", PASSED: "見送り", SELL_OVER_HOLDING: "口座の保有を超える売り" };
 
 /** Each order's last line, the newest decision day first. */
 export function ledgerOrders(rows: LedgerRow[]): LedgerRow[] {

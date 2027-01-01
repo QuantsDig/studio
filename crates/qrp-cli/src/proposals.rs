@@ -420,6 +420,8 @@ pub(crate) trait Desk {
     fn buying_power(&self) -> Result<f64, Response>;
     /// What the provider declares of orders.
     fn terms(&self) -> Result<Terms, Response>;
+    /// `account.positions`, as answered, read now (what the account holds before a SELL is sent).
+    fn holdings(&self) -> Result<Value, Response>;
     fn place(&self, order: &Value) -> Placed;
 }
 
@@ -457,6 +459,24 @@ fn session_before(day: qrp_data::Date) -> Option<qrp_data::Date> {
 fn instrument_of(instrument_id: &str) -> Option<Value> {
     let (market, symbol) = instrument_id.split_once('_')?;
     (!market.is_empty() && !symbol.is_empty()).then(|| json!({"market": market, "symbol": symbol}))
+}
+
+/// What the account holds of each instrument (`JP_9432`), in shares, as `account.positions` answered: the sum of the rows of an
+/// instrument (a short position is below zero). `None` when a row cannot be read (no instrument, or a count that is not a whole
+/// number): it is not known what the account holds then, and nothing is guessed.
+fn held_by_instrument(answer: &Value) -> Option<BTreeMap<String, i64>> {
+    let rows = answer["positions"].as_array()?;
+    let mut held: BTreeMap<String, i64> = BTreeMap::new();
+    for row in rows {
+        let instrument = &row["instrument"];
+        let (market, symbol) = (
+            instrument["market"].as_str()?,
+            instrument["symbol"].as_str()?,
+        );
+        *held.entry(format!("{market}_{symbol}")).or_default() +=
+            position_shares(&row["quantity"])?;
+    }
+    Some(held)
 }
 
 /// Sends the account's proposals of last night for this morning's open (live.md §3): every
@@ -549,6 +569,12 @@ pub(crate) fn send_with(
     let mut power = desk.buying_power()?;
     let store = OperationStore::new(data_root);
     let mut sent = Vec::new();
+    // What the account holds, read once and only when a SELL is about to go: the shares left to sell of each instrument. SELLs
+    // already sent this morning and not yet filled (asked again the same morning) are not yet in what the account holds, and are
+    // taken off it; an order with no known result may be placed, and is taken off too. `Err`: the account could not be read.
+    let mut left: Option<Result<BTreeMap<String, i64>, ()>> = None;
+    // The SELLs left proposed because the account's holdings said nothing of them, by reason (counted for the log).
+    let mut held_back_counts: BTreeMap<&str, u64> = BTreeMap::new();
     // Every SELL first, then the BUYs: a SELL never waits for money.
     for buys in [false, true] {
         for operation in operations.iter().filter(|o| o.day() == Some(day.as_str())) {
@@ -596,6 +622,69 @@ pub(crate) fn send_with(
                     )?;
                     continue;
                 }
+                // A SELL is sent only for shares the account holds, counted over all the operations of the account in the order
+                // they are sent: what is over is left out whole (the shares are not cut), and with the account's holdings not
+                // read nothing is sent (the order stays proposed for the next send).
+                if !buys {
+                    let shares = left.get_or_insert_with(|| {
+                        let mut held = desk
+                            .holdings()
+                            .ok()
+                            .and_then(|answer| held_by_instrument(&answer))
+                            .ok_or(())?;
+                        for operation in &operations {
+                            for (proposal, last) in operation.orders(&day) {
+                                if proposal.side != BoundSide::Sell {
+                                    continue;
+                                }
+                                // Shares that may still be on their way out: a SELL sent (or of no known result) is out of
+                                // the account's holding only when it fills. A SELL the provider ended as `FILLED` with fewer
+                                // shares than proposed leaves the rest unaccounted for: it is taken off too (its end by a
+                                // cancel or an expiry is a `reason`, and the rest is not resting then).
+                                let resting = match last.kind {
+                                    qrp_strategy::LedgerKind::Sent
+                                    | qrp_strategy::LedgerKind::Unknown => proposal.quantity,
+                                    qrp_strategy::LedgerKind::Filled if last.reason.is_none() => {
+                                        proposal.quantity.saturating_sub(last.quantity)
+                                    }
+                                    _ => 0,
+                                };
+                                // An instrument the account does not show is not counted down (it stays "not seen").
+                                if let Some(shares) = held.get_mut(&proposal.instrument_id) {
+                                    *shares -= resting as i64;
+                                }
+                            }
+                        }
+                        Ok(held)
+                    });
+                    let held_back = match shares {
+                        Err(()) => Some("POSITIONS_UNREADABLE"),
+                        // The account answered and does not show the instrument (an empty answer too): a provider that
+                        // answers empty just after a connection is no different from an account that holds nothing, so
+                        // nothing is decided on it. The order stays proposed and is read again at the next send.
+                        Ok(held) => match held.get(&proposal.instrument_id) {
+                            None => Some("POSITIONS_NOT_SEEN"),
+                            Some(have) if proposal.quantity as i64 > (*have).max(0) => {
+                                note(qrp_strategy::LedgerKind::Skipped, Some("SELL_OVER_HOLDING"))?;
+                                continue;
+                            }
+                            Some(_) => None,
+                        },
+                    };
+                    if let Some(reason) = held_back {
+                        *held_back_counts.entry(reason).or_default() += 1;
+                        sent.push(json!({
+                            "operation_id": operation.operation_id,
+                            "client_id": proposal.client_id,
+                            "instrument_id": proposal.instrument_id,
+                            "side": proposal.side,
+                            "quantity": proposal.quantity,
+                            "state": qrp_strategy::LedgerKind::Proposed,
+                            "reason": reason,
+                        }));
+                        continue;
+                    }
+                }
                 // The estimate the night gave is what the power is counted in.
                 let cost = proposal.quantity as f64 * proposal.reference_price.unwrap_or(0.0);
                 if buys && cost > power {
@@ -618,6 +707,8 @@ pub(crate) fn send_with(
                     Placed::Accepted(state) => {
                         if buys {
                             power -= cost;
+                        } else {
+                            take_off(&mut left, &proposal.instrument_id, proposal.quantity);
                         }
                         note(qrp_strategy::LedgerKind::Sent, Some(&state))?;
                     }
@@ -634,9 +725,11 @@ pub(crate) fn send_with(
                         "reason": reason,
                     })),
                     Placed::Unknown(reason) => {
-                        // It may be placed: its money is counted as used.
+                        // It may be placed: its money is counted as used, and its shares.
                         if buys {
                             power -= cost;
+                        } else {
+                            take_off(&mut left, &proposal.instrument_id, proposal.quantity);
                         }
                         note(qrp_strategy::LedgerKind::Unknown, Some(&reason))?;
                     }
@@ -644,10 +737,45 @@ pub(crate) fn send_with(
             }
         }
     }
+    if let Some(line) = held_back_line(&account.account_id, &held_back_counts, &sent) {
+        eprintln!("{line}");
+    }
     Ok(Response::json(
         200,
         &json!({"account_id": account_id, "decision_day": day, "orders": sent}),
     ))
+}
+
+/// The line of the Service log for a send that left SELLs proposed because the account's holdings did not let them go
+/// (counts only: no instrument, no quantity). `None` when none was left.
+fn held_back_line(account_id: &str, counts: &BTreeMap<&str, u64>, sent: &[Value]) -> Option<Value> {
+    if counts.is_empty() {
+        return None;
+    }
+    let buys_sent = sent
+        .iter()
+        .filter(|o| o["side"] == "BUY" && o["state"] == "SENT")
+        .count();
+    Some(json!({
+        "event": "proposals_sells_held_back",
+        "account_id": account_id,
+        "unreadable": counts.get("POSITIONS_UNREADABLE").copied().unwrap_or(0),
+        "not_seen": counts.get("POSITIONS_NOT_SEEN").copied().unwrap_or(0),
+        "buys_sent": buys_sent,
+    }))
+}
+
+/// The shares of a SELL handed over are not left to sell again this send.
+fn take_off(
+    left: &mut Option<Result<BTreeMap<String, i64>, ()>>,
+    instrument_id: &str,
+    quantity: u64,
+) {
+    if let Some(Ok(held)) = left
+        && let Some(shares) = held.get_mut(instrument_id)
+    {
+        *shares -= quantity as i64;
+    }
 }
 
 /// The account at its provider, through the hub.
@@ -735,6 +863,10 @@ impl Desk for HubDesk<'_> {
 
     fn terms(&self) -> Result<Terms, Response> {
         Ok(terms_of(&self.hub.spec_of(&self.account.provider)?, "JP"))
+    }
+
+    fn holdings(&self) -> Result<Value, Response> {
+        Books::positions(self)
     }
 
     fn place(&self, order: &Value) -> Placed {
@@ -1178,6 +1310,10 @@ mod tests {
         refuses: &'static str,
         silent: &'static str,
         busy: &'static str,
+        /// What the account holds (instrument id, shares); `None`: every instrument of the tests, in a great number.
+        held: Option<Vec<(&'static str, i64)>>,
+        /// The account's positions cannot be read.
+        unreadable: bool,
     }
 
     impl Fake {
@@ -1188,6 +1324,8 @@ mod tests {
                 refuses: "",
                 silent: "",
                 busy: "",
+                held: None,
+                unreadable: false,
             }
         }
     }
@@ -1202,6 +1340,26 @@ mod tests {
                 open_market: true,
                 cutoff: Some(8 * 60 + 55),
             })
+        }
+        fn holdings(&self) -> Result<Value, Response> {
+            if self.unreadable {
+                return Err(Response::error(502, "PROVIDER_ERROR", "not read"));
+            }
+            let every = [
+                "1001", "1002", "1003", "1004", "1005", "1006", "1111", "1301", "1302", "2222",
+                "3333", "8888", "9999",
+            ];
+            let rows: Vec<(String, i64)> = match &self.held {
+                Some(held) => held.iter().map(|(id, n)| ((*id).to_owned(), *n)).collect(),
+                None => every
+                    .iter()
+                    .map(|symbol| (format!("JP_{symbol}"), 1_000_000))
+                    .collect(),
+            };
+            Ok(json!({"positions": rows.iter().map(|(id, n)| {
+                let (market, symbol) = id.split_once('_').unwrap();
+                json!({"instrument": {"market": market, "symbol": symbol}, "side": "LONG", "quantity": n.to_string()})
+            }).collect::<Vec<_>>()}))
         }
         fn place(&self, order: &Value) -> Placed {
             let symbol = order["instrument"]["symbol"].as_str().unwrap();
@@ -1497,6 +1655,418 @@ mod tests {
         last.into_iter()
             .map(|(k, (kind, reason))| (k, kind, reason))
             .collect()
+    }
+
+    /// A SELL is sent only for shares the account holds: what is over is left out whole (`SELL_OVER_HOLDING`), exactly what is held
+    /// goes, an instrument not held is over, and the BUYs are as they were.
+    #[test]
+    fn a_sell_over_what_the_account_holds_is_left_out_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let paper = account(root, 4, "PAPER");
+        let id = paper.account_id.clone();
+        let op = operation(
+            root,
+            &id,
+            1,
+            &[
+                ("JP_1001", BoundSide::Sell, 200, 500.0, None),
+                ("JP_1002", BoundSide::Sell, 200, 500.0, None),
+                ("JP_1003", BoundSide::Sell, 100, 500.0, None),
+                ("JP_1005", BoundSide::Sell, 100, 500.0, None),
+                ("JP_1004", BoundSide::Buy, 100, 500.0, Some(1)),
+            ],
+        );
+        // JP_1003 is shown with none held; JP_1005 is not shown at all.
+        let desk = Fake {
+            held: Some(vec![("JP_1001", 100), ("JP_1002", 200), ("JP_1003", 0)]),
+            ..Fake::with(1_000_000.0)
+        };
+        let (status, answer) = body(send_with(root, &paper, false, &desk, &at(8, 10)));
+        assert_eq!(status, 200, "{answer}");
+        let placed: Vec<String> = desk
+            .placed
+            .borrow()
+            .iter()
+            .map(|o| o["instrument"]["symbol"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(
+            placed,
+            ["1002", "1004"],
+            "exactly what is held goes; the BUY as before"
+        );
+        assert_eq!(
+            states(root, &op),
+            [
+                (
+                    "JP_1001\"SELL\"".to_owned(),
+                    LedgerKind::Skipped,
+                    Some("SELL_OVER_HOLDING".to_owned())
+                ),
+                (
+                    "JP_1002\"SELL\"".to_owned(),
+                    LedgerKind::Sent,
+                    Some("PENDING".to_owned())
+                ),
+                (
+                    "JP_1003\"SELL\"".to_owned(),
+                    LedgerKind::Skipped,
+                    Some("SELL_OVER_HOLDING".to_owned())
+                ),
+                (
+                    "JP_1004\"BUY\"".to_owned(),
+                    LedgerKind::Sent,
+                    Some("PENDING".to_owned())
+                ),
+                // Not shown by the account: nothing is decided, nothing is written.
+                ("JP_1005\"SELL\"".to_owned(), LedgerKind::Proposed, None),
+            ]
+        );
+        let lines = answer["orders"].as_array().unwrap();
+        let unseen = lines
+            .iter()
+            .find(|l| l["instrument_id"] == "JP_1005")
+            .unwrap();
+        assert_eq!(unseen["state"], "PROPOSED");
+        assert_eq!(unseen["reason"], "POSITIONS_NOT_SEEN");
+        // The shares are not cut: no order of 100 for the 200 proposed.
+        assert!(
+            desk.placed
+                .borrow()
+                .iter()
+                .all(|o| o["quantity"] != "100" || o["side"] == "BUY")
+        );
+    }
+
+    /// The account's holdings cannot be read: no SELL is sent, it stays proposed (and is sent by a later send); a BUY goes as before.
+    #[test]
+    fn with_the_holdings_unread_no_sell_is_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let paper = account(root, 4, "PAPER");
+        let id = paper.account_id.clone();
+        let op = operation(
+            root,
+            &id,
+            1,
+            &[
+                ("JP_1001", BoundSide::Sell, 100, 500.0, None),
+                ("JP_1002", BoundSide::Buy, 100, 500.0, Some(1)),
+            ],
+        );
+        let desk = Fake {
+            unreadable: true,
+            ..Fake::with(1_000_000.0)
+        };
+        let (status, answer) = body(send_with(root, &paper, false, &desk, &at(8, 10)));
+        assert_eq!(status, 200, "{answer}");
+        assert_eq!(desk.placed.borrow().len(), 1, "only the BUY");
+        let lines = answer["orders"].as_array().unwrap();
+        let sell = lines.iter().find(|l| l["side"] == "SELL").unwrap();
+        assert_eq!(sell["state"], "PROPOSED");
+        assert_eq!(sell["reason"], "POSITIONS_UNREADABLE");
+        assert_eq!(
+            states(root, &op)[0],
+            ("JP_1001\"SELL\"".to_owned(), LedgerKind::Proposed, None),
+            "nothing written for it"
+        );
+        // Read again at the next send, the SELL goes.
+        let again = Fake::with(1_000_000.0);
+        let (_, answer) = body(send_with(root, &paper, false, &again, &at(8, 20)));
+        assert!(
+            answer["orders"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|l| l["side"] == "SELL" && l["state"] == "SENT"),
+            "{answer}"
+        );
+    }
+
+    /// An account that answers with no position at all (just after a connection, say) is not "holds nothing": no SELL is decided
+    /// on it. Every SELL stays proposed, nothing is written, and a later send that reads the holdings sends them; a send after the
+    /// window has closed is refused and leaves them proposed.
+    #[test]
+    fn an_empty_answer_leaves_the_sells_proposed_until_the_account_shows_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let paper = account(root, 4, "PAPER");
+        let id = paper.account_id.clone();
+        let op = operation(
+            root,
+            &id,
+            1,
+            &[
+                ("JP_1001", BoundSide::Sell, 100, 500.0, None),
+                ("JP_1002", BoundSide::Sell, 100, 500.0, None),
+                ("JP_1003", BoundSide::Buy, 100, 500.0, Some(1)),
+            ],
+        );
+        let empty = Fake {
+            held: Some(vec![]),
+            ..Fake::with(1_000_000.0)
+        };
+        let (status, answer) = body(send_with(root, &paper, false, &empty, &at(8, 10)));
+        assert_eq!(status, 200, "{answer}");
+        assert_eq!(empty.placed.borrow().len(), 1, "only the BUY");
+        let lines = answer["orders"].as_array().unwrap();
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|l| l["side"] == "SELL"
+                    && l["state"] == "PROPOSED"
+                    && l["reason"] == "POSITIONS_NOT_SEEN")
+                .count(),
+            2,
+            "{answer}"
+        );
+        let unwritten = |root: &Path| {
+            states(root, &op)
+                .into_iter()
+                .filter(|s| s.0.contains("SELL"))
+                .map(|s| (s.1, s.2))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            unwritten(root),
+            [(LedgerKind::Proposed, None), (LedgerKind::Proposed, None)]
+        );
+        // Still empty a few minutes later: the same, and nothing more is placed.
+        let (_, _) = body(send_with(root, &paper, false, &empty, &at(8, 40)));
+        assert_eq!(empty.placed.borrow().len(), 1);
+        assert_eq!(
+            unwritten(root),
+            [(LedgerKind::Proposed, None), (LedgerKind::Proposed, None)]
+        );
+        // The window closes with nothing changed: refused, the SELLs still proposed.
+        let (status, answer) = body(send_with(root, &paper, false, &empty, &at(9, 5)));
+        assert_eq!(status, 409, "{answer}");
+        assert_eq!(answer["error"]["code"], "SEND_WINDOW_CLOSED");
+        assert_eq!(
+            unwritten(root),
+            [(LedgerKind::Proposed, None), (LedgerKind::Proposed, None)]
+        );
+        // The account shows them before the window closes: they go.
+        let shown = Fake {
+            held: Some(vec![("JP_1001", 100), ("JP_1002", 100)]),
+            ..Fake::with(1_000_000.0)
+        };
+        let (_, answer) = body(send_with(root, &paper, false, &shown, &at(8, 50)));
+        assert_eq!(shown.placed.borrow().len(), 2, "{answer}");
+        assert_eq!(
+            unwritten(root)
+                .iter()
+                .filter(|s| s.0 == LedgerKind::Sent)
+                .count(),
+            2
+        );
+    }
+
+    /// What is sent and ended as `FILLED` with fewer shares than proposed leaves the rest unaccounted for: it is taken off the
+    /// holding. One ended by a cancel or an expiry (a `reason`) has no rest on its way out.
+    #[test]
+    fn the_rest_of_a_sell_filled_in_part_is_taken_off_unless_it_ended_by_cancel_or_expiry() {
+        for (reason, second_goes) in [(None, false), (Some("CANCELLED"), true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let paper = account(root, 4, "PAPER");
+            let id = paper.account_id.clone();
+            let first = operation(
+                root,
+                &id,
+                1,
+                &[("JP_1001", BoundSide::Sell, 200, 500.0, None)],
+            );
+            let second = operation(
+                root,
+                &id,
+                2,
+                &[("JP_1001", BoundSide::Sell, 100, 500.0, None)],
+            );
+            let store = OperationStore::new(root);
+            let client = bound_client_id(&first, DAY, "JP_1001", BoundSide::Sell);
+            // Sent, and the provider ended it with 50 of the 200 filled.
+            store
+                .record(
+                    &first,
+                    &client,
+                    LedgerKind::Sent,
+                    Some("PENDING"),
+                    "2024-06-03T23:10:00Z",
+                )
+                .unwrap();
+            let fill = qrp_strategy::LedgerFill {
+                quantity: 50,
+                price: "500".into(),
+                fee: None,
+            };
+            store
+                .record_fill(&first, &client, &fill, reason, "2024-06-04T00:00:00Z")
+                .unwrap();
+            let desk = Fake {
+                held: Some(vec![("JP_1001", 200)]),
+                ..Fake::with(0.0)
+            };
+            let (status, answer) = body(send_with(root, &paper, false, &desk, &at(8, 20)));
+            assert_eq!(status, 200, "{answer}");
+            let kind = &states(root, &second)[0];
+            if second_goes {
+                assert_eq!(kind.1, LedgerKind::Sent, "{reason:?}: {answer}");
+            } else {
+                assert_eq!(
+                    kind.2.as_deref(),
+                    Some("SELL_OVER_HOLDING"),
+                    "{reason:?}: {answer}"
+                );
+            }
+        }
+    }
+
+    /// The Service log line for SELLs left proposed carries counts only.
+    #[test]
+    fn the_log_line_of_sells_left_proposed_has_counts_only() {
+        assert_eq!(held_back_line("a1", &BTreeMap::new(), &[]), None);
+        let counts = BTreeMap::from([("POSITIONS_NOT_SEEN", 2), ("POSITIONS_UNREADABLE", 1)]);
+        let sent = [
+            json!({"side": "BUY", "state": "SENT", "instrument_id": "JP_1001"}),
+            json!({"side": "BUY", "state": "SKIPPED"}),
+        ];
+        assert_eq!(
+            held_back_line("a1", &counts, &sent),
+            Some(
+                json!({"event": "proposals_sells_held_back", "account_id": "a1", "unreadable": 1, "not_seen": 2, "buys_sent": 1})
+            )
+        );
+    }
+
+    /// A row of the positions that cannot be read (no instrument, a count that is not whole) is a holding that is not known.
+    #[test]
+    fn a_position_row_that_cannot_be_read_is_not_guessed() {
+        let held = |rows: Value| held_by_instrument(&json!({"positions": rows}));
+        assert_eq!(
+            held(
+                json!([{"instrument": {"market": "JP", "symbol": "1001"}, "quantity": "100"},
+                {"instrument": {"market": "JP", "symbol": "1001"}, "quantity": "-30"}])
+            ),
+            Some([("JP_1001".to_owned(), 70)].into())
+        );
+        assert_eq!(
+            held(json!([{"instrument": {"market": "JP", "symbol": "1001"}, "quantity": "1.5"}])),
+            None
+        );
+        assert_eq!(
+            held(json!([{"instrument": {"market": "JP"}, "quantity": "100"}])),
+            None
+        );
+        assert_eq!(held_by_instrument(&json!({})), None);
+    }
+
+    /// Several operations of the account sell one instrument: the holding is used up in the order of priority over all of them.
+    #[test]
+    fn the_sells_of_several_operations_share_the_holding() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let paper = account(root, 4, "PAPER");
+        let id = paper.account_id.clone();
+        let second = operation(
+            root,
+            &id,
+            2,
+            &[("JP_1001", BoundSide::Sell, 200, 500.0, None)],
+        );
+        let first = operation(
+            root,
+            &id,
+            1,
+            &[("JP_1001", BoundSide::Sell, 200, 500.0, None)],
+        );
+        let desk = Fake {
+            held: Some(vec![("JP_1001", 300)]),
+            ..Fake::with(0.0)
+        };
+        let (status, answer) = body(send_with(root, &paper, false, &desk, &at(8, 10)));
+        assert_eq!(status, 200, "{answer}");
+        assert_eq!(states(root, &first)[0].1, LedgerKind::Sent);
+        assert_eq!(
+            states(root, &second)[0],
+            (
+                "JP_1001\"SELL\"".to_owned(),
+                LedgerKind::Skipped,
+                Some("SELL_OVER_HOLDING".to_owned())
+            )
+        );
+    }
+
+    /// Asked again the same morning: the SELLs sent before are not yet out of what the account holds, and are taken off it (not
+    /// counted twice, not forgotten).
+    #[test]
+    fn a_second_send_takes_off_the_sells_already_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let paper = account(root, 4, "PAPER");
+        let id = paper.account_id.clone();
+        let a = operation(
+            root,
+            &id,
+            1,
+            &[("JP_1001", BoundSide::Sell, 100, 500.0, None)],
+        );
+        let b = operation(
+            root,
+            &id,
+            2,
+            &[("JP_1001", BoundSide::Sell, 100, 500.0, None)],
+        );
+        let c = operation(
+            root,
+            &id,
+            3,
+            &[("JP_1001", BoundSide::Sell, 100, 500.0, None)],
+        );
+        // The first send: the second operation's SELL meets a busy provider and stays proposed.
+        let first = Fake {
+            held: Some(vec![("JP_1001", 200)]),
+            busy: "1001",
+            ..Fake::with(0.0)
+        };
+        // Every SELL meets it: nothing is sent, all stay proposed.
+        let (status, _) = body(send_with(root, &paper, false, &first, &at(8, 10)));
+        assert_eq!(status, 200);
+        assert!(first.placed.borrow().is_empty());
+        // The second send: the first operation's SELL goes (the provider is free), then the second, the third is over.
+        let second = Fake {
+            held: Some(vec![("JP_1001", 200)]),
+            ..Fake::with(0.0)
+        };
+        let (status, answer) = body(send_with(root, &paper, false, &second, &at(8, 20)));
+        assert_eq!(status, 200, "{answer}");
+        assert_eq!(states(root, &a)[0].1, LedgerKind::Sent);
+        assert_eq!(states(root, &b)[0].1, LedgerKind::Sent);
+        assert_eq!(states(root, &c)[0].2.as_deref(), Some("SELL_OVER_HOLDING"));
+        // A third send: what was sent (200) is taken off the 200 held, so nothing is left for a SELL that is still proposed.
+        let d = operation(
+            root,
+            &id,
+            4,
+            &[("JP_1002", BoundSide::Sell, 100, 500.0, None)],
+        );
+        let e = operation(
+            root,
+            &id,
+            5,
+            &[("JP_1001", BoundSide::Sell, 100, 500.0, None)],
+        );
+        let third = Fake {
+            held: Some(vec![("JP_1001", 200), ("JP_1002", 100)]),
+            ..Fake::with(0.0)
+        };
+        let (_, answer) = body(send_with(root, &paper, false, &third, &at(8, 30)));
+        assert_eq!(states(root, &d)[0].1, LedgerKind::Sent, "{answer}");
+        assert_eq!(
+            states(root, &e)[0].2.as_deref(),
+            Some("SELL_OVER_HOLDING"),
+            "the 200 sent this morning are not out of the 200 held yet: {answer}"
+        );
     }
 
     #[test]
