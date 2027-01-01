@@ -48,6 +48,15 @@ struct Marked {
 }
 
 impl Marked {
+    /// A Service that has just started: nothing of the ledgers is compared with the broker yet.
+    fn unreviewed() -> Marked {
+        Marked {
+            desk: Desk::unreviewed(),
+            record: Cell::new(None),
+            log: RefCell::default(),
+        }
+    }
+
     fn new() -> Marked {
         Marked {
             desk: Desk::new(),
@@ -3881,4 +3890,655 @@ fn after_the_auto_ledger_was_made_again_no_stop_is_put_on_the_position_it_does_n
         1,
         "the position stays"
     );
+}
+
+// ---- A ledger behind the broker (R67) ----
+
+fn other(id: &str) -> Signal {
+    Signal {
+        strategy: (id.to_owned(), 1),
+        ..signal(true, T0)
+    }
+}
+
+impl Marked {
+    /// The codes the plans of the auto ledger were stopped with.
+    fn stops(&self) -> Vec<Value> {
+        self.lines("note")
+            .into_iter()
+            .map(|l| l["stopped"].clone())
+            .filter(|s| !s.is_null())
+            .collect()
+    }
+
+    /// As a Service that started again has it: what it kept in memory of the account is gone (the ledgers stay as they are).
+    fn restart(&self) {
+        let account = self.desk.account.account_id.clone();
+        crate::fx_orders::forgotten(&self.desk.dir.path().join("fx/auto").join(&account));
+        crate::fx_orders::forgotten(&self.desk.dir.path().join("fx/manual").join(&account));
+        crate::fx_orders::behind::forget_account(&self.desk.dir.path().join("fx").join(&account));
+    }
+
+    /// The ledgers and their marks are gone, with the folders.
+    fn lose_the_ledgers(&self) {
+        let root = self.desk.dir.path();
+        let _ = std::fs::remove_dir_all(root.join("fx/auto"));
+        let _ = std::fs::remove_dir_all(root.join("fx/manual"));
+        let _ = std::fs::remove_dir_all(root.join("ledger-made"));
+        self.restart();
+    }
+}
+
+/// A position no step of the ledgers explains, held at the broker when the first order of a start is to go: nothing is sent, the
+/// plan is stopped and says what it found.
+#[test]
+fn an_entry_is_not_sent_while_the_broker_holds_what_no_ledger_explains() {
+    let _one = super::super::auto::one_worker();
+    let m = Marked::unreviewed();
+    m.desk.fake.holds("p7", "EUR_USD", "BUY", "100", "1.1");
+    m.call(&mark(), &signal(true, T0));
+    assert!(m.desk.fake.placed().is_empty());
+    let stops = m.stops();
+    assert_eq!(stops.len(), 1, "{stops:?}");
+    assert_eq!(stops[0]["code"], "LEDGER_BEHIND");
+    assert_eq!(stops[0]["words_code"], "LEDGER_BEHIND");
+    assert_eq!(
+        stops[0]["words_values"],
+        json!({"positions": 1, "orders": 0, "executions": 0})
+    );
+    assert!(
+        stops[0]["message"].as_str().unwrap().contains("「q」「a」"),
+        "it says what to compare"
+    );
+    let reasons: Vec<Value> = m
+        .lines("step")
+        .iter()
+        .map(|l| l["set"]["reason"].clone())
+        .collect();
+    assert!(
+        reasons.contains(&json!("NOT_SENT_LEDGER_BEHIND")),
+        "{reasons:?}"
+    );
+    // The next entry, with the same broker, is left out with the reason (no second plan, nobody told again).
+    m.call(&mark(), &other("s48"));
+    assert!(m.desk.fake.placed().is_empty());
+    assert_eq!(m.stops().len(), 1);
+    assert_eq!(m.lines("skip")[0]["reason"], "LEDGER_BEHIND");
+}
+
+/// A hand-made open order the ledgers do not have is unexplained too; an order that closes is not looked at (it rests beside the
+/// position it closes).
+#[test]
+fn an_open_order_of_no_ledger_stops_and_a_closing_one_does_not() {
+    let _one = super::super::auto::one_worker();
+    let rest = |id: &str, effect: &str| {
+        json!({"client_id": id, "broker_order_id": "b1", "state": "PENDING", "position_effect": effect,
+            "instrument": {"market": "FX", "symbol": "USD_JPY"}, "side": "BUY", "quantity": "100"})
+    };
+    let m = Marked::unreviewed();
+    m.desk
+        .fake
+        .orders
+        .borrow_mut()
+        .push(rest("hand-1", "CLOSE"));
+    m.call(&mark(), &signal(true, T0));
+    assert_eq!(
+        m.desk.fake.placed().len(),
+        1,
+        "a closing order is not an unexplained one"
+    );
+    let m = Marked::unreviewed();
+    m.desk.fake.orders.borrow_mut().push(rest("hand-1", "OPEN"));
+    m.call(&mark(), &signal(true, T0));
+    assert!(m.desk.fake.placed().is_empty());
+    assert_eq!(m.stops()[0]["words_values"]["orders"], 1);
+    // An order that QuantsDig made, whose plan the ledgers have, is explained.
+    let m = Marked::unreviewed();
+    m.call(&mark(), &signal(true, T0));
+    assert_eq!(m.desk.fake.placed().len(), 1);
+}
+
+/// Nothing held and nothing of QuantsDig's in the day's fills: the entry goes, and the next is not compared again (the fills are
+/// not asked a second time).
+#[test]
+fn nothing_held_lets_the_first_entry_through_and_the_next_is_not_compared_again() {
+    let _one = super::super::auto::one_worker();
+    let m = Marked::unreviewed();
+    // A fill made by hand is not of QuantsDig's form.
+    m.desk
+        .fake
+        .fills
+        .borrow_mut()
+        .push(json!({"fill_id": "f1", "client_id": "manual-1",
+        "instrument": {"market": "FX", "symbol": "USD_JPY"}, "side": "BUY", "quantity": "1",
+        "price": "150", "at": crate::clock::utc_timestamp(T0 / 1000 - 3600)}));
+    m.call(&mark(), &signal(true, T0));
+    assert_eq!(m.desk.fake.placed().len(), 1);
+    assert!(m.stops().is_empty());
+    let (positions, fills) = (m.methods("account.positions"), m.methods("fills.list"));
+    assert_eq!(fills, 1);
+    m.call(&mark(), &other("s48"));
+    assert_eq!(m.desk.fake.placed().len(), 2);
+    assert_eq!(m.methods("fills.list"), fills, "read once for a start");
+    // (Positions are read for the first entry's own needs too; the second adds none for the comparison.)
+    assert!(m.methods("account.positions") >= positions);
+}
+
+/// A ledger of an earlier version: its entry has the position the broker holds. That position is explained, and the next entry of
+/// a Service that started again is sent.
+#[test]
+fn the_position_of_an_entry_the_ledger_has_is_explained_after_a_start() {
+    let _one = super::super::auto::one_worker();
+    let m = Marked::new();
+    m.call(&mark(), &signal(true, T0));
+    assert_eq!(m.desk.fake.placed().len(), 1);
+    let held = m.desk.fake.positions.borrow().len();
+    assert_eq!(held, 1, "the entry's position stands at the broker");
+    m.restart();
+    m.call(&mark(), &other("s48"));
+    assert_eq!(m.desk.fake.placed().len(), 2, "{:?}", m.stops());
+    assert!(m.stops().is_empty());
+}
+
+/// The ledgers and their marks are gone with the folders, the Service started again, and the broker still holds the position of an
+/// entry QuantsDig sent: the next entry is not sent (it would be the same trade once more).
+#[test]
+fn ledgers_gone_with_a_position_of_quantsdig_held_stop_the_next_entry() {
+    let _one = super::super::auto::one_worker();
+    let m = Marked::new();
+    m.call(&mark(), &signal(true, T0));
+    assert_eq!(m.desk.fake.placed().len(), 1);
+    m.lose_the_ledgers();
+    m.call(&mark(), &signal(true, T0));
+    assert_eq!(m.desk.fake.placed().len(), 1, "nothing more is sent");
+    let stops = m.stops();
+    assert_eq!(stops[0]["code"], "LEDGER_BEHIND");
+    assert_eq!(stops[0]["words_values"]["positions"], 1);
+}
+
+/// The same with nothing left at the broker and no fill of QuantsDig's form in the day: the entry goes, and the ledgers are made
+/// again from it.
+#[test]
+fn ledgers_gone_with_nothing_held_and_no_fill_in_the_day_let_the_entry_go() {
+    let _one = super::super::auto::one_worker();
+    let m = Marked::new();
+    m.call(&mark(), &signal(true, T0));
+    m.desk.fake.positions.borrow_mut().clear();
+    m.desk.fake.orders.borrow_mut().clear();
+    m.desk.fake.fills.borrow_mut().clear();
+    m.lose_the_ledgers();
+    m.call(&mark(), &signal(true, T0));
+    assert_eq!(m.desk.fake.placed().len(), 2);
+    assert!(m.stops().is_empty());
+}
+
+/// The fills of the last day show an order QuantsDig made, though the broker holds nothing of it any more (settled): the ledgers
+/// are behind, and the entry is not sent.
+#[test]
+fn a_fill_of_quantsdigs_form_no_plan_has_stops_the_entry_though_nothing_is_held() {
+    let _one = super::super::auto::one_worker();
+    let m = Marked::unreviewed();
+    m.desk
+        .fake
+        .fills
+        .borrow_mut()
+        .push(json!({"fill_id": "f9", "client_id": "a1x2s1t0",
+        "instrument": {"market": "FX", "symbol": "USD_JPY"}, "side": "BUY", "quantity": "100",
+        "price": "150", "at": crate::clock::utc_timestamp(T0 / 1000 - 7200)}));
+    m.call(&mark(), &signal(true, T0));
+    assert!(m.desk.fake.placed().is_empty());
+    let stops = m.stops();
+    assert_eq!(stops[0]["code"], "LEDGER_BEHIND");
+    assert_eq!(
+        stops[0]["words_values"],
+        json!({"positions": 0, "orders": 0, "executions": 1})
+    );
+}
+
+/// Not reading the broker (or the fills) is not a pass: nothing is sent and the next order reads again.
+#[test]
+fn an_unreadable_broker_stops_the_entry_and_the_next_one_reads_again() {
+    let _one = super::super::auto::one_worker();
+    let m = Marked::unreviewed();
+    m.desk.fake.positions_fail.set(true);
+    m.call(&mark(), &signal(true, T0));
+    assert!(m.desk.fake.placed().is_empty());
+    assert_eq!(m.stops()[0]["code"], "LEDGER_CHECK_UNREAD");
+    assert_eq!(m.events("fx_ledger_check_unread"), 1);
+    let reasons: Vec<Value> = m
+        .lines("step")
+        .iter()
+        .map(|l| l["set"]["reason"].clone())
+        .collect();
+    assert!(
+        reasons.contains(&json!("NOT_SENT_LEDGER_CHECK_UNREAD")),
+        "{reasons:?}"
+    );
+    // Within the wait it is not read again and no second plan is made; after it, the fills unread are the same.
+    m.call(&mark(), &other("s47b"));
+    assert_eq!(m.stops().len(), 1);
+    assert_eq!(m.lines("skip")[0]["reason"], "LEDGER_CHECK_UNREAD");
+    m.desk.later(60_000);
+    m.desk.fake.positions_fail.set(false);
+    m.desk.fake.fills_fail.set(true);
+    m.call(&mark(), &other("s48"));
+    assert!(m.desk.fake.placed().is_empty());
+    assert_eq!(m.stops()[1]["code"], "LEDGER_CHECK_UNREAD");
+    // Readable: it goes (the fills are tried again after the wait).
+    m.desk.fake.fills_fail.set(false);
+    m.desk.later(60_000);
+    m.call(&mark(), &other("s49"));
+    assert_eq!(m.desk.fake.placed().len(), 1, "{:?}", m.stops());
+}
+
+/// Two accounts of a Service are compared apart.
+#[test]
+fn what_one_account_has_checked_is_not_checked_for_another() {
+    let dir = tempfile::tempdir().unwrap();
+    crate::fx_orders::behind::reviewed(&Ledger::new(dir.path(), "x1"));
+    let a = Ledger::new(dir.path(), "x1");
+    let b = Ledger::new(dir.path(), "x2");
+    assert!(crate::fx_orders::behind::is_reviewed(&a));
+    assert!(!crate::fx_orders::behind::is_reviewed(&b));
+    // The auto ledger of the same account is the same account.
+    assert!(crate::fx_orders::behind::is_reviewed(&ledger(
+        dir.path(),
+        "x1"
+    )));
+}
+
+/// A signal decided before the Service started is taken only when the fills of the last day can say whether its order was sent:
+/// not when they are not all there (a pair at its most), nor when it was decided longer ago than they go.
+#[test]
+fn a_signal_decided_before_the_start_is_not_taken_when_the_fills_may_not_show_it() {
+    let _one = super::super::auto::one_worker();
+    let hour = 3_600_000;
+    let long = Auto {
+        enter_within_s: Some(10 * 24 * 3600),
+        ..mark()
+    };
+    // Decided after the start: taken as any.
+    crate::fx_orders::behind::set_started(T0 - 1000);
+    let m = Marked::new();
+    m.call(&long, &signal(true, T0));
+    assert_eq!(m.desk.fake.placed().len(), 1);
+    // Decided before the start, within the window, the fills all read: taken.
+    crate::fx_orders::behind::set_started(T0 + 1000);
+    let m = Marked::new();
+    m.call(&long, &signal(true, T0 - 2 * hour));
+    assert_eq!(m.desk.fake.placed().len(), 1);
+    // Decided before the start, longer ago than the window: not taken.
+    let m = Marked::new();
+    m.call(&long, &signal(true, T0 - 24 * hour));
+    assert!(m.desk.fake.placed().is_empty());
+    let skipped: Vec<Value> = m
+        .lines("skip")
+        .iter()
+        .map(|l| l["reason"].clone())
+        .collect();
+    assert_eq!(skipped, [json!("BEFORE_START_LONG_AGO")]);
+    // Within the window, but a pair's fills are at the most the provider lists: not taken.
+    let m = Marked::new();
+    let fill = |i: usize| {
+        json!({"fill_id": format!("f{i}"), "client_id": "manual-1",
+        "instrument": {"market": "FX", "symbol": "USD_JPY"}, "side": "BUY", "quantity": "1",
+        "price": "150", "at": crate::clock::utc_timestamp(T0 / 1000 - 600)})
+    };
+    m.desk.fake.fills.borrow_mut().extend((0..100).map(fill));
+    m.call(&long, &signal(true, T0 - 2 * hour));
+    assert!(m.desk.fake.placed().is_empty());
+    assert_eq!(m.lines("skip")[0]["reason"], "BEFORE_START_FILLS_PARTIAL");
+    // The provider says so itself.
+    let m = Marked::new();
+    *m.desk.fake.fills_more.borrow_mut() = json!({"x-possibly_truncated": true});
+    m.call(&long, &signal(true, T0 - 2 * hour));
+    assert_eq!(m.lines("skip")[0]["reason"], "BEFORE_START_FILLS_PARTIAL");
+    // Fills not read: it waits (nothing written), and is taken when they are.
+    let m = Marked::new();
+    m.desk.fake.fills_fail.set(true);
+    m.call(&long, &signal(true, T0 - 2 * hour));
+    assert!(m.desk.fake.placed().is_empty());
+    assert!(m.lines("skip").is_empty());
+    m.desk.fake.fills_fail.set(false);
+    m.desk.later(60_000);
+    m.look();
+    assert_eq!(m.desk.fake.placed().len(), 1);
+    crate::fx_orders::behind::set_started(0);
+}
+
+/// A call handed over for an account whose ledger folder and mark are both gone is looked at (not dropped as an account that is
+/// not there): its first order is compared with the broker.
+#[test]
+fn a_call_for_an_account_with_no_ledger_at_all_is_not_dropped() {
+    let _one = super::super::auto::one_worker();
+    use qrp_strategy::live::{AccountStore, BoundDraft};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("open");
+    let draft = BoundDraft {
+        name: "an account".into(),
+        provider: "nowhere".into(),
+        account: "1".into(),
+        currency: "JPY".into(),
+        label: None,
+        env: Some("PAPER".into()),
+        stage: 2,
+        budget: None,
+        hedging: false,
+        ai_trading: false,
+        consent_at: "2026-12-19T00:00:00Z".into(),
+    };
+    let account = AccountStore::new(&root)
+        .save(None, &draft, "2026-12-19T00:00:00Z")
+        .unwrap();
+    let hub = crate::provider_hub::Hub::open(&root, &root.join("plugins"), "test");
+    let live = crate::fx_live::FxLive::new(&root);
+    let tell = |_: &str, _: &str| {};
+    let desk: Looked<'_> = (&root, &hub, &tell);
+    let auto = Auto {
+        account: account.account_id().to_owned(),
+        ..mark()
+    };
+    assert!(!ledger(&root, account.account_id()).dir.exists());
+    super::super::auto::signalled(&root, &auto, signal(true, T0));
+    look(&[desk], &live);
+    let orphaned = std::fs::read_dir(root.join("fx").join("log"))
+        .into_iter()
+        .flatten()
+        .any(|file| {
+            std::fs::read_to_string(file.unwrap().path())
+                .unwrap()
+                .contains("ACCOUNT_NOT_FOUND")
+        });
+    assert!(!orphaned, "the call was looked at");
+}
+
+/// The data place was put back to an older copy (its ledgers and marks as they were): an entry sent after the copy is not in the
+/// ledger, and the broker holds its position. The Service started again: the next entry is not sent.
+#[test]
+fn a_data_place_put_back_to_an_older_copy_stops_the_next_entry() {
+    let _one = super::super::auto::one_worker();
+    fn copy(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap().flatten() {
+            let target = to.join(entry.file_name());
+            if entry.path().is_dir() {
+                copy(&entry.path(), &target);
+            } else {
+                std::fs::copy(entry.path(), target).unwrap();
+            }
+        }
+    }
+    let m = Marked::new();
+    let root = m.desk.dir.path().to_path_buf();
+    m.call(&mark(), &signal(true, T0));
+    // The copy: one entry is in it.
+    let kept = tempfile::tempdir().unwrap();
+    copy(&root.join("fx"), &kept.path().join("fx"));
+    copy(&root.join("ledger-made"), &kept.path().join("ledger-made"));
+    m.call(&mark(), &other("s48"));
+    assert_eq!(m.desk.fake.placed().len(), 2);
+    // Put back: what was written after the copy is gone from the place, and the mark is the copy's.
+    std::fs::remove_dir_all(root.join("fx")).unwrap();
+    std::fs::remove_dir_all(root.join("ledger-made")).unwrap();
+    copy(&kept.path().join("fx"), &root.join("fx"));
+    copy(&kept.path().join("ledger-made"), &root.join("ledger-made"));
+    m.restart();
+    m.call(&mark(), &other("s49"));
+    assert_eq!(m.desk.fake.placed().len(), 2, "nothing more is sent");
+    let stops = m.stops();
+    assert_eq!(stops.len(), 1, "{stops:?}");
+    assert_eq!(stops[0]["code"], "LEDGER_BEHIND");
+    assert_eq!(stops[0]["words_values"]["positions"], 1);
+}
+
+/// No ledger folder and no mark, nothing held and nothing resting, and a pair's fills of the last day at the most the provider
+/// lists (what is after them is not seen): a signal decided before the start, within the day, is not taken, and the reason says the
+/// fills were not all read. One fill fewer, or the rest read by the cursor, it is taken; a hundred and one are not all either.
+#[test]
+fn with_no_ledger_and_a_hundred_fills_a_signal_decided_before_the_start_is_not_taken() {
+    let _one = super::super::auto::one_worker();
+    let hour = 3_600_000;
+    let long = Auto {
+        enter_within_s: Some(10 * 24 * 3600),
+        ..mark()
+    };
+    let fill = |i: usize| {
+        json!({"fill_id": format!("f{i}"), "client_id": "manual-1",
+            "instrument": {"market": "FX", "symbol": "USD_JPY"}, "side": "BUY", "quantity": "1",
+            "price": "150", "at": crate::clock::utc_timestamp(T0 / 1000 - 600)})
+    };
+    crate::fx_orders::behind::set_started(T0 + 1000);
+    let run = |count: usize, page2: Option<usize>| {
+        let m = Marked::unreviewed();
+        let root = m.desk.dir.path();
+        assert!(!root.join("fx").exists() && !root.join("ledger-made").exists());
+        m.desk.fake.fills.borrow_mut().extend((0..count).map(fill));
+        if let Some(more) = page2 {
+            *m.desk.fake.fills_page2.borrow_mut() = Some((1000..1000 + more).map(fill).collect());
+        }
+        m.call(&long, &signal(true, T0 - 2 * hour));
+        let skipped: Vec<Value> = m
+            .lines("skip")
+            .iter()
+            .map(|l| l["reason"].clone())
+            .collect();
+        (m.desk.fake.placed().len(), skipped, m.stops())
+    };
+    let (placed, skipped, _) = run(100, None);
+    assert_eq!(
+        (placed, skipped),
+        (0, vec![json!("BEFORE_START_FILLS_PARTIAL")])
+    );
+    let (placed, skipped, _) = run(101, None);
+    assert_eq!(
+        (placed, skipped),
+        (0, vec![json!("BEFORE_START_FILLS_PARTIAL")])
+    );
+    let (placed, skipped, stops) = run(99, None);
+    assert_eq!((placed, skipped.len(), stops.len()), (1, 0, 0));
+    // 60 + 30 read by the cursor: all of them, and under the most for the pair.
+    let (placed, skipped, _) = run(60, Some(30));
+    assert_eq!((placed, skipped.len()), (1, 0));
+    // A cursor that leaves the pair at its most after all the pages.
+    let (placed, skipped, _) = run(60, Some(50));
+    assert_eq!(
+        (placed, skipped),
+        (0, vec![json!("BEFORE_START_FILLS_PARTIAL")])
+    );
+    crate::fx_orders::behind::set_started(0);
+}
+
+/// While the ledgers are found behind the broker, the entries that come are not made into plans (each would be stopped and told of
+/// again): they are left out with the reason and nobody is told again. Once the person has checked, the entries go; a start again
+/// that finds it again tells once more.
+#[test]
+fn while_the_account_is_found_behind_the_entries_are_left_out_and_told_of_once() {
+    let _one = super::super::auto::one_worker();
+    let m = Marked::unreviewed();
+    m.desk.fake.holds("p7", "EUR_USD", "BUY", "100", "1.1");
+    for signal in [signal(true, T0), other("s48"), other("s49")] {
+        m.call(&mark(), &signal);
+        m.look();
+    }
+    assert!(m.desk.fake.placed().is_empty());
+    assert_eq!(m.stops().len(), 1, "one plan was stopped");
+    assert_eq!(m.events("fx_plan_stopped"), 1, "and told of once");
+    let skipped: Vec<Value> = m
+        .lines("skip")
+        .iter()
+        .map(|l| l["reason"].clone())
+        .collect();
+    assert_eq!(skipped, [json!("LEDGER_BEHIND"), json!("LEDGER_BEHIND")]);
+    // The person checks (the numbers as shown).
+    let body_ = json!({"account": m.desk.account.account_id, "human_confirmed": true,
+        "accept_open": {"positions": 1, "orders": 0, "executions": 0,
+            "ids": {"positions": ["p7"], "orders": [], "executions": []}}});
+    let answer = crate::fx_orders::behind::checked(
+        m.desk.dir.path(),
+        &m.desk.account,
+        &m.desk.fake,
+        &body_,
+        m.desk.fake.now.get(),
+        &|_| {},
+    );
+    assert_eq!(answer.unwrap_or_else(|r| r).status, 200);
+    m.call(&mark(), &other("s50"));
+    assert_eq!(m.desk.fake.placed().len(), 1);
+    // A start again finds it again: told once more.
+    m.restart();
+    for id in ["s51", "s52"] {
+        m.call(&mark(), &other(id));
+        m.look();
+    }
+    assert_eq!(m.events("fx_plan_stopped"), 2);
+    assert_eq!(m.desk.fake.placed().len(), 1);
+}
+
+/// The fills are read ahead for an account that has no ledger at all (the first order is not to wait for them), once.
+#[test]
+fn the_fills_are_read_ahead_for_an_account_with_no_ledger() {
+    let desk = Desk::unreviewed();
+    let ledger = Ledger::new(desk.dir.path(), &desk.account.account_id);
+    assert!(!ledger.dir.exists());
+    for _ in 0..3 {
+        behind::read_ahead(&ledger, &desk.account, &desk.fake, desk.fake.now.get());
+    }
+    let calls = desk.fake.calls.borrow();
+    assert_eq!(calls.iter().filter(|(m, _)| m == "fills.list").count(), 1);
+}
+
+/// A broker that cannot be read stops the entries one after another (after the wait), and the person is told of the first stop
+/// only; read once, the next stop (for another reason) is told of again.
+#[test]
+fn a_broker_that_stays_unreadable_is_told_of_once() {
+    let _one = super::super::auto::one_worker();
+    let m = Marked::unreviewed();
+    m.desk.fake.positions_fail.set(true);
+    for id in ["s47b", "s48", "s49"] {
+        m.call(&mark(), &other(id));
+        m.look();
+        m.desk.later(60_000);
+    }
+    assert_eq!(
+        m.stops().len(),
+        3,
+        "each is stopped (the broker is read again)"
+    );
+    assert!(m.stops().iter().all(|s| s["code"] == "LEDGER_CHECK_UNREAD"));
+    assert_eq!(m.events("fx_plan_stopped"), 1, "and told of once");
+    // Read, with something that no ledger explains: told of again (the reading came between).
+    m.desk.fake.positions_fail.set(false);
+    m.desk.fake.holds("p7", "EUR_USD", "BUY", "100", "1.1");
+    m.call(&mark(), &other("s50"));
+    assert_eq!(m.stops().last().unwrap()["code"], "LEDGER_BEHIND");
+    assert_eq!(m.events("fx_plan_stopped"), 2);
+}
+
+/// The fills of "the last day" may begin at a boundary of the provider's day (0:00 or 6:00 in Japan; not written down): a signal
+/// decided before the latest boundary that has passed when the fills are read is not taken, whatever the hour of the day, and one
+/// decided at or after it is. The same with a ledger and without.
+#[test]
+fn a_signal_decided_before_the_latest_boundary_of_the_day_is_not_taken() {
+    let _one = super::super::auto::one_worker();
+    let (hour, minute) = (3_600_000, 60_000);
+    let long = Auto {
+        enter_within_s: Some(10 * 24 * 3600),
+        ..mark()
+    };
+    // (when the fills are read, decided) -> taken? (the Service starts 10 minutes before the read)
+    let run = |now: i64, decided: i64| -> bool {
+        crate::fx_orders::behind::set_started(now - 10 * minute);
+        let m = Marked::new();
+        m.desk.fake.now.set(now);
+        m.desk.fake.rate("USD_JPY", "150.000", "150.004", now);
+        m.call(&long, &signal(true, decided));
+        let taken = m.desk.fake.placed().len() == 1;
+        if !taken {
+            assert_eq!(m.lines("skip")[0]["reason"], "BEFORE_START_LONG_AGO");
+        }
+        taken
+    };
+    // Weeks with no change of the summer time of New York and with it (2026-03-08 and 2026-11-01): the same, as the hours are UTC's.
+    for day in [
+        "2026-12-10",
+        "2026-03-09",
+        "2026-03-05",
+        "2026-11-02",
+        "2026-10-29",
+    ] {
+        let day = crate::clock::parse_utc_timestamp(&format!("{day}T00:00:00Z")).unwrap() * 1000;
+        // Each boundary (0:00 and 6:00 in Japan): a minute before, at, and a minute after (read 30 minutes after it).
+        for cut_hour in [15, 21] {
+            let cut = day + cut_hour * hour;
+            let now = cut + 30 * minute;
+            assert_eq!(crate::fx_orders::behind::latest_cut(now), cut);
+            assert!(!run(now, cut - minute), "{cut_hour}: a minute before");
+            assert!(run(now, cut), "{cut_hour}: at");
+            assert!(run(now, cut + minute), "{cut_hour}: a minute after");
+        }
+        // 7:00 in Japan (22:00 UTC) is not a boundary: the signal of 6:30 (21:30 UTC), read at 7:10, is taken.
+        let now = day + 22 * hour + 10 * minute;
+        assert!(run(now, day + 21 * hour + 30 * minute));
+        // Started between 6:00 and 7:00 in Japan (21:30 UTC), the signal of 5:30 (20:30 UTC) is not taken.
+        let now = day + 21 * hour + 30 * minute;
+        assert!(!run(now, day + 20 * hour + 30 * minute));
+        // Started between 0:00 and 6:00 in Japan (16:00 UTC), the signal of 23:30 (14:30 UTC) is not taken.
+        let now = day + 16 * hour;
+        assert!(!run(now, day + 14 * hour + 30 * minute));
+    }
+    // A weekend between: Friday 2026-12-11 decided (6:00 in Japan, the daily bar), Monday 2026-12-14 (10:00 in Japan) started, the
+    // week's signal is left out (more than 23 hours before).
+    let day = crate::clock::parse_utc_timestamp("2026-12-10T00:00:00Z").unwrap() * 1000;
+    assert!(!run(
+        day + 4 * 24 * hour + hour,
+        day + 24 * hour + 21 * hour
+    ));
+    crate::fx_orders::behind::set_started(0);
+}
+
+/// The reference is the time the fills were read, not the time the signal is looked at: read before a boundary, the fills are taken
+/// to reach back to the boundary before it.
+#[test]
+fn the_boundary_is_counted_from_the_time_the_fills_were_read() {
+    let _one = super::super::auto::one_worker();
+    let (hour, minute) = (3_600_000, 60_000);
+    let day = crate::clock::parse_utc_timestamp("2026-12-10T00:00:00Z").unwrap() * 1000;
+    let long = Auto {
+        enter_within_s: Some(10 * 24 * 3600),
+        ..mark()
+    };
+    // Read at 20:50 UTC (5:50 in Japan), the boundary is 15:00 UTC.
+    let read_at = day + 20 * hour + 50 * minute;
+    crate::fx_orders::behind::set_started(read_at - 5 * minute);
+    let m = Marked::unreviewed();
+    m.desk.fake.now.set(read_at);
+    m.desk.fake.rate("USD_JPY", "150.000", "150.004", read_at);
+    let ledger = Ledger::new(m.desk.dir.path(), &m.desk.account.account_id);
+    behind::read_ahead(&ledger, &m.desk.account, &m.desk.fake, read_at);
+    // Ten minutes after, past 6:00 in Japan: a signal of 18:00 UTC is still taken (the fills read reach back to 15:00 UTC).
+    m.desk.fake.now.set(read_at + 15 * minute);
+    m.desk
+        .fake
+        .rate("USD_JPY", "150.000", "150.004", read_at + 15 * minute);
+    m.call(&long, &signal(true, day + 18 * hour));
+    assert_eq!(m.desk.fake.placed().len(), 1);
+    crate::fx_orders::behind::set_started(0);
+}
+
+/// A person whose ledger is there and who starts the Service again at 9:00: the signal that was taken before is not looked at again
+/// (nothing is sent twice, no reason is written), as before.
+#[test]
+fn a_taken_signal_is_not_looked_at_again_when_the_service_starts_after_the_boundary() {
+    let _one = super::super::auto::one_worker();
+    let m = Marked::new();
+    m.call(&mark(), &signal(true, T0));
+    assert_eq!(m.desk.fake.placed().len(), 1);
+    // The Service starts again after a boundary, the signal decided before it (the record hands it over once more).
+    m.restart();
+    crate::fx_orders::behind::set_started(T0 + 3 * 3_600_000);
+    m.desk.later(3 * 3_600_000);
+    m.call(&mark(), &signal(true, T0));
+    assert_eq!(m.desk.fake.placed().len(), 1, "not sent twice");
+    assert!(m.lines("skip").is_empty(), "and not written off either");
+    crate::fx_orders::behind::set_started(0);
 }

@@ -1045,8 +1045,10 @@ fn forget(dir: &Path) {
     keep.marks.remove(dir);
 }
 
-/// How long an account's ledger may stay unread, as the looks of the worker find it, before the person is told (once).
-pub(crate) const LEDGER_UNREAD_TELLS_MS: i64 = 300_000;
+/// How long an account's ledger may stay unread, as the looks of the worker find it, before the person is told (once): two
+/// minutes (the worker looks each second while it has a plan open, and a read that is held up by a scan or a sync is tried again
+/// for 120 ms, so a ledger unread for two minutes is not a moment's). The state of the ledger says `UNREADABLE` from the first look.
+pub(crate) const LEDGER_UNREAD_TELLS_MS: i64 = 120_000;
 
 /// How long the ledger must be read at every look, with none found unreadable, for the time it was unreadable to be over: a
 /// ledger read once between two looks that cannot read it is not read again.
@@ -3150,6 +3152,7 @@ pub(crate) fn advance(
     let pair = plan.plan["pair"].as_str().unwrap_or_default().to_owned();
     let pressed = plan.plan["pressed_at"].as_i64().unwrap_or(now);
     not_beside_a_stranger(account, ledger, venue, plan, now)?;
+    behind::not_behind_the_broker(account, ledger, venue, plan, now, log)?;
     for index in 0..plan.steps.len() {
         if plan.stopped.is_some() {
             return Ok(());
@@ -4498,6 +4501,16 @@ pub(crate) fn route(
             };
             ledger_restart(data_root, &account, &venue, body, now, &log)
         }),
+        // The person has compared the broker with the ledgers (what is not explained by them): the new orders are sent.
+        ("POST", ["ledger", "checked"]) => account().and_then(|account| {
+            let venue = HubVenue {
+                hub,
+                live,
+                provider: &account.provider,
+                data_root,
+            };
+            behind::checked(data_root, &account, &venue, body, now, &log)
+        }),
         ("GET", ["positions"]) => account().and_then(|account| {
             let venue = HubVenue {
                 hub,
@@ -4520,7 +4533,15 @@ fn ledger_states(data_root: &Path, account: &BoundAccount) -> Response {
     // `since`: when the worker first found it so (ms), and `null` when it has not looked yet (or it is not so).
     let state = |kind: &str, ledger: &Ledger| {
         let mut missing_months = Vec::new();
+        let unread_now = || {
+            let key = format!("{kind}/{}/{}", data_root.display(), account.account_id);
+            lock(&UNREAD_LOOKS)
+                .get(&key)
+                .is_some_and(|time| time.read_since.is_none())
+        };
         let state = match ledger.months() {
+            // The folder lists but the lines cannot be read (the worker's last look could not): not `OK`.
+            Ok(_) if unread_now() => "UNREADABLE",
             Ok(months) if months.is_empty() => "NEW",
             Ok(_) => "OK",
             Err(error) => match error
@@ -4770,6 +4791,8 @@ fn ledger_restart(
         None => return Err(not_missing()),
     }
     forget(&ledger.dir);
+    // The person has looked at what the broker holds, and said it (or it holds nothing): the ledgers are not compared again.
+    behind::reviewed(&ledger);
     lock(&RESTART_READS).remove(&ledger.dir);
     log(
         json!({"event": "fx_ledger_restarted", "kind": body["kind"], "at": now,
@@ -4855,9 +4878,6 @@ fn look_at(
         };
         // A ledger that was made and is gone is looked at too (its mark is there): the look says it cannot be read.
         let dir = Ledger::new(data_root, &account.account_id).dir.clone();
-        if !dir.is_dir() && !made(&dir).unwrap_or(true) {
-            continue;
-        }
         let venue = HubVenue {
             hub,
             live,
@@ -4865,6 +4885,17 @@ fn look_at(
             data_root,
         };
         let now = crate::clock::now_millis() as i64;
+        // The fills are read now, not at the first order (a provider may take some seconds for them): of every account of a
+        // provider with currency pairs, with a ledger or without.
+        behind::read_ahead(
+            &Ledger::new(data_root, &account.account_id),
+            &account,
+            &venue,
+            now,
+        );
+        if !dir.is_dir() && !made(&dir).unwrap_or(true) {
+            continue;
+        }
         still |= look_account(data_root, &account, &venue, now, tell, &|line| {
             crate::fx_view::fx_log(data_root, line)
         });
@@ -5002,6 +5033,9 @@ pub(crate) mod auto;
 
 #[path = "fx_book.rs"]
 mod book;
+
+#[path = "fx_orders_behind.rs"]
+pub(crate) mod behind;
 
 #[cfg(test)]
 #[path = "fx_orders_tests.rs"]
