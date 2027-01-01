@@ -456,6 +456,7 @@ export default function FxOrderButtons({ trade, quote, pair, pip, bars, settings
       if (code === "FX_PLAN_BUSY") disarm(`前の注文の並びがまだ途中なので送っていません。${e instanceof ApiError && e.message ? e.message : ""}`);
       else if (code === "FX_PLAN_STALE") disarm("値が範囲を超えて動いたので送っていません。もう一度押してください。");
       else if (code === "FX_PLAN_EXPIRED") disarm("時間が経ったので送っていません。もう一度押してください。");
+      else if (code === "FX_STAGE_LOWERED") disarm("口座の注文の段階が下がったので、送っていません。段階を戻して、もう一度構えてください。");
       else if (code === "FX_ORDER_REFUSED") setArmed(a => a && { ...a, plan: undefined, refused: ((e as ApiError).details as { checks?: FxOrderCheck[] })?.checks ?? [] });
       else disarm(`送れませんでした: ${refusalText(e)}`);
     } finally { setSending(false); }
@@ -816,6 +817,7 @@ function FxOrderTicket({ trade, intent, pair, pip, quote }: { trade: FxTrading; 
       const code = e instanceof ApiError ? e.code : undefined;
       if (code === "FX_PLAN_BUSY") setNote("前の注文の並びがまだ途中なので送っていません。終わってから押してください。");
       else if (code === "FX_PLAN_EXPIRED" || code === "FX_PLAN_STALE") { setNote(code === "FX_PLAN_STALE" ? "値が範囲を超えて動いたので送っていません。並びを確かめ直しました。もう一度確かめてから押してください。" : "確かめてから時間が経ったので送っていません。並びを確かめ直しました。"); setAgain(n => n + 1); }
+      else if (code === "FX_STAGE_LOWERED") { setNote("口座の注文の段階が下がったので、送っていません。段階を戻して、もう一度確かめてください。"); setPlan(undefined); }
       else if (code === "FX_ORDER_REFUSED") { setRefused(((e as ApiError).details as { checks?: FxOrderCheck[] })?.checks ?? []); setPlan(undefined); }
       else setNote(`送れませんでした: ${refusalText(e)}`);
     } finally { setSending(false); }
