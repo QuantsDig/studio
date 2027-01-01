@@ -4012,6 +4012,18 @@ pub(crate) fn post(
             "この注文の構えは切れています。もう一度構えてください",
         ));
     }
+    // The account's stage may have been lowered since the plan was shown (the first press asked for stage 2): every
+    // order a person or an AI presses, a close, a stop put again and a cancel included, is asked for it again, as the
+    // first press is. Nothing is asked of the provider (the account is the record the Service holds). What is already
+    // on its way is not stopped by this (a plan pressed at stage 2 goes on to put the stop on what it opened).
+    if account.stage < 2 {
+        lock(&DRAFTS).remove(id);
+        return Err(refuse(
+            409,
+            "FX_STAGE_LOWERED",
+            "この口座の注文の段階が2より下がったので送っていません。段階を戻してから、もう一度構えてください",
+        ));
+    }
     // What an AI may send keeps the limits the person's own orders had (size and the leverage of a position with no
     // stop): the person's press is not asked this. The plan stays for the person to press.
     if by.is_some()

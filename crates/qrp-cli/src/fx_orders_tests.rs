@@ -1050,6 +1050,83 @@ fn an_account_below_the_ordering_stage_and_an_old_rate_are_refused() {
     );
 }
 
+/// The stage asked of the first press is asked of the press too: an account lowered below 2 between the two presses sends nothing,
+/// whatever the action (a close, a stop put again and a cancel are refused at the first press of such an account as well).
+#[test]
+fn an_account_lowered_below_the_ordering_stage_after_the_first_press_sends_nothing() {
+    let mut desk = Desk::new();
+    desk.account.hedging = true;
+    desk.fake.holds("p9", "USD_JPY", "SELL", "100", "150.000");
+    desk.fake.holds("p8", "USD_JPY", "BUY", "100", "150.000");
+    let (_, guarded) = desk.arm(
+        json!({"pair": "USD_JPY", "action": "protect", "position": "p9",
+        "stop_pips": "20"}),
+    );
+    desk.press(&guarded);
+    let id = desk.fake.placed()[0]["client_id"].clone();
+    let before = desk.fake.placed().len();
+    let intents = [
+        buy(Some("20")),
+        json!({"pair": "USD_JPY", "action": "close", "position": "p8", "size": "100"}),
+        json!({"pair": "USD_JPY", "action": "protect", "position": "p8", "stop_pips": "20"}),
+        json!({"pair": "USD_JPY", "action": "cancel", "client_ids": [id]}),
+    ];
+    for intent in intents {
+        desk.account.stage = 2;
+        let (status, plan) = desk.arm(intent.clone());
+        assert_eq!(status, 200, "{plan}");
+        desk.account.stage = 1;
+        let (status, refused) = desk.press(&plan);
+        assert_eq!(
+            (status, &refused["error"]["code"]),
+            (409, &json!("FX_STAGE_LOWERED")),
+            "{intent}"
+        );
+        assert_eq!(desk.fake.placed().len(), before, "{intent}");
+        // The plan is gone (nothing was written either): it is made again once the stage is back.
+        desk.account.stage = 2;
+        let (status, refused) = desk.press(&plan);
+        assert_eq!(
+            (status, &refused["error"]["code"]),
+            (409, &json!("FX_PLAN_EXPIRED"))
+        );
+        assert_eq!(desk.orders()["plans"].as_array().unwrap().len(), 1);
+    }
+    // An AI's press is asked too.
+    desk.account.ai_trading = true;
+    desk.account.budget = Some("10000".to_owned());
+    let (_, plan) = desk.arm(buy(Some("20")));
+    desk.later(400);
+    desk.account.stage = 1;
+    let (status, refused) = desk.post(by_ai(&plan, desk.fake.now.get()));
+    assert_eq!(
+        (status, &refused["error"]["code"]),
+        (409, &json!("FX_STAGE_LOWERED"))
+    );
+    assert_eq!(desk.fake.placed().len(), before);
+    // Stage 2 again, planned again: sent.
+    desk.account.stage = 2;
+    let (_, plan) = desk.arm(buy(Some("20")));
+    let (status, pressed) = desk.press(&plan);
+    assert_eq!((status, &pressed["state"]), (200, &json!("DONE")));
+}
+
+/// A plan pressed at stage 2 is not stopped by a stage lowered after: it goes on to put the stop on what it opened, and what
+/// is already on its way is looked up (nothing is left open with no stop).
+#[test]
+fn a_plan_pressed_before_the_stage_was_lowered_goes_on_to_its_stop() {
+    let mut desk = Desk::new();
+    desk.fake.lose_answer.set(true);
+    let (_, plan) = desk.arm(buy(Some("20")));
+    let (status, pressed) = desk.press(&plan);
+    assert_eq!((status, &pressed["state"]), (200, &json!("RUNNING")));
+    desk.account.stage = 1;
+    desk.later(1_000);
+    assert!(!desk.tick());
+    assert_eq!(desk.orders()["plans"][0]["state"], "DONE");
+    assert_eq!(desk.held()["positions"][0]["protect"]["covered"], true);
+}
+
 #[test]
 fn an_order_with_no_answer_is_looked_up_and_never_sent_again() {
     let desk = Desk::new();
