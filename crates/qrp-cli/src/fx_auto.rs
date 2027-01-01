@@ -2124,9 +2124,9 @@ pub(crate) const PART_OVER_AUTO_TEXT: &str = "規則の一部決済の数量が�
 /// Told once when a ledger of orders has not been readable for [`super::LEDGER_UNREAD_TELLS_MS`] (manual or for signals): what
 /// is decided from it, new orders and the looks at plans, is stopped meanwhile.
 pub(crate) const LEDGER_UNREAD_SUBJECT: &str = "QuantsDig 為替の注文の記録を読めていません";
-pub(crate) const LEDGER_UNREAD_TEXT: &str = "為替の注文の記録を、しばらく読めていません。読めるまで、新しい注文も、決済や送った注文の見回りも止めています。読めない間、QuantsDig は、取引先に置いた損切り・利確の注文を取り消しも付け直しもしません。損切りの無い建玉があるかもしれないので、取引先の画面で、建玉と注文を確かめてください。";
+pub(crate) const LEDGER_UNREAD_TEXT: &str = "為替の注文の記録を、しばらく読めていません。読めるまで、新しい注文も、決済も、送った注文の見回りも止めています。読めない間、QuantsDig は、取引先に置いた損切り・利確の注文を取り消しも付け直しもしません。損切りの無い建玉があるかもしれないので、取引先の画面で、建玉と注文を確かめてください。";
 pub(crate) const LEDGER_MISSING_SUBJECT: &str = "QuantsDig 為替の注文の記録が見つかりません";
-pub(crate) const LEDGER_MISSING_TEXT: &str = "為替の注文の記録が、あったはずなのに見つかりません。見つかるまで、新しい注文も、決済や送った注文の見回りも止めています。止めている間、QuantsDig は、取引先に置いた損切り・利確の注文を取り消しも付け直しもしません。損切りの無い建玉があるかもしれないので、取引先の画面で、建玉と注文を確かめてください。確かめた後、QuantsDig の画面で、記録を作り直して再開できます。";
+pub(crate) const LEDGER_MISSING_TEXT: &str = "為替の注文の記録が、あったはずなのに見つかりません。見つかるまで、新しい注文も、決済も、送った注文の見回りも止めています。止めている間、QuantsDig は、取引先に置いた損切り・利確の注文を取り消しも付け直しもしません。損切りの無い建玉があるかもしれないので、取引先の画面で、建玉と注文を確かめてください。確かめた後、QuantsDig の画面で、記録を作り直して再開できます。";
 pub(crate) const UNREAD_AUTO_SUBJECT: &str =
     "QuantsDig 為替の自動の注文で、建玉を確認できていません";
 pub(crate) const UNREAD_AUTO_TEXT: &str = "為替の自動の新規の注文の結果が分からないまま、取引先の建玉を、しばらく確認できていません。その新規が建っていると、規則の損切りや手じまいは出ません。同じ結び付けの新しい新規は送りません。QuantsDig を動かしている機械の画面で、建玉と注文を確かめてください。";

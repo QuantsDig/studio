@@ -586,9 +586,17 @@ it("sums up every instrument alone, and a case on it opens that instrument below
   expect(screen.queryByRole("group", { name: "倍率の低い銘柄・高い銘柄" })).toBeNull();
   fireEvent.click(screen.getByRole("button", { name: /上位・下位/ }));
   expect(screen.getByRole("group", { name: "倍率の低い銘柄・高い銘柄" })).toBeInTheDocument();
-  fireEvent.click(screen.getByRole("button", { name: "1301 極洋" }));
-  expect(screen.queryByRole("group", { name: "倍率の低い銘柄・高い銘柄" })).toBeNull();
-  await vi.waitFor(() => expect(asked.at(-1)).toBe("JP_1301"), { timeout: WAIT });
+  // The bar sticks at the top of the pane however far it is scrolled, so the chart of what is chosen is brought under it (not left out of the screen).
+  const scrolled: Element[] = [];
+  const original = Element.prototype.scrollIntoView;
+  Element.prototype.scrollIntoView = function (this: Element) { scrolled.push(this); };
+  try {
+    fireEvent.click(screen.getByRole("button", { name: "1301 極洋" }));
+    expect(screen.queryByRole("group", { name: "倍率の低い銘柄・高い銘柄" })).toBeNull();
+    await vi.waitFor(() => expect(asked.at(-1)).toBe("JP_1301"), { timeout: WAIT });
+    await vi.waitFor(() => expect(scrolled.length).toBeGreaterThan(0), { timeout: WAIT });
+    expect(scrolled.at(-1)).toBe(document.querySelector(".strategy-trace-name"));
+  } finally { Element.prototype.scrollIntoView = original; }
 });
 
 it("draws the cursor on every chart of the stack from a hover on any of them", async () => {

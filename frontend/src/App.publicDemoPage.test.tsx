@@ -21,6 +21,8 @@ it("makes none of the calls the public demo refuses when the page says it is the
   const { default: App } = await import("./App");
   render(<App />);
   expect(await screen.findByText(/^公開デモです。/)).toBeInTheDocument();
+  // The first page says where the draft of an expression is kept (this browser only).
+  expect(screen.getByText(/このブラウザの中にだけ下書きとして残ります/)).toBeInTheDocument();
   await new Promise(done => setTimeout(done, 50));
   for (const refused of ["/api/updates", "/api/providers", "/api/crypto/symbols"]) expect(asked.filter(u => u.startsWith(refused))).toEqual([]);
 });

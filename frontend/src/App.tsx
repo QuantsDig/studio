@@ -3,6 +3,7 @@ import { OutdatedNotice } from "./OutdatedNotice";
 import { NotFoundPage, TryRemoved } from "./NotFound";
 import { PRODUCT_NAME, SHORT_NAME } from "./brand";
 import { NotAdvice } from "./NotAdvice";
+import { DemoDrafts } from "./DemoDrafts";
 import { Suspense, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { setTheme, useThemeChoice, type ThemeChoice } from "./theme";
 import { setHistoryScope } from "./previewHistory";
@@ -278,6 +279,7 @@ function HomePage({ kinds, publicDemo = false, stocks = false }: { kinds: DataKi
       ? <p className="demo-notice" role="note">{t("shell.home.demoStocks")}</p>
       : <p className="demo-notice" role="note">{t("shell.home.demoFx")}</p>)
       : <SetupNotice settled={settled} />}
+    {publicDemo && <DemoDrafts />}
     <ul className="home-links" aria-label={t("shell.home.entrances")} style={ready ? undefined : { visibility: "hidden" }}>
       <li><Link href="/strategies">{t("shell.home.strategies")}</Link><span className="muted">{publicDemo ? t("shell.home.strategiesNoteDemo") : t("shell.home.strategiesNote")}</span></li>
       {entry("/features") && <li><Link href="/features">{t("shell.home.features")}</Link><span className="muted">{t("shell.home.featuresNote")}</span></li>}

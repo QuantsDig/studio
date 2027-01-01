@@ -1,4 +1,5 @@
 import { useFxHelp } from "./ScreenHelp";
+import { DRAFT_KEY } from "./strategyDraft";
 import { ListDescription } from "./ListDescription";
 import { useDataKinds } from "./unlocks";
 import { accountTrial } from "./screenWords";
@@ -478,7 +479,6 @@ type Fields = { script: string };
 type Draft = { fields: Fields; naming: Naming; edited: (keyof Naming)[]; from?: number };
 
 /** An edit not saved yet, one per version edited (and one for a new Strategy), so leaving the screen keeps it. */
-const DRAFT_KEY = "qrp.strategy.draft.";
 function readDraft(key: string): Draft | undefined {
   try {
     const value: unknown = JSON.parse(window.localStorage.getItem(key) ?? "null");
