@@ -9,6 +9,7 @@ export const jaOrder = {
   "fxo.in.pips": "{value} は受け付けられません。pips は{step}ごとの数で、0より大きい値です。",
   "fxo.in.pips0": "{value} は受け付けられません。pips は{step}ごとの数で、0以上の値です。",
   "fxo.in.whole": "{value} は受け付けられません。{min}〜{max}の整数です。",
+  "fxo.in.digits": "{value} は受け付けられません。けた数が多く、入れた値のままでは扱えません（{max}けたまで）。",
   "fxo.in.mult": "{value} は受け付けられません。0より大きい数です。",
   "fxo.f.size": "数量",
   "fxo.f.boundPips": "成行の範囲",

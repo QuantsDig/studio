@@ -1,5 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
-import { ApiError, accountApi, fxLedgerApi, fxOrdersApi, isBound, madeUpAccount, type FxBrokerHolds, type FxLedgers, type FxUnexplained, type FxPosition, type FxPositions, type FxWatchRow } from "./api";
+import { ApiError, accountApi, fxLedgerApi, fxOrdersApi, isBound, madeUpAccount, type FxBrokerHolds, type FxLedgers, type FxOrderRun, type FxUnexplained, type FxPosition, type FxPositions, type FxWatchRow } from "./api";
 import { getLang, keyOf, t, useLang, type MessageKey } from "./i18n";
 import { jstText } from "./fxViewLogic";
 import Modal from "./Modal";
@@ -345,4 +345,43 @@ export function LedgerChecked({ account, refresh }: { account: string; refresh: 
       </div>
     </Modal>}
   </>;
+}
+
+/**
+ * In the red box of a stopped plan that holds an AI's new orders back (`holds_ai`: no known result, or filled with no stop-loss put on): the line that says
+ * so, the button, and the window it opens. The person has looked at the broker's screen for that one plan (`POST /api/fx/orders/checked`); nothing is sent
+ * to the broker, and nothing is saved (it holds again once the Service is started again). The orders are read again after, and the line goes with the mark.
+ */
+export function HeldChecked({ account, plan, head, refresh }: { account: string; plan: Pick<FxOrderRun, "plan_id">; head: string; refresh: () => void }) {
+  useLang();
+  const [open, setOpen] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [problem, setProblem] = useState("");
+  const opener = useRef<HTMLElement | null>(null);
+  const close = () => { setOpen(false); setProblem(""); };
+  const go = async () => {
+    setBusy(true); setProblem("");
+    try { await fxOrdersApi.checked(account, plan.plan_id); close(); refresh(); }
+    // No longer a plan that holds (its position was closed meanwhile): said, and the list is read again.
+    catch (e) { setProblem(refusalText(e)); if (e instanceof ApiError && e.code === "FX_HELD_PLAN_NOT_FOUND") refresh(); }
+    setBusy(false);
+  };
+  return <div className="fx-held">
+    {t("fxl.held.line")}{" "}
+    <button type="button" className="secondary" onClick={e => { opener.current = e.currentTarget; setOpen(true); }}>{t("fxl.checked.open")}</button>
+    {open && <Modal title={t("fxl.held.title")} close={close} opener={opener.current}>
+      <p><strong>{head}</strong></p>
+      <p>{t("fxl.held.lead")}</p>
+      <ul>
+        <li>{t("fxl.held.effect")}</li>
+        <li>{t("fxl.held.nothing")}</li>
+        <li>{t("fxl.held.lasts")}</li>
+      </ul>
+      {problem !== "" && <p role="alert">{problem}</p>}
+      <div className="actions">
+        <button type="button" className="secondary" onClick={close}>{t("fxl.checked.cancel")}</button>
+        <button type="button" disabled={busy} onClick={() => void go()}>{t("fxl.checked.go")}</button>
+      </div>
+    </Modal>}
+  </div>;
 }

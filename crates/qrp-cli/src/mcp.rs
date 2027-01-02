@@ -696,6 +696,40 @@ mod tests {
         assert!(names(&local).iter().any(|name| name == "qql_sweep"));
     }
 
+    /// The doors an AI has to the Service are two: a tool of the screen (`by: webmcp:<name>` at `POST /api/fx/orders`, held back
+    /// by the guard of fx_orders_held.rs while a plan of the pair stopped unlooked at) and this server's tools. This server has no
+    /// tool for a currency order, and its remote entry takes no call of `fx/` at all: an AI that reaches the Service by it sends no order.
+    #[test]
+    fn no_tool_of_this_server_and_no_call_of_its_remote_entry_places_a_currency_order() {
+        let list = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+        for read_only in [false, true] {
+            for with_install in [false, true] {
+                let local = super::handle(
+                    list,
+                    super::Profile::Stdio {
+                        read_only,
+                        with_install,
+                    },
+                )
+                .unwrap();
+                let remote = super::handle_remote(list, read_only, 8000, None).unwrap();
+                for listed in [local, remote] {
+                    for tool in listed["result"]["tools"].as_array().unwrap() {
+                        let name = tool["name"].as_str().unwrap();
+                        assert!(!name.contains("order") && !name.contains("fx_"), "{name}");
+                    }
+                }
+            }
+        }
+        for segments in [
+            vec!["fx", "orders"],
+            vec!["fx", "orders", "checked"],
+            vec!["fx", "ledger", "checked"],
+        ] {
+            assert!(!crate::remote::allows("POST", &segments), "{segments:?}");
+        }
+    }
+
     #[test]
     fn every_entry_sends_a_result_once() {
         let answer = || {

@@ -99,7 +99,7 @@ function Edit({ account, done, cancel }: { account: BoundAccount; done: () => vo
       <small className="muted">外すと、反対の向きの建玉があるときの「買い」「売り」は決済になります。為替の手動の注文だけが使う設定です。</small></label>}
     {/* 旧Issue 1475: which account an AI in the browser may send currency orders for. */}
     {account.provider === "gmo-fx" && <label className="provider-field"><input type="checkbox" checked={ai} onChange={e => setAi(e.target.checked)} /> ブラウザの AI の売買を許す
-      <small className="muted">入れると、為替のチャートを開いている間、ブラウザの AI（WebMCP）がこの口座へ為替の注文（新規・決済・取り消し）を送れます。検査と手順は「買い」「売り」を押した時と同じで、今日の注文に「ブラウザの AI（名前）」と残ります。自動の印・口座・予算は AI から変えられません。この設定は、自宅LANの端末からは変えられません。段階2以上の口座で使えます。</small></label>}
+      <small className="muted">入れると、為替のチャートを開いている間、ブラウザの AI（WebMCP）がこの口座へ為替の注文（新規・決済・取り消し）を送れます。検査と手順は「買い」「売り」を押した時と同じで、最近の注文に「ブラウザの AI（名前）」と残ります。自動の印・口座・予算は AI から変えられません。この設定は、自宅LANの端末からは変えられません。段階2以上の口座で使えます。</small></label>}
     <small className="muted">紐づけ先（プロバイダー・実口座・通貨）は変えられません。変えたいときは新しい口座を作ります。</small>
     {error && <p role="alert">{error}</p>}
     <div className="provider-actions">

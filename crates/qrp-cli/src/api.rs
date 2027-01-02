@@ -3276,6 +3276,7 @@ mod tests {
             ("GET", "/api/fx/ledger?account=x1"),
             ("POST", "/api/fx/ledger/restart"),
             ("POST", "/api/fx/ledger/checked"),
+            ("POST", "/api/fx/orders/checked"),
         ] {
             let (status, answer) = ask("192.168.1.20", "192.168.1.5:8000", method, path, json!({}));
             assert_eq!(
@@ -5809,6 +5810,7 @@ mod tests {
         for (method, path, lan_too) in [
             ("POST", "/api/fx/orders", false),
             ("GET", "/api/fx/orders?account=a1", false),
+            ("GET", "/api/fx/orders?account=a1&ledger_only=1", false),
             ("GET", "/api/fx/positions?account=a1", false),
             ("GET", "/api/fx/auto?account=a1", false),
             ("GET", "/api/fx/auto/outcomes?account=a1", false),
@@ -5816,6 +5818,7 @@ mod tests {
             ("GET", "/api/fx/ledger?account=a1", false),
             ("POST", "/api/fx/ledger/restart", false),
             ("POST", "/api/fx/ledger/checked", false),
+            ("POST", "/api/fx/orders/checked", false),
             ("PUT", "/api/fx/watch/USD_JPY/s1/auto", false),
             ("PUT", "/api/fx/ticks/capture", false),
             ("GET", "/api/fx/ticks/capture", false),

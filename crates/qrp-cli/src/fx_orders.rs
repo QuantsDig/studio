@@ -413,6 +413,23 @@ impl Ledger {
     }
 
     fn written(&self, now: i64, mut line: Value) -> Result<(PathBuf, std::fs::File), Response> {
+        #[cfg(test)]
+        if FAIL_WRITES.with(|fails| {
+            let (goes_through, fails_then) = fails.get();
+            if goes_through > 0 {
+                fails.set((goes_through - 1, fails_then));
+                false
+            } else if fails_then > 0 {
+                fails.set((0, fails_then - 1));
+                true
+            } else {
+                false
+            }
+        }) {
+            return Err(not_written(std::io::Error::other(
+                "No space left on device (os error 28)",
+            )));
+        }
         line["at"] = json!(now);
         // A ledger that was made and is gone (or a month of it) is not made again by a line written to it: that would take the stop
         // away without the person's word (a mark of a binding is a line too). Only the person's restart makes it again. A ledger
@@ -487,6 +504,28 @@ impl Ledger {
         })?;
         READ_HERE.with(|read| read.borrow_mut().insert(self.dir.clone()));
         Ok(lines)
+    }
+
+    /// The lines for a look that does not wait for the work on the orders ([`WORK`]): a line may be half written while it reads. That
+    /// line is not there yet (the next look has it), and it is not noted as cut off by a stop ([`Ledger::has_cut`]), nor is the
+    /// ledger noted as read by the worker: nothing an order is decided by is changed. What cannot be read, a damaged line
+    /// included, is the error [`lines`] gives: it is not read as a ledger without the line.
+    fn glance(&self) -> Result<Arc<Vec<Value>>, Response> {
+        let read = || -> std::io::Result<Arc<Vec<Value>>> {
+            let months = self.months()?;
+            let kept = lock(&KEEP).read(&self.dir, &months)?;
+            match kept {
+                Some(lines) => Ok(lines),
+                None => read_whole(&months).map(|(lines, _)| Arc::new(lines)),
+            }
+        };
+        read().map_err(|error| {
+            if error.get_ref().is_some_and(|inner| inner.is::<Missing>()) {
+                missing()
+            } else {
+                unread(error)
+            }
+        })
     }
 
     /// Whether the ledger can be read: a ledger that is kept is read as [`lines`] reads it. A larger one is only looked at: the
@@ -1617,11 +1656,89 @@ pub(crate) fn unread(error: std::io::Error) -> Response {
     )
 }
 
-fn not_written(error: std::io::Error) -> Response {
-    refuse(
+// (test) The lines of a ledger (of this thread) that still go through, and then the ones that fail as a full disk does.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FAIL_WRITES: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+thread_local! {
+    /// The call that was handed over to the provider in `advance` and whose result the ledger does not say yet: `place` or
+    /// `cancel`.
+    static HANDED: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+    /// Whether a call was handed over to the provider in `advance` (whether or not its result is written).
+    static ANY_HANDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The call is made; from here until a line of its result is written the order may be at the broker.
+fn handed(venue: &dyn Venue, method: &'static str, params: &Value) -> Called {
+    let called = venue.call(method, params);
+    HANDED.with(|handed| {
+        handed.set(Some(if method == "orders.cancel" {
+            "cancel"
+        } else {
+            "place"
+        }))
+    });
+    ANY_HANDED.with(|any| any.set(true));
+    called
+}
+
+/// What fails after something was handed over to the provider: `FX_ORDER_SENT_UNRECORDED`, whatever failed (the ledger could not take
+/// a line or be read, the account could not be read). The words do not say the order was sent, nor that it was not: it was handed
+/// over, and whether it arrived is known at the broker. `unwritten` is what was handed over and has no result in the ledger.
+fn after_handing(unwritten: Option<&str>, error: &Response) -> Response {
+    let body: Value = serde_json::from_slice(&error.body).unwrap_or(Value::Null);
+    let cause = body["error"]["code"].as_str().unwrap_or_default();
+    let detail = body["error"]["message"].as_str().unwrap_or_default();
+    let (message, words_code, what) = match unwritten {
+        Some(what) => {
+            let subject = if what == "cancel" {
+                "取り消しを"
+            } else {
+                "注文を"
+            };
+            let later = if cause == "FX_LEDGER_NOT_WRITTEN" {
+                "記録に書けるようになると、次の見回りが取引先の記録を読んで結果を書きます。"
+            } else {
+                ""
+            };
+            (
+                format!(
+                    "{subject}取引先へ渡しましたが、結果を記録に書けなかったため、届いたか分かりません。取引先の画面で確かめてください。{later}（{detail}）"
+                ),
+                "SENT_NOT_WRITTEN",
+                what,
+            )
+        }
+        None => (
+            format!(
+                "注文を取引先へ渡しました。結果は記録に書けましたが、そのあとの段を進められませんでした。取引先の画面で注文と建玉を確かめてください。（{detail}）"
+            ),
+            "SENT_THEN_STOPPED",
+            "place",
+        ),
+    };
+    Response::json(
         500,
-        "FX_LEDGER_NOT_WRITTEN",
-        &format!("為替の注文の記録に書けません: {error}"),
+        &json!({"error": {
+            "code": "FX_ORDER_SENT_UNRECORDED",
+            "message": message,
+            "words_code": words_code,
+            "words_values": {"what": what, "cause": cause},
+        }}),
+    )
+}
+
+fn not_written(error: std::io::Error) -> Response {
+    // Where nothing was handed over before it (`advance` says it otherwise when something was): the order was not sent.
+    Response::json(
+        500,
+        &json!({"error": {
+            "code": "FX_LEDGER_NOT_WRITTEN",
+            "message": format!("為替の注文の記録に書けません: {error}"),
+            "words_code": "ORDER_NOT_SENT",
+        }}),
     )
 }
 
@@ -2339,6 +2456,75 @@ struct Draft {
 static DRAFTS: Mutex<BTreeMap<String, Draft>> = Mutex::new(BTreeMap::new());
 /// The account of each plan pressed since the Service started (the press names only the plan).
 static PRESSED: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
+
+/// Plans (by ledger and plan id) whose press was answered as not sent (nothing was handed over: the ledger could not take the line
+/// of the order, or could not be read), so that the plan, whose line is in the ledger, goes on to send nothing: its stop is written
+/// as soon as the ledger takes it. Memory only (a restart forgets it; see [`give_up`]).
+static NOT_SENT: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+/// The words of the stop of a plan given up.
+const GIVEN_UP_WORDS: &str = "この注文は、記録に書けなかったか、読めなかったので、取引先へは何も渡していません。もう一度構えてから押してください";
+
+fn not_sent_key(ledger: &Ledger, plan: &PlanState) -> String {
+    format!("{}|{}", ledger.dir.display(), plan.id())
+}
+
+/// (test) The Service started again: what it gave up for this ledger is forgotten.
+#[cfg(test)]
+fn forget_not_sent(ledger: &Ledger) {
+    let prefix = format!("{}|", ledger.dir.display());
+    lock(&NOT_SENT).retain(|key| !key.starts_with(&prefix));
+}
+
+/// A press that is answered as not sent (nothing was handed over to the provider) leaves the plan's line in the ledger: the plan is
+/// not to be sent later by a look, for the one who pressed has been told that it was not (and would press again, and a second order
+/// would go). It is written stopped (`PLAN_NOT_SENT`); when the ledger cannot take that line either, it is kept in memory, the plan
+/// sends nothing, and the line is written at a look once the ledger can. What a restart forgets: the plan, if its line is all the
+/// ledger has of it, is sent at the first look within the two minutes it is good for (R70).
+fn give_up(ledger: &Ledger, plan: &mut PlanState, now: i64) {
+    lock(&NOT_SENT).insert(not_sent_key(ledger, plan));
+    write_given_up(ledger, plan, now);
+}
+
+/// Writes the stop of a plan given up, when the ledger takes it (else it stays for the next look).
+fn write_given_up(ledger: &Ledger, plan: &mut PlanState, now: i64) {
+    if plan.stopped.is_some() {
+        lock(&NOT_SENT).remove(&not_sent_key(ledger, plan));
+        return;
+    }
+    // Nothing was sent, so no step is to be: they are left out first (the stop's words do not say of a position that no order made).
+    let unsent: Vec<u64> = plan
+        .steps
+        .iter()
+        .filter(|s| !settled(s))
+        .filter_map(|s| s["n"].as_u64())
+        .collect();
+    for n in unsent {
+        if set(
+            ledger,
+            plan,
+            n,
+            now,
+            json!({"state": "SKIPPED", "reason": "NOT_SENT_ANSWERED"}),
+        )
+        .is_err()
+        {
+            return;
+        }
+    }
+    if stop_with(
+        ledger,
+        plan,
+        now,
+        "PLAN_NOT_SENT",
+        GIVEN_UP_WORDS,
+        json!({"words_code": "ORDER_NOT_SENT"}),
+    )
+    .is_ok()
+    {
+        lock(&NOT_SENT).remove(&not_sent_key(ledger, plan));
+    }
+}
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -3050,6 +3236,10 @@ fn set(
         now,
         json!({"kind": "step", "plan_id": plan.plan["plan_id"], "n": n, "set": changed}),
     )?;
+    // What became of a call that was handed over is written: the ledger says it (a line that says SENT is not a result).
+    if changed["state"] != "SENT" {
+        HANDED.with(|handed| handed.set(None));
+    }
     if changed["sent_at"].is_i64() || changed["state"] == "SENT" {
         lock(&KEEP).fresh.remove(plan.id());
     }
@@ -3661,6 +3851,54 @@ fn not_beside_a_stranger(
     )
 }
 
+/// A new order that filled into more than one position (or of which not all is read), once its stop is put on the first (for one position read and not all of the fills, on the whole of it): the plan
+/// is stopped and says that the other positions have none (`PROTECT_PARTIAL`). Not over with no word, and the hold of an AI's new
+/// orders sees the positions that have no stop ([`opened_positions`]) whether or not this line can be written.
+fn partial_stop(ledger: &Ledger, plan: &mut PlanState, now: i64) {
+    if plan.stopped.is_some() || !plan.steps.iter().all(settled) {
+        return;
+    }
+    for step in plan
+        .steps
+        .iter()
+        .filter(|s| s["position_effect"] == "OPEN" && s["state"] == "FILLED")
+    {
+        let asked = plan.steps.iter().any(|g| {
+            g["of"] == step["n"] && g["position_effect"] == "CLOSE" && g["when"] == "AFTER_FILL"
+        });
+        let (positions, whole) = opened_positions(step);
+        if !asked || positions.len() <= 1 && whole {
+            continue;
+        }
+        let put: Vec<&str> = plan
+            .steps
+            .iter()
+            .filter(|g| {
+                g["of"] == step["n"]
+                    && g["position_effect"] == "CLOSE"
+                    && matches!(
+                        g["state"].as_str(),
+                        Some("PENDING" | "PARTIALLY_FILLED" | "FILLED")
+                    )
+            })
+            .filter_map(|g| g["position"].as_str())
+            .collect();
+        let message = if positions.len() == 1 && !put.is_empty() {
+            // One position read, and the fills do not add up to what the order filled: the stop was put for the whole quantity.
+            "新規の注文の約定の一部をまだ確かめられていません。損切り・利確は読めた建玉に全量で付けましたが、建玉と損切りを取引先の画面で確かめてください".to_owned()
+        } else if put.is_empty() {
+            "新規の注文が複数の建玉に分かれて約定した（または約定の一部が読めていない）ので、損切り・利確はどの建玉にも付けていません。取引先の画面で建玉と注文を確かめてください".to_owned()
+        } else {
+            format!(
+                "新規の注文が複数の建玉に分かれて約定した（または約定の一部が読めていない）ので、損切り・利確は建玉 {} にだけ、その建玉の数量で付けました。残りの建玉には付いていません。取引先の画面で建玉と注文を確かめてください",
+                put.join("・")
+            )
+        };
+        let _ = stop(ledger, plan, now, "PROTECT_PARTIAL", &message);
+        return;
+    }
+}
+
 /// Takes every step of `plan` that can be taken now. Nothing is sent twice: a step is written
 /// as `SENT` before its call, and a step found `SENT` or `UNKNOWN` is only looked up.
 pub(crate) fn advance(
@@ -3671,6 +3909,66 @@ pub(crate) fn advance(
     now: i64,
     log: &dyn Fn(Value),
 ) -> Result<(), Response> {
+    // A call inside another (a step that goes on into the next) only adds to what the outer one has handed over; the outer one says it.
+    let inside = Inside::enter();
+    let result = advance_steps(account, ledger, venue, plan, now, log);
+    if result.is_ok() {
+        partial_stop(ledger, plan, now);
+    }
+    if !inside.outermost {
+        return result;
+    }
+    let unwritten = HANDED.with(std::cell::Cell::take);
+    let handed_any = ANY_HANDED.with(std::cell::Cell::take);
+    match result {
+        // Whatever fails after a call was handed over to the provider, the order (or the cancel) may be at the broker: that is said,
+        // and not that it was not sent. A failure before anything was handed over is the answer as it was.
+        Err(error) if handed_any => Err(after_handing(unwritten, &error)),
+        other => other,
+    }
+}
+
+/// Whether this `advance` is the outermost on the thread (it starts what was handed over from nothing, and is the one that says it).
+struct Inside {
+    outermost: bool,
+}
+
+thread_local! {
+    static ADVANCING: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+impl Inside {
+    fn enter() -> Inside {
+        let depth = ADVANCING.with(|depth| depth.replace(depth.get() + 1));
+        if depth == 0 {
+            HANDED.with(|handed| handed.set(None));
+            ANY_HANDED.with(|any| any.set(false));
+        }
+        Inside {
+            outermost: depth == 0,
+        }
+    }
+}
+
+impl Drop for Inside {
+    fn drop(&mut self) {
+        ADVANCING.with(|depth| depth.set(depth.get() - 1));
+    }
+}
+
+fn advance_steps(
+    account: &BoundAccount,
+    ledger: &Ledger,
+    venue: &dyn Venue,
+    plan: &mut PlanState,
+    now: i64,
+    log: &dyn Fn(Value),
+) -> Result<(), Response> {
+    // A plan whose press was answered as not sent sends nothing, whatever the ledger has of it.
+    if lock(&NOT_SENT).contains(&not_sent_key(ledger, plan)) {
+        write_given_up(ledger, plan, now);
+        return Ok(());
+    }
     let pair = plan.plan["pair"].as_str().unwrap_or_default().to_owned();
     let pressed = plan.plan["pressed_at"].as_i64().unwrap_or(now);
     not_beside_a_stranger(account, ledger, venue, plan, now)?;
@@ -3876,9 +4174,44 @@ pub(crate) fn advance(
                     continue;
                 }
                 // The position the fill opened, and the prices from the fill's own.
-                let Some((position, price)) = filled_of(venue, account, &of) else {
+                let Some((opened, whole)) = opened_by(venue, account, &of) else {
                     return Ok(());
                 };
+                // Fills that do not add up to what the order filled (the list of fills may be behind) are waited for a while, and
+                // then gone on with as they are read.
+                if !whole && now - pressed < FILLS_WAIT_MS {
+                    return Ok(());
+                }
+                let Some(first) = opened.first() else {
+                    return Ok(());
+                };
+                let position = first.position.clone();
+                let Some(price) = dec(&of["avg_price"]).or(first.price) else {
+                    return Ok(());
+                };
+                // The order opened more than one position, or not all of what it filled is read: the stop goes on the first one,
+                // for that one's quantity (a stop for more than the position holds is refused), and the plan says it stops there
+                // ([`partial_stop`]). What is read is written on the order's step (the field its record has), so that the hold of
+                // an AI's new orders sees every position.
+                if opened.len() > 1 || !whole {
+                    // Only when more than one position is read is the stop for the first one's quantity. One position that is read,
+                    // with the fills not adding up (the list may be behind, the whole being in that one): the whole quantity, as before.
+                    if opened.len() > 1
+                        && let Some(size) = first.size
+                    {
+                        changed["size"] = json!(text(size));
+                    }
+                    let read: Vec<Value> = opened.iter().flat_map(|o| o.fills.clone()).collect();
+                    if of["fills"].as_array() != Some(&read) {
+                        set(
+                            ledger,
+                            plan,
+                            of["n"].as_u64().unwrap_or(0),
+                            now,
+                            json!({"fills": read}),
+                        )?;
+                    }
+                }
                 let pip = pip_of(&pair);
                 let long = of["side"] == "BUY";
                 changed["position"] = json!(position);
@@ -3966,7 +4299,7 @@ pub(crate) fn advance(
             params["client_id"] = step["cancel"].clone();
             // Asking twice to cancel does no harm, so a call that was not handed over is made
             // again; what became of the order is read from its record on the next look.
-            let reason = match venue.call("orders.cancel", &params) {
+            let reason = match handed(venue, "orders.cancel", &params) {
                 Called::Ok(answer) => match cancelled_by(&answer, &step["cancel"]) {
                     // The answer is the record of the order, cancelled: it is gone, without waiting for the list
                     // to show it (the list may not be readable, or may not hold a cancelled order).
@@ -4040,7 +4373,7 @@ pub(crate) fn advance(
         // whether it already has it (gmo-fx 0.6.2, about a quarter second).
         order["x-first_send"] = json!(true);
         let guard = step["position_effect"] == "CLOSE" && step["kind"] != "MARKET";
-        match venue.call("orders.place", &order) {
+        match handed(venue, "orders.place", &order) {
             Called::Ok(record) => {
                 let mut changed = of_record(&record);
                 if guard && changed["state"] == "REJECTED" {
@@ -4225,25 +4558,110 @@ fn again(
     )
 }
 
-/// The position a filled order opened and the price it was filled at: from the fills its
-/// record carried, else from the provider's fills; none while they are not there yet.
-fn filled_of(venue: &dyn Venue, account: &BoundAccount, step: &Value) -> Option<(String, Decimal)> {
-    let opened = |fills: &Value| -> Option<(String, Option<Decimal>)> {
-        let fill = fills
-            .as_array()?
-            .iter()
-            .find(|f| f["client_id"] == step["client_id"] && f["position_id"].is_string())?;
-        Some((
-            fill["position_id"].as_str()?.to_owned(),
-            dec(&fill["price"]),
-        ))
+/// A position that an order opened, as the fills of the order say it: the fills of one position are one.
+struct Opened {
+    position: String,
+    size: Option<Decimal>,
+    price: Option<Decimal>,
+    fills: Vec<Value>,
+}
+
+/// How long a new order's fills are waited for when they do not add up to what the order filled (the list of fills may be behind): the
+/// stop goes on what is read after that.
+const FILLS_WAIT_MS: i64 = 10_000;
+
+/// The positions that the fills of `step`'s order opened (each fill once, the fills of one position together, in the order the fills
+/// came), and whether they add up to what the order filled. They add up when the quantities are all known and their sum is what the
+/// order filled; with a quantity missing (or nothing said of what the order filled) they do when they are of one position.
+fn opened_in(fills: &Value, step: &Value) -> (Vec<Opened>, bool) {
+    let mut ids = std::collections::BTreeSet::new();
+    let mut opened: Vec<Opened> = Vec::new();
+    for fill in fills.as_array().into_iter().flatten() {
+        if fill["client_id"] != step["client_id"] {
+            continue;
+        }
+        let Some(position) = fill["position_id"].as_str() else {
+            continue;
+        };
+        if let Some(id) = fill["fill_id"].as_str()
+            && !ids.insert(id.to_owned())
+        {
+            continue;
+        }
+        let size = dec(&fill["quantity"]);
+        match opened.iter_mut().find(|o| o.position == position) {
+            Some(one) => {
+                one.size = one.size.zip(size).map(|(a, b)| a + b);
+                one.fills.push(fill.clone());
+            }
+            None => opened.push(Opened {
+                position: position.to_owned(),
+                size,
+                price: dec(&fill["price"]),
+                fills: vec![fill.clone()],
+            }),
+        }
+    }
+    let whole = match dec(&step["filled"]) {
+        _ if opened.is_empty() => true,
+        Some(filled) if opened.iter().all(|o| o.size.is_some()) => {
+            opened.iter().filter_map(|o| o.size).sum::<Decimal>() == filled
+        }
+        _ => opened.len() == 1,
     };
-    let (position, price) =
-        opened(&step["fills"]).or_else(|| match venue.call("fills.list", &params_of(account)) {
-            Called::Ok(answer) => opened(&answer["fills"]),
-            _ => None,
-        })?;
-    Some((position, dec(&step["avg_price"]).or(price)?))
+    (opened, whole)
+}
+
+/// What the new order `step` opened: its record's fills, and when they do not add up to what it filled, the provider's fills (one
+/// call; the one that adds up, or else the one that shows more).
+fn opened_by(
+    venue: &dyn Venue,
+    account: &BoundAccount,
+    step: &Value,
+) -> Option<(Vec<Opened>, bool)> {
+    let own = opened_in(&step["fills"], step);
+    if !own.0.is_empty() && own.1 {
+        return Some(own);
+    }
+    let listed = match venue.call("fills.list", &params_of(account)) {
+        Called::Ok(answer) => Some(opened_in(&answer["fills"], step)),
+        _ => None,
+    };
+    let shown =
+        |found: &(Vec<Opened>, bool)| found.0.iter().filter_map(|o| o.size).sum::<Decimal>();
+    match (own, listed) {
+        (own, Some(listed))
+            if !listed.0.is_empty()
+                && (listed.1 || own.0.is_empty() || shown(&listed) > shown(&own)) =>
+        {
+            Some(listed)
+        }
+        (own, _) if !own.0.is_empty() => Some(own),
+        _ => None,
+    }
+}
+
+/// The position the fill of the new order `step` opened, and its price (the first position of the order's fills).
+fn filled_of(venue: &dyn Venue, account: &BoundAccount, step: &Value) -> Option<(String, Decimal)> {
+    let (opened, _) = opened_by(venue, account, step)?;
+    let first = opened.first()?;
+    Some((
+        first.position.clone(),
+        dec(&step["avg_price"]).or(first.price)?,
+    ))
+}
+
+/// The positions the fills of `step` (a new order that filled) say it opened, with the one its record named first, and whether they
+/// add up to what it filled. Of the ledger alone.
+pub(crate) fn opened_positions(step: &Value) -> (Vec<String>, bool) {
+    let (opened, whole) = opened_in(&step["fills"], step);
+    let mut positions: Vec<String> = opened.into_iter().map(|o| o.position).collect();
+    if let Some(position) = step["position"].as_str()
+        && !positions.iter().any(|p| p == position)
+    {
+        positions.insert(0, position.to_owned());
+    }
+    (positions, whole)
 }
 
 /// The line of the currency log of a market order that was just seen filled (times and pips, no
@@ -4389,6 +4807,17 @@ pub(crate) fn post(
     let ledger = Ledger::new(data_root, &account.account_id);
     forget_orders(data_root, account);
     if body["dry_run"] == Value::Bool(true) {
+        // An AI's dry run says it is (`by`): what it would send is refused at once when a plan holds it (the press asks again).
+        if sender(body)?.is_some() && matches!(body["action"].as_str(), Some("open" | "add")) {
+            let (plans, _) = fold(&ledger.lines()?);
+            held::not_held(
+                account,
+                &ledger,
+                venue,
+                &plans,
+                body["pair"].as_str().unwrap_or_default(),
+            )?;
+        }
         // What guards a position is read again before it is planned around; a new position
         // needs no such look (it is the fast path).
         if !matches!(body["action"].as_str(), Some("open" | "add")) {
@@ -4484,6 +4913,22 @@ pub(crate) fn post(
     {
         return Err(refuse(403, "FX_AI_LIMIT", why));
     }
+    // An AI's new order is not sent beside a plan of the pair that stopped and nobody has looked at (held.rs): the last place it is
+    // stopped, whatever the dry run knew.
+    if by.is_some()
+        && held.plan["steps"]
+            .as_array()
+            .is_some_and(|steps| steps.iter().any(|s| s["position_effect"] == "OPEN"))
+    {
+        let (plans, _) = fold(&lines);
+        held::not_held(
+            account,
+            &ledger,
+            venue,
+            &plans,
+            held.plan["pair"].as_str().unwrap_or_default(),
+        )?;
+    }
     // Nothing is asked of the provider between the press and the order (the checks are those
     // of the first press, at most thirty seconds old; the broker has the last word on the
     // position and the margin). What is looked at again is what the Service holds itself:
@@ -4534,7 +4979,15 @@ pub(crate) fn post(
         stopped: None,
     };
     wake();
-    advance(account, &ledger, venue, &mut plan, now, log)?;
+    if let Err(error) = advance(account, &ledger, venue, &mut plan, now, log) {
+        // Answered as sent or not known (`FX_ORDER_SENT_UNRECORDED`), the order was handed over and a look finds what became of it;
+        // answered as anything else, nothing was handed over: the plan is given up.
+        let body: Value = serde_json::from_slice(&error.body).unwrap_or(Value::Null);
+        if body["error"]["code"] != "FX_ORDER_SENT_UNRECORDED" {
+            give_up(&ledger, &mut plan, now);
+        }
+        return Err(error);
+    }
     // The order is sent and its steps are written: that the ledger cannot be read now does not make this answer an error
     // (the press would look as if nothing was sent). What it cannot tell is said so in the plan's `notice`.
     let plans = ledger.lines().map(|lines| fold(&lines).0);
@@ -4678,8 +5131,82 @@ fn import_fills(
     Ok(())
 }
 
-/// `GET /api/fx/orders?account=&day=`: the plans pressed on `day` (UTC) with their steps, the
-/// orders of the provider that are not QRP's, and the fills.
+/// The day in Japan of an instant: what the person calls today (the files and the limits of a day go by [`day_of`], in UTC).
+fn day_in_japan(ms: i64) -> String {
+    crate::clock::jst_day_hour(ms.div_euclid(1000))
+        .0
+        .to_string()
+}
+
+/// How long the plans and fills are in the answer of [`orders`] when no day is asked for.
+const LATELY_MS: i64 = 24 * 3_600_000;
+
+/// Whether a plan is in the answer of [`orders`] when no day is asked for: pressed in the last day, or not over, however long ago
+/// it was pressed (it is on its way, or its new order rests at the broker). A day of the calendar is not asked: whichever clock it
+/// is cut by, a plan stopped just before it would leave the screen a moment later.
+fn at_hand(plan: &PlanState, now: i64) -> bool {
+    plan.plan["at"]
+        .as_i64()
+        .is_some_and(|at| at >= now - LATELY_MS)
+        || plan.state() == "RUNNING"
+        || plan.steps.iter().any(|s| {
+            s["position_effect"] == "OPEN"
+                && matches!(s["state"].as_str(), Some("PENDING" | "PARTIALLY_FILLED"))
+        })
+}
+
+/// The plans of the answer of [`orders`]: those pressed on `day`, or without it those [`at_hand`] and those that stay until the person
+/// has looked. The plans that hold an AI's new orders back are marked (the person lets go of them one by one).
+fn plans_told(ledger: &Ledger, plans: &[PlanState], day: Option<&str>, now: i64) -> Vec<Value> {
+    let holding = held::holds(ledger, plans);
+    // What stays in the answer whatever its day until the person has said they looked (`POST /api/fx/orders/checked`): what holds an
+    // AI's new orders back, and what left a position with no stop though it holds nothing back (held.rs).
+    let lingers =
+        |plan: &PlanState| held::lingers(plans, plan) && !held::is_checked(&ledger.dir, plan);
+    plans
+        .iter()
+        .filter(|p| match day {
+            Some(day) => p.plan["at"]
+                .as_i64()
+                .is_some_and(|at| day_in_japan(at) == day),
+            None => at_hand(p, now) || lingers(p),
+        })
+        .map(|p| {
+            let mut plan = p.json_in(Some(plans));
+            if holding.iter().any(|(id, ..)| id == p.id()) {
+                plan["holds_ai"] = json!(true);
+            }
+            // Given up and its stop not written yet (the ledger does not take it): it sends nothing, so it is not told as on its way.
+            if p.stopped.is_none() && lock(&NOT_SENT).contains(&not_sent_key(ledger, p)) {
+                plan["state"] = json!("STOPPED");
+                plan["stopped"] = json!({"code": "PLAN_NOT_SENT", "message": GIVEN_UP_WORDS, "words_code": "ORDER_NOT_SENT"});
+                plan["words_code"] = json!("ORDER_NOT_SENT");
+            }
+            plan
+        })
+        .collect()
+}
+
+/// `GET /api/fx/orders?account=&ledger_only=1`: the plans of [`orders`] as the ledger has them now, and nothing else. The provider is
+/// not asked, [`WORK`] is not waited for, and nothing is written: the screen reads this again and again while a plan goes on, and
+/// the stop the worker is to put on (or a press) never waits for it. [`orders`] holds the work while the provider reads the fills
+/// pair by pair (some seconds).
+pub(crate) fn orders_in_ledger(
+    data_root: &Path,
+    account: &BoundAccount,
+    day: Option<&str>,
+    now: i64,
+) -> Answer {
+    let ledger = Ledger::new(data_root, &account.account_id);
+    let (plans, _) = fold(&ledger.glance()?);
+    Ok(Response::json(
+        200,
+        &json!({"plans": plans_told(&ledger, &plans, day, now), "ledger_only": true, "as_of": now}),
+    ))
+}
+
+/// `GET /api/fx/orders?account=&day=`: the plans pressed on `day` (in Japan; without it, those [`at_hand`]) with their steps, the
+/// orders of the provider that are not QRP's, and the fills (without `day`, those of the last day).
 pub(crate) fn orders(
     data_root: &Path,
     account: &BoundAccount,
@@ -4693,8 +5220,12 @@ pub(crate) fn orders(
         reread(account, &ledger, venue, now)?;
         import_fills(account, &ledger, venue, now)?;
     }
-    let day = day.map_or_else(|| day_of(now), str::to_owned);
-    let on_day = |line: &Value| line["at"].as_i64().is_some_and(|at| day_of(at) == day);
+    let in_days = |line: &Value| {
+        line["at"].as_i64().is_some_and(|at| match day {
+            Some(day) => day_in_japan(at) == day,
+            None => at >= now - LATELY_MS,
+        })
+    };
     let (plans, fills) = fold(&ledger.lines()?);
     // The orders sent for signals, by their ids: said so beside what is not of this ledger.
     let for_signals = auto::plans_beside(&ledger)?;
@@ -4710,7 +5241,7 @@ pub(crate) fn orders(
         .map(|s| &s["client_id"])
         .collect();
     let mut params = params_of(account);
-    params["day"] = json!(day);
+    params["day"] = json!(day.map_or_else(|| day_in_japan(now), str::to_owned));
     let outside: Vec<Value> = match venue.call("orders.list", &params) {
         Called::Ok(answer) => answer["orders"]
             .as_array()
@@ -4734,11 +5265,11 @@ pub(crate) fn orders(
     Ok(Response::json(
         200,
         &json!({
-            "plans": plans.iter().filter(|p| on_day(&p.plan)).map(|p| p.json_in(Some(&plans))).collect::<Vec<_>>(),
+            "plans": plans_told(&ledger, &plans, day, now),
             "outside": outside,
             "fills": fills
                 .into_iter()
-                .filter(on_day)
+                .filter(in_days)
                 .map(|mut fill| {
                     // `at` is when it was filled; when the ledger noted it stays beside.
                     fill["noted_at"] = fill["at"].take();
@@ -5051,6 +5582,10 @@ pub(crate) fn route(
             };
             post(data_root, &account, &venue, body, now, &log)
         }),
+        // The person has looked at a stopped plan that holds an AI's new orders back: that plan is let go of.
+        ("POST", ["orders", "checked"]) => {
+            account().and_then(|account| held::checked(data_root, &account, body))
+        }
         ("GET", ["orders"]) => account().and_then(|account| {
             let venue = HubVenue {
                 hub,
@@ -5058,7 +5593,11 @@ pub(crate) fn route(
                 provider: &account.provider,
                 data_root,
             };
-            orders(data_root, &account, &venue, query_of(query, "day"), now)
+            let day = query_of(query, "day");
+            if query_of(query, "ledger_only") == Some("1") {
+                return orders_in_ledger(data_root, &account, day, now);
+            }
+            orders(data_root, &account, &venue, day, now)
         }),
         ("GET", ["auto"]) => account()
             .and_then(|account| auto::read(data_root, &account, query_of(query, "day"), now)),
@@ -5776,6 +6315,9 @@ mod book;
 
 #[path = "fx_orders_behind.rs"]
 pub(crate) mod behind;
+
+#[path = "fx_orders_held.rs"]
+mod held;
 
 #[cfg(test)]
 #[path = "fx_orders_tests.rs"]

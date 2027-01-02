@@ -2,7 +2,7 @@ import { SHORT_NAME } from "./brand";
 import { getLang, keyOf, t } from "./i18n";
 import { DEFAULT_SIZE, SPECS, fieldProblem, problemOf, settingsProblems, sizeRuleOf, textOf, type NumKey, type SizeRule } from "./fxOrderInput";
 import { Term } from "./Term";
-import { LedgerChecked, guardWords, refusalText, warningText } from "./FxLedger";
+import { HeldChecked, LedgerChecked, guardWords, refusalText, warningText } from "./FxLedger";
 import { Link } from "./nav";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import Modal from "./Modal";
@@ -30,6 +30,12 @@ const PROVIDER = "gmo-fx";
 const EVERY = 10_000;
 /** After a press, the day's orders are read once more this long after (the fills and the stop placed after them). */
 const ORDERS_AGAIN = 3_000;
+/**
+ * How long after its press a plan on its way keeps the list of the broker from being read: the Service holds every order back while the broker answers
+ * it (some seconds), the stop-loss still to be put on too. A plan goes on for two minutes at most; one that is not over after this (its stop could
+ * not be written) keeps nothing back.
+ */
+const LIST_WAITS = 150_000;
 
 /** The screen's own estimate before the Service answers (or without it): the price near which it fills, its limit, stop, take, margin. */
 export function ticketOf(d: OrderDraft, q: FxQuote, pip: number) {
@@ -82,6 +88,81 @@ export function wordsOf(words: string, code?: string | null): string {
 }
 /** The words of a stopped plan (or a cancel that was not sent): the Service's, with the sentence of a stop-loss or take-profit not put on said in the language of the screen. */
 const stoppedWords = (p: FxOrderRun): string => p.stopped?.message != null ? guardWords(wordsOf(p.stopped.message, p.words_code), p.words_code, p.words_values) : p.stopped?.code ?? "";
+/** The codes of a refusal that comes before anything is given to the broker (`post` of fx_orders.rs, before the plan is written). */
+const BEFORE_SENDING = new Set(["FX_PLAN_BUSY", "FX_PLAN_STALE", "FX_PLAN_EXPIRED", "FX_STAGE_LOWERED", "FX_ORDER_REFUSED", "INVALID_FX_ORDER", "HUMAN_CONFIRMATION_REQUIRED",
+  "AI_TRADING_OFF", "AI_BUDGET_REQUIRED", "FX_AI_LIMIT", "FX_AI_HELD", "FX_LEDGER_MISSING", "FX_LEDGER_UNREADABLE", "FX_GUARD_AT_BROKER", "FX_ORDERS_UNREAD", "ACCOUNT_NOT_FOUND", "ACCOUNT_NOT_BOUND"]);
+/**
+ * Whether an error of a press says that nothing was given to the broker: only one of those codes, or an error the Service marks so (`words_code`
+ * ORDER_NOT_SENT: the ledger could not be written before the order). Any other (no answer, an error of the Service, a code not known) does not say it.
+ */
+export const refusedBeforeSending = (e: unknown): boolean => e instanceof ApiError && (BEFORE_SENDING.has(e.code ?? "")
+  || (e.details as { error?: { words_code?: string } } | null | undefined)?.error?.words_code === "ORDER_NOT_SENT");
+/** Whether no answer of the Service came (the connection broke, or an answer that is not the Service's): its general words tell to do it once more, which is not said of an order. */
+export const noAnswer = (e: unknown): boolean => e instanceof ApiError && (!e.code || e.code === "SERVICE_UNREACHABLE");
+/** An error after something was given to the broker (`FX_ORDER_SENT_UNRECORDED`): its result is not written (`SENT_NOT_WRITTEN`), or is and the steps after it could not go on (`SENT_THEN_STOPPED`); what was given is an order or a cancel (`what`). */
+const SENT_ERRORS = { "SENT_NOT_WRITTEN:place": keyOf("fxw.sentError.place"), "SENT_NOT_WRITTEN:cancel": keyOf("fxw.sentError.cancel"),
+  "SENT_THEN_STOPPED:place": keyOf("fxw.sentError.placeThen"), "SENT_THEN_STOPPED:cancel": keyOf("fxw.sentError.cancelThen") };
+const sentError = (e: unknown): (typeof SENT_ERRORS)[keyof typeof SENT_ERRORS] | undefined => {
+  const body = e instanceof ApiError && e.code === "FX_ORDER_SENT_UNRECORDED" ? (e.details as { error?: { words_code?: string; words_values?: { what?: string } } } | null | undefined)?.error : undefined;
+  return body && SENT_ERRORS[`${body.words_code}:${body.words_values?.what}` as keyof typeof SENT_ERRORS];
+};
+/** What is said of a press whose answer is an error: not sent only when it is sure, else that it is not known (or what is known of what was given). */
+const failedWords = (e: unknown): string => {
+  const given = sentError(e);
+  return given ? t(given) : refusedBeforeSending(e) ? t("fxw.failed", { why: refusalText(e) }) : t("fxw.failedUnknown", { why: noAnswer(e) ? t("fxw.noAnswer") : refusalText(e) });
+};
+/**
+ * What a press came to, by what the steps of its plan came to and not by the code of its stop (a code the screen does not know is read as rightly as
+ * one it knows). `order`: the order itself (the new one, or the close): `sent` and not stopped, `unknown` (no known result), `refused` (or ended with
+ * nothing filled), `part` (it went out and the plan stopped after it), `notSent`; `none`: the plan has no order (a cancel, a stop-loss put on).
+ * `orderOut`: the order itself was given to the broker. `guards`: what became of the orders taken off first; `after`: of the stop-loss and take-profit that were to follow.
+ */
+export type PressOutcome = { order: "sent" | "unknown" | "refused" | "part" | "notSent" | "none"; filled: boolean; orderOut: boolean; anySent: boolean; guards: "" | "off" | "offSome" | "offUnknown"; after: "" | "unput" | "unputUnknown" };
+export function pressOutcome(p: FxOrderRun): PressOutcome {
+  const steps = p.steps ?? [], stopped = p.state === "STOPPED";
+  const isOrder = (s: FxOrderStep) => s.kind !== "CANCEL" && (s.position_effect === "OPEN" || s.kind === "MARKET");
+  const cancels = steps.filter(s => s.kind === "CANCEL"), order = steps.find(isOrder), rest = steps.filter(s => s.kind !== "CANCEL" && !isOrder(s));
+  const out = (s: FxOrderStep) => s.state !== "PLANNED" && s.state !== "SKIPPED" && s.reason !== "ALREADY_GONE";
+  const is = (...states: FxOrderStep["state"][]) => (s: FxOrderStep) => states.includes(s.state);
+  // (A close of a part puts them on what is left, also when the close itself was refused.)
+  const again = rest.some(is("PENDING", "PARTIALLY_FILLED", "FILLED")), off = cancels.filter(is("CANCELLED")).length;
+  return {
+    order: !order ? "none" : order.state === "UNKNOWN" || stopped && order.state === "SENT" ? "unknown"
+      : is("REJECTED", "EXPIRED", "CANCELLED")(order) && !(Number(order.filled) > 0) ? "refused"
+      : !stopped ? "sent" : out(order) ? "part" : "notSent",
+    filled: order?.state === "FILLED", orderOut: !!order && out(order), anySent: steps.some(out),
+    // Nothing to say when none was asked to be taken off.
+    guards: again || cancels.every(is("PLANNED", "SKIPPED")) ? "" : off === cancels.length ? "off" : off > 0 ? "offSome" : "offUnknown",
+    after: rest.some(is("PLANNED", "REJECTED", "SKIPPED", "EXPIRED", "CANCELLED")) ? "unput" : rest.some(is("SENT", "UNKNOWN")) ? "unputUnknown" : "",
+  };
+}
+const GUARD_KEYS = { "": undefined, off: keyOf("fxw.pressed.off"), offSome: keyOf("fxw.pressed.offSome"), offUnknown: keyOf("fxw.pressed.offUnknown") };
+const AFTER_KEYS = { "": undefined, unput: keyOf("fxw.pressed.unput"), unputUnknown: keyOf("fxw.pressed.unputUnknown") };
+/**
+ * What the place of the buttons says of a press. "Sent" is said only of a plan that is not stopped and whose order is not refused or of no known
+ * result. A stop says whether the order itself went out, and, for a close, that the position is not closed and what became of the stop-loss and
+ * take-profit taken off for it; why is in the red box below.
+ */
+export function pressedWords(p: FxOrderRun, side: OrderSide): { note: string } | { head: string; words: string } {
+  const CLOSE_HEAD = t("fxw.notice.closeHead"), SEE = t("fxw.pressed.see");
+  if (p.notice) return { head: CLOSE_HEAD, words: wordsOf(p.notice, p.words_code) };
+  // A new order stopped before anything went out because the ledgers and the broker were not compared (R67).
+  if (p.state === "STOPPED" && (p.stopped?.code === "LEDGER_BEHIND" || p.stopped?.code === "LEDGER_CHECK_UNREAD")) return { note: t("fxl.behind.notSent") };
+  const close = p.action === "close", stopped = p.state === "STOPPED", x = pressOutcome(p), g = GUARD_KEYS[x.guards], a = AFTER_KEYS[x.after];
+  const guards = g ? t(g) : "";
+  if (x.order === "unknown") return { head: t(close ? keyOf("fxw.pressed.unknownClose") : keyOf("fxw.pressed.unknown")), words: t("fxw.pressed.check") + guards };
+  if (x.order === "refused") return { head: close ? CLOSE_HEAD : t("fxw.pressed.refused"), words: guards + (stopped ? SEE : "") };
+  if (!stopped) return { note: t("fxw.sent", { side: sideText(side) }) };
+  if (x.order === "part") return { head: t(close ? keyOf("fxw.pressed.partClose") : keyOf("fxw.pressed.part")), words: (a ? t(a) : "") + SEE };
+  if (close) return { head: t("fxw.pressed.notClosed"), words: (x.anySent ? guards : t("fxw.pressed.nothing")) + SEE };
+  return { head: t(x.order === "notSent" ? keyOf("fxw.pressed.notSent") : keyOf("fxw.pressed.stopped")), words: SEE };
+}
+/** The head and the words of the box of a plan that is over, holds an AI's new orders back (`holds_ai`) and has no words of the Service: what its steps say of the order and of the stop-loss taken off, and that the position has none as far as the record goes. */
+const heldHead = (p: FxOrderRun) => ({ refused: keyOf("fxw.notice.head"), unknown: keyOf("fxw.held.unknownHead") } as const)[pressOutcome(p).order as "refused" | "unknown"] ?? keyOf("fxw.held.head");
+function heldWords(p: FxOrderRun): string {
+  const x = pressOutcome(p), g = GUARD_KEYS[x.guards], a = AFTER_KEYS[x.after];
+  return (g ? t(g) : a ? t(a) : "") + t("fxw.held.words");
+}
 /**
  * What is said of the stop-loss of a position: QuantsDig knows only the stop-loss and take-profit orders of its own record. A position that is not in the
  * record (origin outside: opened at the broker, or left there after the ledger was made again) may have a stop-loss at the broker that QuantsDig cannot see,
@@ -147,7 +228,6 @@ const actionText = (a: string): string => a in ACTIONS ? t(ACTIONS[a as keyof ty
 const sideText = (s?: OrderSide) => s === "BUY" ? t("fxw.side.buy") : s === "SELL" ? t("fxw.side.sell") : "";
 const pairText = (p: string) => p.replace("_", "/");
 const signed = (v: string) => { const n = Number(v); return n > 0 ? "fx-up" : n < 0 ? "fx-down" : undefined; };
-const today = () => new Date(Date.now() + 9 * 3_600_000).toISOString().slice(0, 10);
 
 /** What a press asks for: a new order of a side, or an act on one position. */
 export type Intent =
@@ -185,6 +265,8 @@ export function useFxTrading(madeUp = false, off = false) {
   // The positions of the last read: one gone since (a stop or a take filled, or an order outside QRP) reads the day's orders again,
   // so the order line can say it was closed.
   const held = useRef<Set<string> | undefined>(undefined);
+  // Which account the orders kept are of: the fills read of one are not put beside the plans of another.
+  const ordersOf = useRef<string | undefined>(undefined);
   useEffect(() => {
     let live = true;
     if (off) { setRead(true); return; }
@@ -225,12 +307,49 @@ export function useFxTrading(madeUp = false, off = false) {
       if (noEntry(e)) setUnavailable(true);
       else if (e instanceof ApiError) setRefusal(e.message);
     });
-    // The day's orders ask the company once per pair, so they are read on opening and after a press (now and once the fills are
-    // likely in), not on the interval: a press is never kept waiting behind them.
-    function orders() { return fxOrdersApi.list(id, today(), ask.signal).then(r => { if (Array.isArray(r?.plans)) setOrders(r); }, () => {}); }
-    read(); void orders();
+    // The plans are read with the positions, from the Service's record alone: one that stops with nobody pressing (the two minutes over, a result never
+    // known) is said on a screen left open, whoever pressed it. Never two of these at once.
+    let looking = false, asking = false, due = false, looks = 0, older = false;
+    async function look() {
+      if (older) { if (due) void list(); return; }
+      if (looking) return;
+      looking = true;
+      let waits = false;
+      try {
+        const r = await fxOrdersApi.plans(id, ask.signal);
+        if (ask.signal.aborted) return;
+        // A Service from before this read (put back while the page stays open) answers with the whole list, for which it asked the broker: not on the interval.
+        if (Array.isArray(r?.plans) && !r.ledger_only) { older = true; due = false; ordersOf.current = id; setOrders(r as unknown as FxOrders); }
+        else if (Array.isArray(r?.plans)) {
+          looks++;
+          waits = r.plans.some(p => p.state === "RUNNING" && r.as_of - p.at < LIST_WAITS);
+          const same = ordersOf.current === id;
+          ordersOf.current = id;
+          setOrders(was => ({ outside: [], fills: [], ...(same ? was : undefined), plans: r.plans, as_of: r.as_of }));
+        }
+      } catch { /* not read: what was read stays, and it is read again on the next round */ }
+      looking = false;
+      if (due && !waits && !ask.signal.aborted) void list();
+    }
+    // The fills and the orders made outside ask the broker once per pair, so they are read on opening, after a press (now and once the fills are likely
+    // in) and when a position is gone, not on the interval; while a plan goes on they wait until it is over.
+    async function list() {
+      if (asking) return;
+      asking = true; due = false;
+      const before = looks;
+      try {
+        const r = await fxOrdersApi.list(id, ask.signal);
+        if (ask.signal.aborted) return;
+        if (Array.isArray(r?.plans)) { ordersOf.current = id; setOrders(r); }
+      } catch { /* as above */ }
+      asking = false;
+      // The plans were read while the broker answered: which of the two is the later is not known, so they are read once more.
+      if ((looks > before || due) && !ask.signal.aborted) void look();
+    }
+    function orders() { due = true; return look(); }
+    void read(); void orders();
     const again = tick > 0 ? setTimeout(() => { void read(); void orders(); }, ORDERS_AGAIN) : undefined;
-    const every = setInterval(read, EVERY);
+    const every = setInterval(() => { void read(); void look(); }, EVERY);
     return () => { ask.abort(); clearInterval(every); if (again) clearTimeout(again); };
   }, [account, unavailable, tick, off]);
   useEffect(() => { held.current = undefined; }, [account]);
@@ -383,13 +502,14 @@ export default function FxOrderButtons({ trade, quote, pair, pip, bars, settings
   const [armed, setArmed] = useState<Armed>();
   const [sending, setSending] = useState(false);
   const [done, setDone] = useState("");
-  // Words that must be read as loudly as a stopped plan (a close that did not go through): said in the red box, not as a plain line.
-  const [alarm, setAlarm] = useState<{ head: string; words: string } | undefined>();
+  // The last press: said by what its plan has come to, read again with the day's orders while it was not over (it may stop after the answer came).
+  const [pressed, setPressed] = useState<{ run: FxOrderRun; side: OrderSide } | undefined>();
+  const told = pressed && pressedWords((pressed.run.state === "RUNNING" && trade.orders?.plans.find(p => p.plan_id === pressed.run.plan_id)) || pressed.run, pressed.side);
   const [now, setNow] = useState(0);
   const seq = useRef(0);
   const closed = trade.positions?.limits.new_orders_open === false;
   const rule = sizeRuleOf(trade.positions?.limits);
-  const disarm = useCallback((note?: string, loud?: { head: string; words: string }) => { seq.current++; setArmed(undefined); setDone(note ?? ""); setAlarm(loud); }, []);
+  const disarm = useCallback((note?: string, run?: { run: FxOrderRun; side: OrderSide }) => { seq.current++; setArmed(undefined); setDone(note ?? ""); setPressed(run); }, []);
   useEffect(() => { disarm(); }, [pair, trade.account, disarm]);
   useEffect(() => {
     if (!armed) return;
@@ -402,7 +522,7 @@ export default function FxOrderButtons({ trade, quote, pair, pip, bars, settings
   }, [armed, disarm]);
   const arm = (side: OrderSide) => {
     const n = ++seq.current;
-    setDone(""); setAlarm(undefined); setNow(0);
+    setDone(""); setPressed(undefined); setNow(0);
     const at = Date.now();
     // The stop and take worked out now, from the bars and the quote (a close takes neither): the chart's bars, or those of the frame
     // picked in the settings, read now (the last ones, enough for the ways set).
@@ -449,11 +569,7 @@ export default function FxOrderButtons({ trade, quote, pair, pip, bars, settings
     const pressedAt = Date.now(), plan = armed.plan;
     setSending(true);
     try {
-      const run = await fxOrdersApi.send(plan.plan_id, pressedAt);
-      // A new order stopped before anything went out because the ledgers and the broker were not compared (R67): not said as sent.
-      run.notice ? disarm("", { head: t("fxw.notice.closeHead"), words: wordsOf(run.notice, run.words_code) })
-        : run.state === "STOPPED" && (run.stopped?.code === "LEDGER_BEHIND" || run.stopped?.code === "LEDGER_CHECK_UNREAD") ? disarm(t("fxl.behind.notSent"))
-        : disarm(t("fxw.sent", { side: sideText(armed.side) }));
+      disarm("", { run: await fxOrdersApi.send(plan.plan_id, pressedAt), side: armed.side });
       trade.refresh();
     } catch (e) {
       const code = e instanceof ApiError ? e.code : undefined;
@@ -462,7 +578,7 @@ export default function FxOrderButtons({ trade, quote, pair, pip, bars, settings
       else if (code === "FX_PLAN_EXPIRED") disarm(t("fxw.refused.expired"));
       else if (code === "FX_STAGE_LOWERED") disarm(t("fxw.refused.lowered"));
       else if (code === "FX_ORDER_REFUSED") setArmed(a => a && { ...a, plan: undefined, refused: ((e as ApiError).details as { checks?: FxOrderCheck[] })?.checks ?? [] });
-      else disarm(t("fxw.failed", { why: refusalText(e) }));
+      else { disarm(failedWords(e)); if (!refusedBeforeSending(e)) trade.refresh(); }
     } finally { setSending(false); }
   };
   const press = (side: OrderSide) => {
@@ -510,7 +626,7 @@ export default function FxOrderButtons({ trade, quote, pair, pip, bars, settings
       : !quote ? "いまの値段（リアルタイムの気配）が届いていないので押せません。市場が閉まっている間（週末など）や、gmo-fx のつながりが切れているときはこうなります。"
       : "この口座は段階1なので、新規の注文は出せません（口座の画面で段階2にすると押せます。持っている建玉の決済は下の表から押せます）。"}</p>}
     {lately && !armed && <p role="status" className="fx-order-closed">{jstText(lately.at, false)} {lately.how}（{lately.side === "SELL" ? "買い" : "売り"}の建玉 {lately.size}通貨）</p>}
-    {(armed || done || alarm) && <div className="fx-order-strip" role="status">
+    {(armed || done || told) && <div className="fx-order-strip" role="status">
       {fresh && <strong role="alert" className="fx-order-fresh">建玉はもうありません（{jstText(lately!.at, false)} {lately!.how}）。これは新規の{sideText(armed!.side)}です</strong>}
       {armed && <span>{armed.plan ? armed.plan.steps.map(s => s.text).join(" → ") : setText(set)}</span>}
       {armed?.got?.stopText && <span className="num">損切り: {armed.got.stopText}</span>}
@@ -529,12 +645,12 @@ export default function FxOrderButtons({ trade, quote, pair, pip, bars, settings
       {armed && !armed.ask && !armed.got?.problem && !armed.problem && <span className="muted">{trade.accounts.length > 0 ? (trade.refusal ? `Service が断ったので（${trade.refusal}）` : "Service 側の注文の入口がまだ無いので") : trade.low.length > 0 ? `GMO の口座（${trade.low[0].name}）が段階1なので（口座の画面で段階2にすると送れます）` : "GMO の口座がまだ登録されていないので"}、送れません（予行）。</span>}
       {armed && ready && <span className="muted">もう一度「{label(armed.side)}」で送ります。反対のボタンか Esc で取り消します。</span>}
       {!armed && done && <span>{done}</span>}
-      {!armed && alarm && <div role="alert" className="fx-order-stopped"><strong>{alarm.head}</strong>{alarm.words}</div>}
+      {!armed && told && ("note" in told ? <span>{told.note}</span> : <div role="alert" className="fx-order-stopped"><strong>{told.head}</strong>{told.words}</div>)}
     </div>}
     {(trails ?? []).filter(t => t.crossed).map(t => <p key={t.position} role="status" className="fx-trail-call">
       <strong>決済の合図（トレーリング）</strong>: {jstText(t.crossed!.t, false)} の足の終値 {t.crossed!.close.toFixed(pip >= 0.01 ? 3 : 5)} が、{t.side === "BUY" ? "買い" : "売り"}の建玉 {t.position} の線 {t.crossed!.level.toFixed(pip >= 0.01 ? 3 : 5)} を{t.side === "BUY" ? "下回りました" : "上回りました"}。注文は動かしていません。決済するときは、自分で押してください。
     </p>)}
-    {!armed && !done && !alarm && <p className="muted fx-order-hint">1回目で中身を出し、同じボタンでもう一度押すと注文（反対で取消）。中身は売買設定で決めます。</p>}
+    {!armed && !done && !told && <p className="muted fx-order-hint">1回目で中身を出し、同じボタンでもう一度押すと注文（反対で取消）。中身は売買設定で決めます。</p>}
     {editing && <FxOrderSettingsEditor value={set} rule={rule} close={() => setEditing(false)} save={v => { saveSet(v); setEditing(false); }} />}
   </>;
 }
@@ -589,7 +705,7 @@ function FxOrderSettingsEditor({ value, rule, close, save }: { value: FxOrderSet
     </div>
     {(v.stopWay === "low" || v.stopWay === "swing" || v.stopWay === "atr" || v.takeWay === "r" || v.entry === "IFDOCO") && <p className="muted" role="note">{t("fxo.round")}</p>}
     <p className="muted">トレーリングは注文を動かしません。建ててからの最良の値（買いは高値、売りは安値）から決めた幅の線をチャートに引き、足の終値が越えたら決済の合図を出します。決済はご自分で押してください。</p>
-    {v.entry === "IFDOCO" && <p className="muted">IFDOCO は、新規の指値と損切り（と利確）を1つの注文で出します。約定した瞬間から損切りがかかっています。指値は、今の値（買いは ASK、売りは BID）から決めた幅だけ有利な値です（0 なら今の値）。損切りが要ります。利確が無ければ IFD になります。送ってから5秒で約定しなければ、注文は会社にかかったまま残ります。下の「注文と建玉」の今日の注文から取り消せます。</p>}
+    {v.entry === "IFDOCO" && <p className="muted">IFDOCO は、新規の指値と損切り（と利確）を1つの注文で出します。約定した瞬間から損切りがかかっています。指値は、今の値（買いは ASK、売りは BID）から決めた幅だけ有利な値です（0 なら今の値）。損切りが要ります。利確が無ければ IFD になります。送ってから5秒で約定しなければ、注文は会社にかかったまま残ります。下の「注文と建玉」の最近の注文から取り消せます。</p>}
     <p className="muted">数量の単位と上限は、接続先が示す値に従います（この画面は決めません）。打った数量は変えず、接続先の単位に合わない時は理由を出して送りません。接続先が断った注文は、値を変えて送り直しません。損切りが無いときは警告が出ます。</p>
     {/* Only with a way that reads the bars (with 損切り なし, a fold of nothing to read). */}
     {(v.stopWay !== "none" || v.trailWay !== "none") && <details className="fx-order-ways"><summary>損切りの決め方の中身</summary>
@@ -613,16 +729,20 @@ export function FxOrderDesk({ trade, pair, pip, quote }: { trade: FxTrading; pai
   const { positions, orders } = trade;
   const stopped = orders?.plans.filter(p => p.state === "STOPPED") ?? [];
   // A plan that is DONE can still carry words (a close refused after its stop was taken off): said as loudly as a stopped one, never as done only.
-  const noticed = orders?.plans.filter(p => p.state !== "STOPPED" && typeof p.notice === "string" && p.notice !== "") ?? [];
+  const noticed = orders?.plans.filter(p => p.state !== "STOPPED" && (typeof p.notice === "string" && p.notice !== "" || p.holds_ai === true)) ?? [];
+  // A plan nobody has looked at holds an AI's new orders back, stopped or over (a close refused after its stop was taken off): its box has the button that says it was looked at.
+  const held = (p: FxOrderRun) => p.holds_ai === true && trade.account && <HeldChecked account={trade.account} plan={p} head={`${pairText(p.pair)}${t("fxw.stopped.when", { at: jstText(p.at), action: actionText(p.action) }).replace(/: $/, "")}`} refresh={trade.refresh} />;
   const stale = positions && Date.now() - positions.as_of > 60_000;
   return <>
     {stopped.map(p => <div key={p.plan_id} role="alert" className="fx-order-stopped">
       <strong>{t("fxw.stopped.head", { pair: pairText(p.pair) })}</strong>{t("fxw.stopped.when", { at: jstText(p.at), action: actionText(p.action) })}{stoppedWords(p)}
       {/* The ledgers and the broker were not compared, and the broker holds what the ledgers do not explain: the person compares and says so (nothing is sent by the button). */}
       {p.stopped?.code === "LEDGER_BEHIND" && trade.account && <> <LedgerChecked account={trade.account} refresh={trade.refresh} /></>}
+      {held(p)}
     </div>)}
     {noticed.map(p => <div key={`notice-${p.plan_id}`} role="alert" className="fx-order-stopped">
-      <strong>{t("fxw.notice.head", { pair: pairText(p.pair), action: actionText(p.action) })}</strong>{t("fxw.notice.when", { at: jstText(p.at) })}{wordsOf(p.notice!, p.words_code)}
+      <strong>{t(p.notice ? keyOf("fxw.notice.head") : heldHead(p), { pair: pairText(p.pair), action: actionText(p.action) })}</strong>{t("fxw.notice.when", { at: jstText(p.at) })}{p.notice ? wordsOf(p.notice, p.words_code) : heldWords(p)}
+      {held(p)}
     </div>)}
     {/* Its line is there before the positions are read (about 3 s): coming in then, it pushed the Strategy box down. */}
     {!trade.unavailable && trade.account && !positions && !trade.refusal && <details className="fx-order-desk" aria-busy="true">
@@ -668,10 +788,10 @@ export function FxOrderDesk({ trade, pair, pip, quote }: { trade: FxTrading; pai
   </>;
 }
 
-/** The day's orders, step by step (state, fill, the ms and the slip measured), the fills, and the orders made outside QRP. */
+/** The orders of the last 24 hours and those not over, step by step (state, fill, the ms and the slip measured), the fills, and the orders made outside QRP. */
 function Orders({ orders, trade }: { orders: FxOrders; trade: FxTrading }) {
   return <>
-    <h4>今日の注文</h4>
+    <h4>最近の注文（24時間）と、片付いていない注文</h4>
     {orders.plans.length === 0 ? <p className="muted">{t("fxw.plan.none")}</p> : <ul className="fx-order-plans">
       {orders.plans.map(p => <li key={p.plan_id}>
         <span>{t("fxw.plan.head", { at: jstText(p.at), pair: pairText(p.pair), action: actionText(p.action), by: p.by ? t("fxw.plan.by", { by: byText(p.by) }) : "", word: planWord(p) })}</span>
@@ -731,9 +851,9 @@ function CancelResting({ trade, pair, clientId }: { trade: FxTrading; pair: stri
     try {
       // The Service stops instead of cancelling when the limit filled before the press (its stop would go with it): say why.
       const run = await fxOrdersApi.send(plan.plan_id, Date.now());
-      setPlan(undefined); setNote(run.state === "STOPPED" ? t("fxw.cr.notCancelled", { why: stoppedWords(run) }) : t("fxw.cr.sent")); trade.refresh();
+      setPlan(undefined); setNote(run.state === "STOPPED" ? t(run.steps?.some(s => s.state === "CANCELLED") ? keyOf("fxw.cr.stopped") : keyOf("fxw.cr.notCancelled"), { why: stoppedWords(run) }) : t("fxw.cr.sent")); trade.refresh();
     }
-    catch (e) { setPlan(undefined); setNote(t("fxw.failed", { why: refusalText(e) })); }
+    catch (e) { setPlan(undefined); setNote(failedWords(e)); if (!refusedBeforeSending(e)) trade.refresh(); }
     finally { setSending(false); }
   };
   return <span className="fx-order-cancel">
@@ -823,7 +943,7 @@ function FxOrderTicket({ trade, intent, pair, pip, quote }: { trade: FxTrading; 
       else if (code === "FX_PLAN_EXPIRED" || code === "FX_PLAN_STALE") { setNote(code === "FX_PLAN_STALE" ? t("fxw.win.stale") : t("fxw.win.expired")); setAgain(n => n + 1); }
       else if (code === "FX_STAGE_LOWERED") { setNote(t("fxw.win.lowered")); setPlan(undefined); }
       else if (code === "FX_ORDER_REFUSED") { setRefused(((e as ApiError).details as { checks?: FxOrderCheck[] })?.checks ?? []); setPlan(undefined); }
-      else setNote(t("fxw.failed", { why: refusalText(e) }));
+      else { setNote(failedWords(e)); if (!refusedBeforeSending(e)) trade.refresh(); }
     } finally { setSending(false); }
   };
   const local = (intent.action === "open" || intent.action === "add") && !inputBad ? ticketOf({ side, size, boundPips, stopPips, takePips }, quote, pip) : undefined;

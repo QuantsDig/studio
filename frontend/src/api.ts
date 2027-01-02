@@ -2390,6 +2390,8 @@ export type FxOrderRun = {
   stopped: { code: string; message: string } | null; steps: FxOrderStep[];
   /** Words the Service adds to a plan that is over without being stopped: its close was refused after the stop and take-profit were taken off (state stays DONE). Absent or null: nothing to say. */
   notice?: string | null;
+  /** The plan stopped or ended with something nobody has looked at (an order of no known result, a filled one whose stop was not put on, a close refused after the stop was taken off): new orders an AI sends for its pair are refused (`FX_AI_HELD`) until the person says they have looked (`checked`). Absent: it holds nothing. */
+  holds_ai?: boolean;
   /** A mark the Service puts on a plan whose words hold a sentence the screen says in its own language: LEDGER_UNREAD = the ledger of orders could not be read (so it is not known whether the other stop-loss and take-profit orders are still on the position). Absent or null: no mark. */
   words_code?: string | null;
   /** The values in the sentence of `words_code` (a count, `{ count: 2 }`). */
@@ -2412,6 +2414,8 @@ export type FxOrders = {
   outside: { client_id: string | null; broker_order_id: string; kind: string; side: "BUY" | "SELL"; size: string; state: string; updated_at: number; origin?: FxOrigin; strategy?: { id: string; version: number } | null }[];
   fills: FxFill[]; as_of: number;
 };
+/** What `fxOrdersApi.plans` answers: nothing of the fills or of the orders made outside (they were not read). */
+export type FxPlansRead = { plans: FxOrderRun[]; ledger_only?: true; as_of: number };
 export type FxPosition = {
   position: string; pair: string; side: "BUY" | "SELL"; size: string; avg_price: string; opened_at: number;
   unrealized_pnl: string; unrealized_pips: string;
@@ -2453,12 +2457,20 @@ async function orderRequest<T>(method: string, path: string, body?: unknown, sig
 export const fxOrdersApi = {
   /** The order's plan (nothing is sent): its steps in words, the checks and the estimates, valid for a short while. */
   plan: (ask: FxOrderAsk, signal?: AbortSignal) => orderRequest<FxOrderPlan>("POST", "/api/fx/orders", { dry_run: true, ...ask }, signal),
+  /** The same for a tool of the screen (`by: "webmcp:<name>"`): a new order the Service holds back from an AI is refused here already (`FX_AI_HELD`). */
+  planBy: (ask: FxOrderAsk, by: string) => orderRequest<FxOrderPlan>("POST", "/api/fx/orders", { dry_run: true, ...ask, by }),
+  /** The person has looked at the broker's screen for one stopped plan (`holds_ai`): it holds an AI's new orders no more, until the Service is stopped (nothing is saved, nothing is sent to the broker). */
+  checked: (account: string, planId: string) => orderRequest<unknown>("POST", "/api/fx/orders/checked", { account, plan_id: planId, human_confirmed: true }),
   /** Sends a plan as it was shown, on the person's own press (nothing about the order is made again here). */
   send: (planId: string, pressedAt: number) => orderRequest<FxOrderRun>("POST", "/api/fx/orders", { plan_id: planId, human_confirmed: true, pressed_at: pressedAt }),
   /** Sends a plan by a tool of the screen in the press's place (`by: "webmcp:<name>"`, never with the person's confirmation): the Service takes it only for an account that lets AIs send. */
   sendBy: (planId: string, by: string, pressedAt: number) => orderRequest<FxOrderRun>("POST", "/api/fx/orders", { plan_id: planId, by, pressed_at: pressedAt }),
-  list: (account: string, day: string, signal?: AbortSignal) =>
-    orderRequest<FxOrders>("GET", `/api/fx/orders?account=${encodeURIComponent(account)}&day=${encodeURIComponent(day)}`, undefined, signal),
+  /** The orders of the last 24 hours, and those not over whenever they were pressed (no `day` is asked for: a stop must not leave the screen at midnight). */
+  list: (account: string, signal?: AbortSignal) =>
+    orderRequest<FxOrders>("GET", `/api/fx/orders?account=${encodeURIComponent(account)}`, undefined, signal),
+  /** The plans of `list` as the Service's own record has them now: the broker is not asked and no order waits for this read, so it can be read again and again. */
+  plans: (account: string, signal?: AbortSignal) =>
+    orderRequest<FxPlansRead>("GET", `/api/fx/orders?account=${encodeURIComponent(account)}&ledger_only=1`, undefined, signal),
   positions: (account: string, signal?: AbortSignal) =>
     orderRequest<FxPositions>("GET", `/api/fx/positions?account=${encodeURIComponent(account)}`, undefined, signal),
   /** `GET /api/fx/book` (live.md §7): every position of the account in one table, whoever opened it (from the ledgers; reads only). */
