@@ -10,7 +10,16 @@ import Modal from "./Modal";
  * sends no new order and does no check of closes and sent orders, so the screen says it over everything, as it says an unsettled entry.
  */
 export type LedgerKind = "manual" | "auto";
-export type LedgerFact = { account: string; name: string; kind: LedgerKind; state: "MISSING" | "UNREADABLE"; since: number | null; checkedAt: number; months: string[] };
+export type LedgerFact = { account: string; name: string; kind: LedgerKind; state: "MISSING" | "UNREADABLE"; since: number | null; checkedAt: number; months: string[]; damaged?: DamagedLine };
+/** A line of a ledger file that is damaged: the file's name and the line (null: the Service could not tell which). */
+export type DamagedLine = { month: string; line: number | null };
+/** The damaged line an answer names (`damaged` of an UNREADABLE ledger, or `words_values` of a refusal with `words_code` LEDGER_DAMAGED); undefined when it does not name a file. */
+export function damagedOf(v: unknown): DamagedLine | undefined {
+  if (!v || typeof v !== "object") return undefined;
+  const { month, line } = v as { month?: unknown; line?: unknown };
+  if (typeof month !== "string" || month === "") return undefined;
+  return { month, line: typeof line === "number" && Number.isInteger(line) && line >= 1 ? line : null };
+}
 
 const EVERY_MS = 20_000, PROVIDER = "gmo-fx";
 
@@ -29,7 +38,7 @@ export function ledgerFactsOf(name: string, answer: FxLedgers, checkedAt: number
   const out: LedgerFact[] = [];
   for (const kind of ["manual", "auto"] as const) {
     const l = answer.ledgers?.[kind];
-    if (l && (l.state === "MISSING" || l.state === "UNREADABLE")) out.push({ account: answer.account, name, kind, state: l.state, since: typeof l.since === "number" ? l.since : null, checkedAt, months: Array.isArray(l.missing_months) ? l.missing_months.filter(m => typeof m === "string") : [] });
+    if (l && (l.state === "MISSING" || l.state === "UNREADABLE")) out.push({ account: answer.account, name, kind, state: l.state, since: typeof l.since === "number" ? l.since : null, checkedAt, months: Array.isArray(l.missing_months) ? l.missing_months.filter(m => typeof m === "string") : [], ...(l.state === "UNREADABLE" && damagedOf(l.damaged) ? { damaged: damagedOf(l.damaged) } : {}) });
   }
   return out;
 }
@@ -140,10 +149,23 @@ export function useHeldOutside(trade: { read: boolean; account?: string; positio
   }, [trade.account, trade.positions, trade.positionsOf, trade.stale, trade.refusal, trade.unavailable, by, late]);
 }
 
+/** What is said of a damaged line: where it is, that waiting does not mend it, and what to do (the band names the account and the kind of ledger; a refusal of a press does not). */
+export const damagedText = (d: DamagedLine, of?: { account: string; kind: string; ledger: LedgerKind }): string => {
+  const head = of ? (d.line === null ? t("fxl.damaged.bandUnknown", { ...of, month: d.month }) : t("fxl.damaged.band", { ...of, month: d.month, line: String(d.line) }))
+    : d.line === null ? t("fxl.damaged.refusedUnknown", { month: d.month }) : t("fxl.damaged.refused", { month: d.month, line: String(d.line) });
+  // Where the file is: under the data location, in the folder of the account (the kind of ledger is said when it is known).
+  const where = of ? t("fxl.damaged.where", { folder: of.ledger }) : t("fxl.damaged.whereEither");
+  return head + where + t("fxl.damaged.tail");
+};
 /** The refusal of an order press, in the language of the screen when it is the ledger's (503 FX_LEDGER_MISSING, FX_LEDGER_UNREADABLE); else the Service's words. */
 export function refusalText(e: unknown): string {
   if (e instanceof ApiError && e.code === "FX_LEDGER_MISSING") return t("fxl.refused.missing");
-  if (e instanceof ApiError && e.code === "FX_LEDGER_UNREADABLE") return t("fxl.refused.unreadable");
+  if (e instanceof ApiError && e.code === "FX_LEDGER_UNREADABLE") {
+    // A line of a month's file that is damaged (waiting does not mend it): said with the file and the line. A code not known, or no file named, is the waiting sentence as before.
+    const body = (e.details as { error?: { words_code?: string; words_values?: unknown } } | undefined)?.error;
+    const damaged = body?.words_code === "LEDGER_DAMAGED" ? damagedOf(body.words_values) : undefined;
+    return damaged ? damagedText(damaged) : t("fxl.refused.unreadable");
+  }
   // A stop-loss or take-profit not put on (the broker has a closing order the record does not know, or its orders could not be read): the Service's words in full, in English where the screen has them; the code beside them stays in Japanese only.
   if (e instanceof ApiError && (e.code === "FX_GUARD_AT_BROKER" || e.code === "FX_ORDERS_UNREAD")) {
     const body = (e.details as { error?: { message?: string; words_code?: string; words_values?: unknown } } | undefined)?.error;
@@ -240,8 +262,8 @@ export function LedgerBand({ facts, refresh, marked }: { facts: LedgerFact[]; re
     setBusy(false);
   };
   return <>
-    {facts.map(f => <div key={`${f.account}\n${f.kind}`} className="fx-unsettled-band" role={f.state === "MISSING" ? "alert" : "status"} data-ledger={f.state} data-kind={f.kind}>
-      <p>{f.state === "MISSING" ? t("fxl.band.missing", { account: f.name, kind: kindText(f.kind) }) : t("fxl.band.unreadable", { account: f.name, kind: kindText(f.kind) })}</p>
+    {facts.map(f => <div key={`${f.account}\n${f.kind}`} className="fx-unsettled-band" role={f.state === "MISSING" || f.damaged ? "alert" : "status"} data-ledger={f.state} data-kind={f.kind} data-damaged={f.damaged ? "true" : undefined}>
+      <p>{f.state === "MISSING" ? t("fxl.band.missing", { account: f.name, kind: kindText(f.kind) }) : f.damaged ? damagedText(f.damaged, { account: f.name, kind: kindText(f.kind), ledger: f.kind }) : t("fxl.band.unreadable", { account: f.name, kind: kindText(f.kind) })}</p>
       {f.state === "MISSING" && f.months.length > 0 && <p>{t("fxl.months", { months: f.months.join(", ") })}</p>}
       <p>{f.since !== null ? t("fxl.since", { time: jstText(f.since) }) : t("fxl.checked", { time: jstText(f.checkedAt) })}</p>
       {f.state === "MISSING" && <button type="button" className="secondary" onClick={e => open(f, e.currentTarget)}>{t("fxl.restart")}</button>}

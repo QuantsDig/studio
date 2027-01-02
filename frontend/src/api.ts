@@ -2246,7 +2246,11 @@ export function forgetPairs() { pairsRead = undefined; }
 
 /** The ledgers of FX orders of one QRP account (GET /api/fx/ledger): `manual` the orders pressed on the screen, `auto` the automatic ones. */
 export type FxLedgerState = "OK" | "NEW" | "MISSING" | "UNREADABLE";
-export type FxLedgerOf = { state: FxLedgerState; since?: number | null; /** The months of the ledger that are gone (MISSING), e.g. ["2026-12"]. */ missing_months?: string[] };
+export type FxLedgerOf = {
+  state: FxLedgerState; since?: number | null; /** The months of the ledger that are gone (MISSING), e.g. ["2026-12"]. */ missing_months?: string[];
+  /** UNREADABLE because a line of a month's file is damaged (waiting does not mend it): the file (e.g. "2027-01.ndjson") and the line (1-based; null when it cannot be told). Absent for any other way of being unreadable. */
+  damaged?: { month?: string; line?: number | null };
+};
 export type FxLedgers = { account: string; ledgers: { manual?: FxLedgerOf; auto?: FxLedgerOf } };
 /** What the broker holds when a ledger is made again (a count: the answer's number, or the length of a list it gives). */
 export type FxBrokerHolds = { positions: number; orders: number; pairs: string[]; ids: string[]; readyInMs: number | null; /** Filled IFD / IFDOCO whose stop-loss or take-profit leg waits at the broker (not among `orders`, and not sent back with the accepted counts). Absent from an older Service. */ guards?: number };
