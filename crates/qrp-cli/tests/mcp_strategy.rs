@@ -202,6 +202,12 @@ const CODES: [&str; 6] = ["72030", "67580", "99840", "83060", "94320", "40630"];
 /// Weekday sessions of 2024-01-01..=2024-03-29; six instruments priced and classified every
 /// session, with closes that rise and fall by several percent (as tests/strategy_api.rs).
 fn ingest(data_root: &std::path::Path) -> Vec<Date> {
+    ingest_with(data_root, |_, _, close| close)
+}
+
+/// [`ingest`] with the close of session `k` of instrument `i` made by `shape` from the
+/// close the plain Data Plane has.
+fn ingest_with(data_root: &std::path::Path, shape: impl Fn(usize, usize, f64) -> f64) -> Vec<Date> {
     let mut calendar = Vec::new();
     let mut d = Date::parse("2024-01-01").unwrap();
     while d <= Date::parse("2024-03-29").unwrap() {
@@ -217,7 +223,11 @@ fn ingest(data_root: &std::path::Path) -> Vec<Date> {
     let mut master = Vec::new();
     for (k, session) in sessions.iter().enumerate() {
         for (i, code) in CODES.iter().enumerate() {
-            let close = 1000.0 + (i * 100) as f64 + ((k * 7 + i * 3) % 11) as f64 * 10.0;
+            let close = shape(
+                k,
+                i,
+                1000.0 + (i * 100) as f64 + ((k * 7 + i * 3) % 11) as f64 * 10.0,
+            );
             let open = close - 5.0;
             bars.push(json!({"Date": session.to_string(), "Code": code, "O": open,
                              "H": close, "L": open, "C": close, "Vo": 1000.0, "AdjFactor": 1.0}));
@@ -3130,4 +3140,313 @@ fn every_example_runs_on_the_short_synthetic_data_or_says_what_is_short() {
         refused.push(format!("{name}: {text}"));
     }
     assert!(refused.is_empty(), "{}", refused.join("\n"));
+}
+
+// --- Decimals read back from what was stored (studio #128) -----------------------------
+//
+// A number the Service writes is the shortest text of an `f64`. `serde_json`'s default reader
+// reads a decimal of 16–17 digits to within one unit of the last place, so some come back one
+// bit apart unless its `float_roundtrip` feature is on (the feature is off in this build: see
+// `src/exact_json.rs`). A portfolio with `compare` and an `account` are made from the records
+// of a Preview read back from files, so their numbers (and the digest of the result) are those
+// of that reader. These tests fix how it is today: nothing in them changes a reader, a stored
+// form or an expected value. They are meant to fail, in the tests that name "default reader",
+// when the reader is changed (the failure is then the news: see the record in the PR).
+
+/// Numbers of decimal form in one line of JSON text, as text.
+fn decimal_tokens(line: &str) -> Vec<&str> {
+    let bytes = line.as_bytes();
+    let (mut tokens, mut at, mut in_string) = (Vec::new(), 0, false);
+    while at < bytes.len() {
+        match bytes[at] {
+            b'\\' if in_string => at += 1,
+            b'"' => in_string = !in_string,
+            b'-' | b'0'..=b'9' if !in_string => {
+                let start = at;
+                while at + 1 < bytes.len()
+                    && matches!(
+                        bytes[at + 1],
+                        b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-'
+                    )
+                {
+                    at += 1;
+                }
+                let token = &line[start..=at];
+                if token.contains(['.', 'e', 'E']) {
+                    tokens.push(token);
+                }
+            }
+            _ => {}
+        }
+        at += 1;
+    }
+    tokens
+}
+
+/// `(numbers of decimal form, those the default reader reads to another value than the
+/// nearest `f64` of their text)` in each record file of a Preview area.
+fn misread_by_file(area: &std::path::Path) -> std::collections::BTreeMap<String, (usize, usize)> {
+    let mut found = std::collections::BTreeMap::new();
+    for entry in fs::read_dir(area).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        if !name.ends_with(".ndjson") {
+            continue;
+        }
+        let (mut all, mut apart) = (0, 0);
+        for line in fs::read_to_string(&path).unwrap().lines() {
+            for token in decimal_tokens(line) {
+                let read: f64 = serde_json::from_str(token).unwrap();
+                let nearest: f64 = token.parse().unwrap();
+                all += 1;
+                apart += usize::from(read.to_bits() != nearest.to_bits());
+            }
+        }
+        found.insert(name, (all, apart));
+    }
+    found
+}
+
+/// The Preview of the Strategy of these tests over the synthetic Data Plane, its area kept in
+/// `area`: the records a portfolio and an account read back.
+fn preview_area(data_root: &std::path::Path, sessions: &[Date], area: &std::path::Path) {
+    use qrp_dsl::{ParamValue, Settings};
+    use qrp_engine::{Costs, Decimal};
+    use qrp_strategy::{Definition, PreviewRequest, Threshold};
+    let view = DataPlane::new(data_root).open_view().unwrap();
+    qrp_strategy::preview(
+        &view,
+        &Definition {
+            chart_reads: Vec::new(),
+            exit_held: None,
+            selection: None,
+            exit_signal: None,
+            exit_threshold: None,
+            declarations: DECLARATIONS.replace("$th:0.4\n", ""),
+            filter: None,
+            entry: ENTRY.into(),
+            exit: EXIT.into(),
+            exit1: None,
+            entry_threshold: Threshold::Value(0.4),
+            exit1_ratio: None,
+            exit_more_ratios: Vec::new(),
+        },
+        &[("p", ParamValue::Int(14))],
+        &PreviewRequest {
+            holding: Default::default(),
+            from: sessions[10],
+            to: sessions[sessions.len() - 1],
+            initial_cash: Decimal::from(1_000_000),
+            costs: Costs {
+                commission_rate: 0.001,
+                slippage_bps: 5.0,
+                withholding_tax: false,
+            },
+            settings: Settings {
+                target_gross_budget_jpy: 1_000_000,
+                minimum_purchasable_lots: 1,
+            },
+            sizing: qrp_strategy::providers::TACHIBANA,
+            provider: qrp_strategy::providers::Provider::Rate,
+            record_volume: false,
+        },
+        area,
+        |_| std::ops::ControlFlow::Continue(()),
+    )
+    .unwrap();
+}
+
+/// Closes that are long decimals (a factor of 1 + n/997 on the whole-yen closes), as an
+/// adjusted price is, so that the equity and the holdings of a Preview are long decimals too.
+fn long_close(k: usize, i: usize, close: f64) -> f64 {
+    close * (1.0 + ((k * 13 + i * 5) % 17) as f64 / 997.0)
+}
+
+/// A text of 17 digits that the default reader reads one bit apart (as `962616.9236606464`), and
+/// a short one it reads exactly.
+const READ_APART: &str = "962616.9236606465";
+const READ_SAME: &str = "1015.5";
+
+/// The same text is read to another value by the default reader than by the nearest-`f64`
+/// rule, and a result made from the two has another digest (`qrp_qql::digest` hashes the text
+/// of the result); a short decimal is read the same by both.
+#[test]
+fn the_default_reader_reads_some_long_decimals_one_bit_apart_and_the_digest_follows() {
+    let read = |text: &str| -> f64 { serde_json::from_str(text).unwrap() };
+    let nearest = |text: &str| -> f64 { text.parse().unwrap() };
+    assert_eq!(
+        read(READ_SAME).to_bits(),
+        nearest(READ_SAME).to_bits(),
+        "a short decimal is read the same"
+    );
+    assert_ne!(
+        read(READ_APART).to_bits(),
+        nearest(READ_APART).to_bits(),
+        "float_roundtrip is on in this build?"
+    );
+    // The text the nearest value writes is the text that was read; the other value writes its own.
+    assert_eq!(format!("{}", nearest(READ_APART)), READ_APART);
+    assert_ne!(format!("{}", read(READ_APART)), READ_APART);
+    let digest = |value: f64| qrp_qql::digest(&json!({"final_equity": value}));
+    assert_ne!(digest(read(READ_APART)), digest(nearest(READ_APART)));
+    assert_eq!(digest(read(READ_SAME)), digest(nearest(READ_SAME)));
+    // How many: of the first 200,000 numbers of a fixed sequence written as their shortest
+    // text, those of 16 or more characters that the default reader reads apart (for the record).
+    let (mut long, mut apart) = (0usize, 0usize);
+    let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+    for _ in 0..200_000 {
+        x = x
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let text = format!("{}", (x >> 11) as f64 / (1u64 << 53) as f64 * 1.0e6);
+        if text.len() >= 16 {
+            long += 1;
+            apart += usize::from(read(&text).to_bits() != nearest(&text).to_bits());
+        }
+    }
+    eprintln!(
+        "stored-decimals: of {long} texts of 16+ characters, read apart by the default reader: {apart}"
+    );
+    assert!(apart > 0);
+}
+
+/// The record files of a Preview hold decimals of 16–17 digits (equity, prices with costs) and
+/// the default reader reads some of them one bit apart; the files with short decimals only
+/// (fills of whole-yen prices, orders) are read exactly. The counts are printed for the record.
+#[test]
+fn the_records_of_a_preview_have_numbers_the_default_reader_reads_one_bit_apart() {
+    let plain = {
+        let env = Env::install();
+        let data_root = env.home().join("data");
+        let sessions = ingest(&data_root);
+        let area = tempfile::tempdir().unwrap();
+        preview_area(&data_root, &sessions, area.path());
+        misread_by_file(area.path())
+    };
+    let long = {
+        let env = Env::install();
+        let data_root = env.home().join("data");
+        let sessions = ingest_with(&data_root, long_close);
+        let area = tempfile::tempdir().unwrap();
+        preview_area(&data_root, &sessions, area.path());
+        misread_by_file(area.path())
+    };
+    eprintln!(
+        "stored-decimals: (decimals, read one bit apart) per file, whole-yen closes: {plain:?}"
+    );
+    eprintln!(
+        "stored-decimals: (decimals, read one bit apart) per file, long-decimal closes: {long:?}"
+    );
+    let total = |counts: &std::collections::BTreeMap<String, (usize, usize)>| -> usize {
+        counts.values().map(|(_, apart)| apart).sum()
+    };
+    assert!(total(&plain) > 0, "{plain:?}");
+    assert!(total(&long) > 0, "{long:?}");
+}
+
+/// Runs `compare` (a portfolio of two runs) and an `account` of two operations over the Data
+/// Plane whose closes `shape` makes, keeps them in the history, runs both again from their
+/// history lines (the results are no longer at hand) and checks what the page reads: the same
+/// as the history. Gives the digests of the two runs.
+fn run_again_from_history(shape: fn(usize, usize, f64) -> f64) -> Vec<(&'static str, String)> {
+    let env = Env::install();
+    let sessions = ingest_with(&env.home().join("data"), shape);
+    let mut mcp = Mcp::spawn(&env);
+    mcp.request(
+        "initialize",
+        json!({"protocolVersion": "2025-06-18", "capabilities": {},
+               "clientInfo": {"name": "test", "version": "0"}}),
+    );
+    let started = mcp.call("start", json!({}));
+    assert_eq!(started["isError"], false, "{started}");
+    let portfolio = |vary: bool| {
+        let mut query = json!({
+            "kind": "portfolio",
+            "strategy": {"definition": definition()},
+            "parameters": {"p": 14, "th": 0.4},
+            "period": {"from": sessions[10].to_string(), "to": sessions[sessions.len() - 1].to_string()},
+            "windows": {"sessions": 20, "step_sessions": 10},
+            "initial_cash": 1000000,
+            "settings": {"target_gross_budget_jpy": 1000000, "minimum_purchasable_lots": 1},
+            "commission_rate": 0.001,
+            "slippage_bps": 5,
+            "select": ["*"],
+        });
+        if vary {
+            query["compare"] = json!(true);
+            query["vary"] = json!([{"name": "cash", "patches": {
+                "a": {"initial_cash": 1000000},
+                "b": {"initial_cash": 300000},
+            }}]);
+        }
+        query
+    };
+    let one = |name: &str, priority: u32| {
+        let mut sub = portfolio(false);
+        let map = sub.as_object_mut().unwrap();
+        for key in ["windows", "select"] {
+            map.remove(key);
+        }
+        json!({"name": name, "priority": priority, "portfolio": sub})
+    };
+    let compared = mcp.ok("qql_run", json!({"query": portfolio(true)}));
+    let account = mcp.ok(
+        "qql_run",
+        json!({"query": {
+            "kind": "account", "cash": 2000000, "share": "fixed",
+            "operations": [one("first", 1), one("second", 2)],
+        }}),
+    );
+    assert_eq!(account["kind"], "account", "{account}");
+    assert!(compared["compare"].is_array(), "compare missing");
+    // Newer runs push both out of the few kept in memory.
+    for from in 11..=22 {
+        let query = json!({
+            "kind": "search",
+            "period": {"from": sessions[from].to_string(), "to": sessions[sessions.len() - 1].to_string()},
+            "let": {"r5": "pct_change(s.adj_close, 5)"},
+            "measure": {"xr": "fwd_excess(3)"},
+            "group_by": ["bucket(r5, 2)"],
+            "agg": {"n": "count()", "q": "daily_mean(xr)"},
+        });
+        env.ok("POST", "/api/qql/run", json!({"query": query}));
+    }
+    let mut digests = Vec::new();
+    for (name, first) in [("compare", &compared), ("account", &account)] {
+        digests.push((name, first["result_digest"].as_str().unwrap().to_owned()));
+        let run = first["run_id"].as_str().unwrap();
+        let again = env.ok("GET", &format!("/api/qql/runs/{run}"), Value::Null);
+        assert_eq!(again["same_as_history"], true, "{name}: {again}");
+        assert_eq!(again["result_digest"], first["result_digest"], "{name}");
+        assert_eq!(
+            again["history"]["result_digest"], first["result_digest"],
+            "{name}"
+        );
+    }
+    // What the two read back is the same again, to the last digit the answers carry.
+    let again = env.ok(
+        "GET",
+        &format!("/api/qql/runs/{}", compared["run_id"].as_str().unwrap()),
+        Value::Null,
+    );
+    assert_eq!(again["result"]["compare"], compared["compare"]);
+    let again = env.ok(
+        "GET",
+        &format!("/api/qql/runs/{}", account["run_id"].as_str().unwrap()),
+        Value::Null,
+    );
+    assert_eq!(again["result"]["operations"], account["operations"]);
+    digests
+}
+
+/// A compare and an account run again from the history are the same as the history, over closes
+/// of whole yen (every number read back is exact) and over closes of long decimals (some are not).
+/// The digests are printed for the record; the same two runs give other digests in a build with
+/// `float_roundtrip` (see the record of the PR).
+#[test]
+fn a_compare_and_an_account_run_again_from_the_history_are_the_same_as_history() {
+    let plain = run_again_from_history(|_, _, close| close);
+    let long = run_again_from_history(long_close);
+    eprintln!("stored-decimals: digests, whole-yen closes: {plain:?}");
+    eprintln!("stored-decimals: digests, long-decimal closes: {long:?}");
 }
