@@ -2124,7 +2124,7 @@ pub(crate) const PART_OVER_AUTO_TEXT: &str = "規則の一部決済の数量が�
 /// Told once when a ledger of orders has not been readable for [`super::LEDGER_UNREAD_TELLS_MS`] (manual or for signals): what
 /// is decided from it, new orders and the looks at plans, is stopped meanwhile.
 pub(crate) const LEDGER_DAMAGED_SUBJECT: &str = "QuantsDig 為替の注文の記録に壊れた行があります";
-pub(crate) const LEDGER_DAMAGED_TEXT: &str = "為替の注文の記録に、壊れた行があります。待っても直りません。新しい注文も、決済や送った注文の見回りも止めています。止めている間、QuantsDig は、取引先に置いた損切り・利確の注文を取り消しも付け直しもしません。損切りの無い建玉があるかもしれないので、取引先の画面で、建玉と注文を確かめてください。どの月のファイルの何行目かは、QuantsDig の為替の画面に出ています。再開するには、その月のファイルを別の場所へ移し、画面から記録を作り直します。作り直すと、その月の注文は QuantsDig の管理から外れ、全自動が新しく注文を出すことがあります。作り直す前に、取引先の建玉と注文を確かめてください。";
+pub(crate) const LEDGER_DAMAGED_TEXT: &str = "為替の注文の記録に、壊れた行があります。待っても直りません。新しい注文も、決済も、送った注文の見回りも止めています。止めている間、QuantsDig は、取引先に置いた損切り・利確の注文を取り消しも付け直しもしません。損切りの無い建玉があるかもしれないので、取引先の画面で、建玉と注文を確かめてください。どの月のファイルの何行目かは、QuantsDig の為替の画面に出ています。月のファイルは、データの場所の下の fx/manual/ か fx/auto/ の、口座のフォルダの中にあります。再開するには、その月のファイルを別の場所へ移し、画面から記録を作り直します。作り直すと、その月の注文は QuantsDig の管理から外れ、全自動が新しく注文を出すことがあります。作り直す前に、取引先の建玉と注文を確かめてください。";
 pub(crate) const LEDGER_UNREAD_SUBJECT: &str = "QuantsDig 為替の注文の記録を読めていません";
 pub(crate) const LEDGER_UNREAD_TEXT: &str = "為替の注文の記録を、しばらく読めていません。読めるまで、新しい注文も、決済も、送った注文の見回りも止めています。読めない間、QuantsDig は、取引先に置いた損切り・利確の注文を取り消しも付け直しもしません。損切りの無い建玉があるかもしれないので、取引先の画面で、建玉と注文を確かめてください。";
 pub(crate) const LEDGER_MISSING_SUBJECT: &str = "QuantsDig 為替の注文の記録が見つかりません";

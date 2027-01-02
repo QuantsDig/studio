@@ -916,6 +916,7 @@ fn read_whole(months: &[PathBuf]) -> std::io::Result<(Vec<Value>, Cut)> {
     if cut.inside && !Refs::default().take(&lines) {
         return Err(std::io::Error::other(Damaged::Orphan {
             month: cut.month.clone().unwrap_or_default(),
+            kind: kind_of(months.first().map_or(Path::new(""), PathBuf::as_path)),
         }));
     }
     Ok((lines, cut))
@@ -940,6 +941,16 @@ impl Cut {
     }
 }
 
+/// Whose ledger a file or a folder of it is: `auto` when `fx/auto/` is in its path, else `manual`.
+fn kind_of(path: &Path) -> &'static str {
+    let parts: Vec<_> = path.components().map(|c| c.as_os_str()).collect();
+    if parts.windows(2).any(|w| w[0] == "fx" && w[1] == "auto") {
+        "auto"
+    } else {
+        "manual"
+    }
+}
+
 /// The name of a month's file.
 fn file_name_of(month: &Path) -> String {
     month
@@ -954,18 +965,23 @@ fn file_name_of(month: &Path) -> String {
 #[derive(Debug)]
 enum Damaged {
     /// A line that is not JSON and not a cut one. `line`: its number in the file, when the lines read are the file's from its start.
-    Line { month: String, line: Option<usize> },
+    Line {
+        month: String,
+        line: Option<usize>,
+        /// `manual` or `auto`: whose ledger (its files are under `fx/<kind>/`).
+        kind: &'static str,
+    },
     /// A line cut off in the middle of the ledger (which a damaged line is taken for: the end of a line changed) and lines that
     /// refer to what it may have been: a plan or a signal there is no line of.
-    Orphan { month: String },
+    Orphan { month: String, kind: &'static str },
 }
 
 impl Damaged {
     /// The file and the line (when it is said) the ledger is damaged at.
-    fn place(&self) -> (&str, Option<usize>) {
+    fn place(&self) -> (&str, Option<usize>, &'static str) {
         match self {
-            Damaged::Line { month, line } => (month, *line),
-            Damaged::Orphan { month } => (month, None),
+            Damaged::Line { month, line, kind } => (month, *line, kind),
+            Damaged::Orphan { month, kind } => (month, None, kind),
         }
     }
 }
@@ -973,19 +989,19 @@ impl Damaged {
 impl std::fmt::Display for Damaged {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Damaged::Line { month, line } => {
+            Damaged::Line { month, line, kind } => {
                 match line {
                     Some(line) => write!(f, "{month} の {line} 行目が壊れています")?,
                     None => write!(f, "{month} に、後から足された壊れた行があります")?,
                 }
                 write!(
                     f,
-                    "（書き途中で止まった行ではありません）。その月のファイルを別の場所へ移すと「見つからない」状態になり、作り直して再開できます"
+                    "（書き途中で止まった行ではありません）。そのファイルは、データの場所の下の fx/{kind}/ の、口座のフォルダの中にあります。その月のファイルを別の場所へ移すと「見つからない」状態になり、作り直して再開できます"
                 )
             }
-            Damaged::Orphan { month } => write!(
+            Damaged::Orphan { month, kind } => write!(
                 f,
-                "{month} に、書き途中で止まったように見える行が途中にあり、その行にあったはずの計画や合図を指す行が残っています（行の終わりが壊れた形かもしれません）。その月のファイルを別の場所へ移すと「見つからない」状態になり、作り直して再開できます"
+                "{month} に、書き途中で止まったように見える行が途中にあり、その行にあったはずの計画や合図を指す行が残っています（行の終わりが壊れた形かもしれません）。そのファイルは、データの場所の下の fx/{kind}/ の、口座のフォルダの中にあります。その月のファイルを別の場所へ移すと「見つからない」状態になり、作り直して再開できます"
             ),
         }
     }
@@ -1026,6 +1042,7 @@ fn parsed(bytes: &[u8], month: &Path, from_start: bool) -> std::io::Result<(Vec<
         std::io::Error::other(Damaged::Line {
             month: file_name_of(month),
             line: from_start.then_some(at + 1),
+            kind: kind_of(month),
         })
     };
     for (at, raw) in bytes.split(|&b| b == b'\n').enumerate() {
@@ -1272,6 +1289,7 @@ impl Keep {
             if !refs.take(&added) {
                 return Err(std::io::Error::other(Damaged::Orphan {
                     month: cut.month.clone().unwrap_or_default(),
+                    kind: kind_of(dir),
                 }));
             }
             kept.refs = Some(refs);
@@ -1353,10 +1371,13 @@ struct Unreadable {
 static UNREAD_LOOKS: Mutex<BTreeMap<String, Unreadable>> = Mutex::new(BTreeMap::new());
 
 /// The ledgers (by their folders) the looks found damaged, and where: the file's name and the line.
-static DAMAGED: Mutex<BTreeMap<PathBuf, (String, Option<usize>)>> = Mutex::new(BTreeMap::new());
+/// Where a ledger is damaged: the file's name, the line, and whose ledger (`manual` or `auto`).
+type DamagedAt = (String, Option<usize>, String);
+
+static DAMAGED: Mutex<BTreeMap<PathBuf, DamagedAt>> = Mutex::new(BTreeMap::new());
 
 /// Where the answer says the ledger is damaged (`words_values`), when it does.
-fn damaged_in(response: &Response) -> Option<(String, Option<usize>)> {
+fn damaged_in(response: &Response) -> Option<DamagedAt> {
     let body: Value = serde_json::from_slice(&response.body).ok()?;
     let error = &body["error"];
     (error["words_code"] == "LEDGER_DAMAGED").then(|| {
@@ -1368,6 +1389,10 @@ fn damaged_in(response: &Response) -> Option<(String, Option<usize>)> {
             error["words_values"]["line"]
                 .as_u64()
                 .and_then(|line| usize::try_from(line).ok()),
+            error["words_values"]["kind"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
         )
     })
 }
@@ -1509,14 +1534,14 @@ pub(crate) fn unread(error: std::io::Error) -> Response {
         .get_ref()
         .and_then(|inner| inner.downcast_ref::<Damaged>())
     {
-        let (month, line) = damaged.place();
+        let (month, line, kind) = damaged.place();
         return Response::json(
             503,
             &json!({"error": {
                 "code": "FX_LEDGER_UNREADABLE",
-                "message": format!("為替の注文の記録に壊れた行があり、読めません。待っても直りません。新しい注文も、決済や送った注文の見回りも止めています: {error}。作り直す前に、取引先の画面で建玉と注文を確かめてください（作り直すと、全自動が新しく注文を出すことがあります）"),
+                "message": format!("為替の注文の記録に壊れた行があり、読めません。待っても直りません。新しい注文も、決済も、送った注文の見回りも止めています: {error}。作り直す前に、取引先の画面で建玉と注文を確かめてください（作り直すと、全自動が新しく注文を出すことがあります）"),
                 "words_code": "LEDGER_DAMAGED",
-                "words_values": {"month": month, "line": line},
+                "words_values": {"month": month, "line": line, "kind": kind},
             }}),
         );
     }
@@ -5059,9 +5084,9 @@ fn ledger_states(data_root: &Path, account: &BoundAccount) -> Response {
         }
         // A damaged line: which file and which line (waiting does not mend it).
         if state == "UNREADABLE"
-            && let Some((month, line)) = lock(&DAMAGED).get(&ledger.dir)
+            && let Some((month, line, kind)) = lock(&DAMAGED).get(&ledger.dir)
         {
-            answer["damaged"] = json!({"month": month, "line": line});
+            answer["damaged"] = json!({"month": month, "line": line, "kind": kind});
         }
         answer
     };
