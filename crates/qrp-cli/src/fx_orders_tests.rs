@@ -4324,6 +4324,50 @@ mod unread {
         );
     }
 
+    /// A line is read as any JSON value is (`serde_json::from_slice`): the same value, the same refusals; and it says whether it is a
+    /// plan with no steps: the last `kind` and the last `steps` written decide it, as the object that is made has them.
+    #[test]
+    fn a_line_is_read_as_json_and_a_plan_with_no_steps_is_told() {
+        let texts: [&str; 24] = [
+            r#"{"kind":"plan","plan_id":"p","steps":[{"n":1}]}"#,
+            r#"{"kind":"plan","plan_id":"p"}"#,
+            r#"{"kind":"plan","plan_id":"p","steps":[]}"#,
+            r#"{"kind":"plan","plan_id":"p","steps":{}}"#,
+            r#"{"kind":"plan","plan_id":"p","steps":null}"#,
+            r#"{"kind":"plan","plan_id":"p","steps":[{"n":1}],"steps":[]}"#,
+            r#"{"kind":"plan","plan_id":"p","steps":[],"steps":[{"n":1}]}"#,
+            r#"{"kind":"step","kind":"plan","plan_id":"p"}"#,
+            r#"{"kind":"plan","kind":"step","plan_id":"p"}"#,
+            r#"{"kind":"step","plan_id":"p","n":1,"set":{"state":"SENT"}}"#,
+            r#"{"kind":"planned","steps":[]}"#,
+            r#"{"kind":["plan"]}"#,
+            r#"{"plan_id":"p"}"#,
+            r#"{}"#,
+            r#"  {"kind":"plan","steps":[{"n":1}]}  "#,
+            r#"{"at":1.5e3,"big":18446744073709551615,"neg":-1,"s":"a\u00e9\n","nested":{"a":[1,{"b":null}]}}"#,
+            r#"[1,2]"#,
+            r#"5"#,
+            r#""plan""#,
+            r#"{"kind":"plan","steps":[{"n":1}]} x"#,
+            r#"{"kind":"plan","steps":[{"n":1}]"#,
+            r#"{"kind":"plan","steps":[{"n":1}],}"#,
+            r#"{"kind":"plan" "steps":[]}"#,
+            "",
+        ];
+        for text in texts {
+            let expected = serde_json::from_slice::<Value>(text.as_bytes());
+            let read = read_line(text.as_bytes());
+            assert_eq!(read.is_ok(), expected.is_ok(), "{text}");
+            let (Ok((line, plan_without_steps)), Ok(expected)) = (read, expected) else {
+                continue;
+            };
+            assert_eq!(line, expected, "{text}");
+            let wanted = expected["kind"] == "plan"
+                && expected["steps"].as_array().is_none_or(Vec::is_empty);
+            assert_eq!(plan_without_steps, wanted, "{text}");
+        }
+    }
+
     /// The words say whose ledger a file is of (`fx/manual/` or `fx/auto/`), from its path, and never the account.
     #[test]
     fn the_kind_of_a_ledger_is_said_from_its_place() {
