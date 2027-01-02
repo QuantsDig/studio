@@ -4098,12 +4098,25 @@ mod unread {
         assert_eq!(error["code"], "FX_LEDGER_UNREADABLE");
         assert_eq!(error["words_code"], "LEDGER_DAMAGED");
         assert_eq!(error["words_values"]["line"], 1);
+        assert_eq!(error["words_values"]["kind"], "manual");
         assert_eq!(
             error["words_values"]["month"],
             month.file_name().unwrap().to_str().unwrap()
         );
         let message = error["message"].as_str().unwrap();
         assert!(message.contains("待っても直りません"), "{message}");
+        assert!(
+            message.contains("データの場所の下の fx/manual/ の、口座のフォルダの中"),
+            "{message}"
+        );
+        assert!(
+            message.contains("新しい注文も、決済も、送った注文の見回りも止めています"),
+            "{message}"
+        );
+        assert!(
+            !message.contains(&desk.account.account_id),
+            "no account in the words: {message}"
+        );
         assert!(
             message.contains("取引先の画面で建玉と注文を確かめてください"),
             "{message}"
@@ -4137,6 +4150,7 @@ mod unread {
             serde_json::from_slice::<Value>(&ledger_states(desk.dir.path(), &desk.account).body)
                 .unwrap();
         assert_eq!(states["ledgers"]["manual"]["damaged"]["line"], 1);
+        assert_eq!(states["ledgers"]["manual"]["damaged"]["kind"], "manual");
         assert!(
             states["ledgers"]["manual"]["damaged"]["month"]
                 .as_str()
@@ -4150,6 +4164,12 @@ mod unread {
         assert_eq!(told_now.len(), 1, "{told_now:?}");
         assert_eq!(told_now[0].0, super::super::auto::LEDGER_DAMAGED_SUBJECT);
         assert!(told_now[0].1.contains("待っても直りません"));
+        assert!(
+            told_now[0]
+                .1
+                .contains("fx/manual/ か fx/auto/ の、口座のフォルダの中")
+        );
+        assert!(told_now[0].1.contains("決済も、送った注文の見回りも"));
         assert!(
             told_now[0]
                 .1
@@ -4302,6 +4322,72 @@ mod unread {
                 .iter()
                 .any(|l| l["event"] == "fx_look_panicked" && l["state"] == "end")
         );
+    }
+
+    /// The words say whose ledger a file is of (`fx/manual/` or `fx/auto/`), from its path, and never the account.
+    #[test]
+    fn the_kind_of_a_ledger_is_said_from_its_place() {
+        assert_eq!(kind_of(Path::new("/d/fx/auto/a9/2027-01.ndjson")), "auto");
+        assert_eq!(
+            kind_of(Path::new("/d/fx/manual/a9/2027-01.ndjson")),
+            "manual"
+        );
+        assert_eq!(kind_of(Path::new("/d/fx/auto/a9")), "auto");
+        assert_eq!(
+            kind_of(Path::new("/d/fx/manual/auto/2027-01.ndjson")),
+            "manual"
+        );
+        let error = parsed(b"X\n", Path::new("/d/fx/auto/a9/2027-01.ndjson"), true).unwrap_err();
+        let (status, answer) = body(Err(unread(error)));
+        assert_eq!(status, 503);
+        assert_eq!(answer["error"]["words_values"]["kind"], "auto");
+        assert!(!answer.to_string().contains("a9"), "{answer}");
+    }
+
+    /// A plan the process that wrote it stopped on between its line and the line that says it is sent sent nothing (the line is
+    /// written first). In a ledger with no line left out as cut off it is sent as a first send when it is looked at within two
+    /// minutes of the press, and stopped (`PLAN_TIMED_OUT`) after them. (In one a line was left out of, it is looked for first.)
+    #[test]
+    fn a_plan_stopped_on_before_it_was_sent_is_sent_within_two_minutes_and_stopped_after() {
+        for (after_ms, sent, stopped) in [(1_000, true, false), (PLAN_MOST_MS + 1_000, false, true)]
+        {
+            let desk = Desk::new();
+            let (_, plan) = desk.arm(buy(None));
+            desk.press(&plan);
+            let ledger = Ledger::new(desk.dir.path(), &desk.account.account_id);
+            let month = ledger.months().unwrap().pop().unwrap();
+            let text = std::fs::read_to_string(&month).unwrap();
+            let first = text.lines().next().unwrap();
+            assert!(first.contains("\"kind\":\"plan\""));
+            std::fs::write(&month, format!("{first}\n")).unwrap();
+            // The mark holds the length at the line that says it is sent: a stop before it has none.
+            let _ = std::fs::remove_dir_all(desk.dir.path().join("ledger-made"));
+            forgotten(&ledger.dir);
+            lock(&KEEP).fresh.clear();
+            desk.fake.orders.borrow_mut().clear();
+            desk.fake.calls.borrow_mut().clear();
+            desk.later(after_ms);
+            desk.tick();
+            assert!(!ledger.has_cut());
+            let placed = desk.fake.placed();
+            // The entry (and what follows it when it is filled), or nothing.
+            assert_eq!(!placed.is_empty(), sent, "after {after_ms}");
+            if sent {
+                assert_eq!(placed[0]["x-first_send"], true);
+                assert_eq!(
+                    placed
+                        .iter()
+                        .filter(|o| o["position_effect"] == "OPEN")
+                        .count(),
+                    1
+                );
+            }
+            let plans = desk.orders();
+            assert_eq!(plans["plans"][0]["state"] == "STOPPED", stopped, "{plans}");
+            if stopped {
+                assert_eq!(plans["plans"][0]["stopped"]["code"], "PLAN_TIMED_OUT");
+            }
+        }
     }
 
     /// A manual ledger with a damaged line at rest (no plan open): the light look of the worker finds it, as it finds a file it
