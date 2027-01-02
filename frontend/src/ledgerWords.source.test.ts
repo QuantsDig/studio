@@ -1,7 +1,7 @@
 import { expect, it } from "vitest";
 import { BEHIND_WORDS, GUARD_WORDS, damagedText, guardWords, refusalText } from "./FxLedger";
 import { ApiError } from "./api";
-import { LEDGER_UNREAD_WORDS, wordsOf } from "./FxOrderTicket";
+import { LEDGER_UNREAD_WORDS, OLD_REMAINS_WORDS, STOP_NOT_KNOWN_WORDS, wordsOf } from "./FxOrderTicket";
 import { setLang } from "./i18n";
 import { en } from "./i18n/en";
 import { ja } from "./i18n/ja";
@@ -28,6 +28,22 @@ it("has the mark the Service puts on that plan as the screen reads it, and the s
   expect((ja as Record<string, string>)["fxo.ledgerUnread"]).toBe(LEDGER_UNREAD_WORDS);
   setLang("en");
   try { expect(wordsOf(constant("PROTECT_UNREAD_WORDS"), constant("LEDGER_UNREAD_WORDS_CODE"))).toMatch(/^The order ledger could not be read/); } finally { setLang("ja"); }
+});
+
+// The sentences a function of fx_orders.rs makes, in the order written.
+const sentencesOf = (name: string) => [...(new RegExp(`fn ${name}\\([\\s\\S]*?\\n}\\n`).exec(source())?.[0] ?? "").matchAll(/format!\(\s*"([^"]*)"/g)].map(m => m[1]);
+
+it("has the words by which the screen knows that the stop-loss taken off seems to be still at the broker, in the one of the sentences of a close done in part that says so", () => {
+  const [, rests, bare] = sentencesOf("part_closed_words");
+  expect(rests).toContain(OLD_REMAINS_WORDS);
+  expect(bare).toBeTruthy();
+  expect(bare).not.toContain(OLD_REMAINS_WORDS);
+});
+
+it("has the words by which the screen tells the three sentences of a position that holds another quantity than planned apart: each of the two in its own sentence alone", () => {
+  const all = sentencesOf("size_changed_words");
+  expect(all).toHaveLength(3);
+  expect(all.map(s => [s.includes(OLD_REMAINS_WORDS), s.includes(STOP_NOT_KNOWN_WORDS), s.includes("建玉に損切りが付いていません")]).sort()).toEqual([[false, false, true], [false, true, false], [true, false, false]]);
 });
 
 // The words of a stop-loss or take-profit not put on, and of the warnings of a close, are said in English by the screen from their `words_code`.

@@ -19,6 +19,27 @@ it("keeps only the ledgers that cannot be found or read, with the time the check
   expect(ledgerFactsOf("GMO", { account: "a1", ledgers: {} }, 1)).toEqual([]);
 });
 
+it("says of a ledger that can be read and not written since when, and that a position may have no stop-loss; it is not a ledger that stands still", () => {
+  const facts = ledgerFactsOf("GMO 本番", { account: "a1", ledgers: { manual: { state: "OK", not_written_since: T0 }, auto: { state: "OK", not_written_since: null } } }, T0 + 5);
+  expect(facts).toEqual([{ account: "a1", name: "GMO 本番", kind: "manual", state: "NOT_WRITTEN", since: T0, checkedAt: T0 + 5, months: [] }]);
+  for (const [lang, words, since] of [
+    ["ja", /^GMO 本番の手動の注文の記録に、いま書けません。.*損切りの無い建玉があるかもしれないので、取引先の画面で、建玉と注文を確かめてください。/, /から書けていません。$/],
+    ["en", /^The ledger of manual orders of GMO 本番 cannot be written to now\. .*A position may have no stop-loss/, /^It has not been writable since /],
+  ] as const) {
+    setLang(lang);
+    render(<LedgerBand facts={facts} refresh={() => {}} />);
+    const said = [...screen.getByRole("alert").querySelectorAll("p")].map(p => p.textContent);
+    expect(said[0]).toMatch(words);
+    expect(said[1]).toMatch(since);
+    // Nothing to make again: the ledger is there.
+    expect(screen.queryByRole("button")).toBeNull();
+    cleanup();
+  }
+  // One that cannot be read is said so, whichever else is said of it.
+  expect(ledgerFactsOf("GMO", { account: "a1", ledgers: { manual: { state: "UNREADABLE", not_written_since: T0 } } }, 1).map(f => f.state)).toEqual(["UNREADABLE"]);
+  expect(autoLedgerOf({ facts: [{ ...facts[0], kind: "auto" }], read: () => true }, ["a1"])).toBe("ok");
+});
+
 const serveRestart = (answer: () => Response) => {
   const calls: { url: string; body?: unknown }[] = [];
   vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => { calls.push({ url, body: init?.body ? JSON.parse(init.body as string) : undefined }); return answer(); }));

@@ -1098,6 +1098,15 @@ fn settle(
         });
         send(account, ledger, venue, line, now, log)?;
     }
+    // After the looks above: a position that is no more (written gone just now) may leave a stop put while its close was not known.
+    later_known_told(
+        account,
+        ledger,
+        venue,
+        &Book::of(&ledger.lines()?),
+        now,
+        log,
+    )?;
     Ok(())
 }
 
@@ -1127,6 +1136,14 @@ fn exit_unsettled(book: &Book, entry: &PlanState, account_id: &str) -> Value {
             "NONE"
         } else if lock(&CLOSE_STOP_PAST).contains(&format!("{account_id}/{}", entry.id())) {
             "NOT_PLACEABLE"
+        } else if matches!(
+            lock(&STOP_NOT_PUT)
+                .get(&format!("{account_id}/{}", entry.id()))
+                .copied(),
+            Some("NO_POSITION_NUMBER" | "POSITION_DIFFERS" | "PROTECTION_UNKNOWN" | "SIZE_UNKNOWN")
+        ) {
+            // Not put, and whether one rests at the broker is not known: "none" is not said.
+            "UNKNOWN"
         } else {
             "MISSING"
         }
@@ -1167,7 +1184,8 @@ fn exit_unsettled(book: &Book, entry: &PlanState, account_id: &str) -> Value {
         let since = close["sent_at"].as_i64().unwrap_or(0);
         return with(
             json!({"kind": "CLOSE_UNKNOWN", "since": close["sent_at"],
-                "stop": stop(since, entry.steps[0]["stop_price"].as_str().is_some())}),
+                "stop": stop(since, entry.steps[0]["stop_price"].as_str().is_some()),
+                "stop_not_put": lock(&STOP_NOT_PUT).get(&format!("{account_id}/{}", entry.id())).copied()}),
             sizes(None, since),
         );
     }
@@ -1177,12 +1195,167 @@ fn exit_unsettled(book: &Book, entry: &PlanState, account_id: &str) -> Value {
     {
         let had = part.steps.iter().any(|s| s["when"] == "AFTER");
         let since = close["sent_at"].as_i64().unwrap_or(0);
-        return with(
-            json!({"kind": "PART_UNKNOWN", "since": close["sent_at"], "stop": stop(since, had)}),
+        let mut row = with(
+            json!({"kind": "PART_UNKNOWN", "since": close["sent_at"], "stop": stop(since, had),
+                "stop_not_put": lock(&STOP_NOT_PUT).get(&format!("{account_id}/{}", entry.id())).copied(),
+            }),
             sizes(Some(part.id()), since),
         );
+        // A stop for less than the position (put for what the rules meant to leave while the list still shows the lot as it was): read
+        // off the two sizes of the row, so that a start of the Service or a later list changes nothing by itself. The position not read
+        // yet is taken as short, on the side of saying that some may have none.
+        row["stop_short"] = match (dec(&row["stop_size"]), dec(&row["position_size"])) {
+            (Some(stop), Some(held)) => json!(stop < held),
+            (Some(_), None) => json!(true),
+            _ => json!(false),
+        };
+        return row;
     }
     over_size(book, entry)
+}
+
+/// How long a stop put while a close was not known is looked after once the close is known.
+const LATER_KNOWN_MS: i64 = 7 * 24 * 3_600_000;
+/// How often the broker is asked about such a stop (per stop).
+const LEFT_LOOK_MS: i64 = 60_000;
+/// How long the worker keeps asking about such a stop after it was put.
+const LEFT_WATCH_MS: i64 = 24 * 3_600_000;
+
+/// What is known later of a close whose result was not known, when a stop was put for it meanwhile (`kind`):
+///  - `STOP_LEFT`: the position is no more (the exit is known filled, or the list of positions does not show it), and the stop put
+///    while the exit was not known may rest at the broker with no position;
+///  - `STOP_SHORT`: a part is known not to have been filled (refused, cancelled, expired), and the stop put for it was for the
+///    quantity the rules meant to leave, less than the position holds.
+///
+/// Nothing is put or cancelled for either: the person is told and the screen shows it, with the stop's size and where to look.
+/// Null when neither. Read off the ledger alone.
+fn later_known(book: &Book, entry: &PlanState, now: i64) -> Value {
+    let recent = |p: &PlanState| p.plan["at"].as_i64().unwrap_or(0) >= now - LATER_KNOWN_MS;
+    let open = |s: &Value| {
+        matches!(s["kind"].as_str(), Some("LIMIT" | "STOP" | "OCO"))
+            && s["position_effect"] != "OPEN"
+            && matches!(
+                s["state"].as_str(),
+                Some("PENDING" | "PARTIALLY_FILLED" | "SENT" | "UNKNOWN")
+            )
+    };
+    let state_of = |s: &Value| {
+        if matches!(s["state"].as_str(), Some("PENDING" | "PARTIALLY_FILLED")) {
+            "RESTING"
+        } else {
+            "UNVERIFIED"
+        }
+    };
+    // Over: the close is known filled, or the position is no more (the list of positions does not show it, which is what a
+    // close that was taken leaves).
+    let closed = book.stands(entry) == Stands::Over;
+    let protects = || {
+        book.after("protect", entry.id())
+            .filter(|p| recent(p))
+            .filter_map(|p| p.steps.iter().find(|s| open(s)).map(|s| (p, s)))
+    };
+    if closed {
+        let left = protects().find(|(p, _)| p.plan["at_send"]["why"] == "CLOSE_UNKNOWN");
+        return left.map_or(Value::Null, |(p, s)| {
+            json!({"kind": "STOP_LEFT", "since": p.plan["at"], "stop": state_of(s),
+                "stop_size": s["size"], "position": s["position"], "stop_client_id": s["client_id"]})
+        });
+    }
+    // The position as the ledger has it: the lot less the parts filled.
+    let lot = lot_filled(&entry.steps[0]);
+    let closed_parts: Decimal = book
+        .after("part", entry.id())
+        .flat_map(|p| p.steps.iter())
+        .filter(|s| {
+            s["kind"] == "MARKET" && s["position_effect"] == "CLOSE" && s["state"] == "FILLED"
+        })
+        .filter_map(|s| dec(&s["size"]))
+        .sum();
+    for part in book.after("part", entry.id()) {
+        let not_filled = part.steps.iter().any(|s| {
+            s["kind"] == "MARKET"
+                && s["position_effect"] == "CLOSE"
+                && matches!(
+                    s["state"].as_str(),
+                    Some("REJECTED" | "CANCELLED" | "EXPIRED" | "SKIPPED")
+                )
+        });
+        if !not_filled {
+            continue;
+        }
+        let short = protects()
+            .filter(|(p, _)| p.plan["auto"]["part"] == part.id())
+            .find_map(|(_, s)| {
+                let stop = dec(&s["size"])?;
+                let held = lot? - closed_parts;
+                (stop < held).then_some((s, stop, held))
+            });
+        if let Some((s, stop, held)) = short {
+            return json!({"kind": "STOP_SHORT", "since": part.plan["at"], "stop": state_of(s),
+                "stop_size": text(stop), "position_size": text(held), "position": s["position"]});
+        }
+    }
+    Value::Null
+}
+
+/// Looks, for a stop put while a close was not known that may still rest after the close is known, at what the broker says of it
+/// (at most once a [`LEFT_LOOK_MS`]), and tells the person once of each (`fx_auto_stop_left`, `fx_auto_stop_short`). A stop
+/// the broker shows ended is written as such, and is no more told. Nothing is cancelled or put.
+fn later_known_told(
+    account: &BoundAccount,
+    ledger: &Ledger,
+    venue: &dyn Venue,
+    book: &Book,
+    now: i64,
+    log: &dyn Fn(Value),
+) -> Result<bool, Response> {
+    let mut written = false;
+    for entry in book.role("entry") {
+        let row = later_known(book, entry, now);
+        let Some(kind) = row["kind"].as_str() else {
+            continue;
+        };
+        let key = format!("{}/{}/{kind}", account.account_id, entry.id());
+        if kind == "STOP_LEFT" {
+            let checked = {
+                let mut looked = lock(&LEFT_LOOKED);
+                let due = looked
+                    .get(&key)
+                    .is_none_or(|last| now - last >= LEFT_LOOK_MS);
+                due.then(|| looked.insert(key.clone(), now))
+            };
+            if checked.is_some()
+                && let Lookup::Found(record) = lookup(venue, account, &row["stop_client_id"])
+                && !matches!(
+                    record["state"].as_str(),
+                    Some("PENDING" | "PARTIALLY_FILLED" | "SENT" | "UNKNOWN")
+                )
+                && let Some(plan) = book.after("protect", entry.id()).find(|p| {
+                    p.steps
+                        .iter()
+                        .any(|s| s["client_id"] == row["stop_client_id"])
+                })
+            {
+                let n = plan
+                    .steps
+                    .iter()
+                    .find(|s| s["client_id"] == row["stop_client_id"])
+                    .and_then(|s| s["n"].as_u64())
+                    .unwrap_or(1);
+                let mut plan = plan.clone();
+                seen(ledger, &mut plan, n, now, of_record(&record))?;
+                written = true;
+                continue;
+            }
+        }
+        if lock(&CLOSE_TOLD).insert(key) {
+            log(json!({
+                "event": if kind == "STOP_LEFT" { "fx_auto_stop_left" } else { "fx_auto_stop_short" },
+                "pair": entry.plan["pair"], "strategy": entry.plan["auto"]["strategy"]["id"],
+            }));
+        }
+    }
+    Ok(written)
 }
 
 /// A part closed that was not sent for being more than the lots held (`OVER_SIZE`), while it stands: the trade
@@ -1299,11 +1472,16 @@ fn unsettled_close(
         let n = close["n"].as_u64().unwrap_or(0);
         let sent = close["sent_at"].as_i64().unwrap_or(now);
         let mut old = old.clone();
+        // Whether the broker's own record of the close was read (it stands or is filled): what it says is known, so no stop is put
+        // for a position that is being closed or is closed. Only a close of which the broker says nothing (no record, or a record
+        // that cannot be read) is put a stop again for.
+        let mut record_read = false;
         let here = match lookup(venue, account, &close["client_id"]) {
             Lookup::Found(record) => {
                 let changed = of_record(&record);
                 let state = changed["state"].as_str().unwrap_or_default().to_owned();
                 seen(ledger, &mut old, n, now, changed)?;
+                record_read = true;
                 !matches!(state.as_str(), "REJECTED" | "CANCELLED" | "EXPIRED")
             }
             Lookup::Absent | Lookup::Failed => true,
@@ -1312,19 +1490,54 @@ fn unsettled_close(
             continue;
         }
         waiting = true;
-        if lock(&CLOSE_TOLD).insert(format!("{}/{}", account.account_id, old.id())) {
-            log(json!({
-                "event": "fx_auto_exit_unsettled", "pair": pair,
-                "strategy": entry.plan["auto"]["strategy"]["id"],
-            }));
-        }
         lock(&POSITION_READ).insert(
             format!("{}/{}", account.account_id, entry.id()),
             (text(position.size), now),
         );
-        put_stop_again(
-            account, ledger, venue, book, entry, position, sent, now, log,
-        )?;
+        // The stop that was taken off is put again only when the broker says nothing of the close (no record, or one that cannot be
+        // read) and everything [`put_stop_again`] asks is so; otherwise it is not put, and the person is told why (below).
+        let tried = if record_read {
+            Ok(StopPut::NotPut("CLOSE_KNOWN"))
+        } else {
+            put_stop_again(
+                account,
+                ledger,
+                venue,
+                book,
+                entry,
+                position,
+                (sent, dec(&close["size"])),
+                now,
+                log,
+            )
+        };
+        let key = format!("{}/{}", account.account_id, entry.id());
+        match &tried {
+            Ok(StopPut::NotPut(why)) => {
+                lock(&STOP_NOT_PUT).insert(key.clone(), why);
+            }
+            _ => {
+                lock(&STOP_NOT_PUT).remove(&key);
+            }
+        }
+        // The person is told once the stop is (not) put, with what became of it: and once more when a stop that was put is no
+        // longer known to rest.
+        let state = match (&tried, Book::of(&ledger.lines()?)) {
+            (Ok(StopPut::Put), fresh) => stop_state(&fresh, entry, &account.account_id),
+            (Ok(_), _) => stop_state(book, entry, &account.account_id),
+            (Err(_), _) => "UNKNOWN",
+        };
+        tell_stop(
+            (&account.account_id, old.id()),
+            "fx_auto_exit_unsettled",
+            (
+                &Value::String(pair.to_owned()),
+                &entry.plan["auto"]["strategy"]["id"],
+            ),
+            state,
+            log,
+        );
+        tried?;
     }
     Ok(waiting)
 }
@@ -1342,27 +1555,42 @@ fn put_stop_again(
     book: &Book,
     entry: &PlanState,
     position: &Position,
-    since: i64,
+    (since, close_size): (i64, Option<Decimal>),
     now: i64,
     log: &dyn Fn(Value),
-) -> Result<(), Response> {
+) -> Result<StopPut, Response> {
     let key = format!("{}/{}", account.account_id, entry.id());
     lock(&CLOSE_STOP_PAST).remove(&key);
-    if !resting_now(book, &position.id).is_empty() {
-        return Ok(());
-    }
+    // The rules had no stop: none was taken off.
     let Some(price) = entry.steps[0]["stop_price"]
         .as_str()
         .and_then(|p| dec(&json!(p)))
     else {
-        return Ok(());
+        return Ok(StopPut::NoStop);
     };
-    // Once for each unknown close.
-    if book
-        .after("protect", entry.id())
-        .any(|p| p.plan["at"].as_i64().unwrap_or(0) >= since)
+    // One rests already, or one was put for this close (once for each close that is not known, whatever the looks or a restart: the
+    // plan of it is in the ledger before anything is sent).
+    if !resting_now(book, &position.id).is_empty()
+        || book
+            .after("protect", entry.id())
+            .any(|p| p.plan["at"].as_i64().unwrap_or(0) >= since)
     {
-        return Ok(());
+        return Ok(StopPut::Has);
+    }
+    // Only a close of a position by its number, of the position the stop was on: the same account, pair, side, number and size. A
+    // stop with no number would close a quantity of whatever is held (a sale with no position to close could open a new one).
+    if position.id.is_empty() || entry.steps[0]["position"] != position.id.as_str() {
+        return Ok(StopPut::NotPut("NO_POSITION_NUMBER"));
+    }
+    if position.pair != entry.plan["pair"] || position.side != entry.steps[0]["side"] {
+        return Ok(StopPut::NotPut("POSITION_DIFFERS"));
+    }
+    // The stop goes on the quantity the close was for, which is what the stop that was taken off guarded. A position that holds
+    // another quantity now (the close may be filled in part, and the rest of it may still fill) gets no stop of that quantity: one
+    // for what is read now would be left on a position that is gone when the rest of the close fills. The screen says none rests.
+    if close_size != Some(position.size) {
+        log(json!({"event": "fx_auto_stop_not_put_size_differs", "pair": position.pair}));
+        return Ok(StopPut::NotPut("SIZE_DIFFERS"));
     }
     let long = position.side == "BUY";
     let passed = venue
@@ -1370,7 +1598,18 @@ fn put_stop_again(
         .is_some_and(|q| if long { price >= q.bid } else { price <= q.ask });
     if passed {
         lock(&CLOSE_STOP_PAST).insert(key);
-        return Ok(());
+        return Ok(StopPut::NotPut("NOT_PLACEABLE"));
+    }
+    // Nothing else closes the position at the broker (the stop that was taken off may rest still: its cancel was answered as done).
+    // What cannot be read is not "none": nothing is sent blind.
+    if guard_rests_at_broker(
+        venue,
+        account,
+        &json!({"position": position.id}),
+        &BTreeSet::new(),
+    ) != Some(false)
+    {
+        return Ok(StopPut::NotPut("PROTECTION_UNKNOWN"));
     }
     send_protect(
         account,
@@ -1383,7 +1622,102 @@ fn put_stop_again(
         ("CLOSE_UNKNOWN", None),
         now,
         log,
-    )
+    )?;
+    Ok(StopPut::Put)
+}
+
+/// What came of the stop for a close that is not known, at one look.
+#[derive(Debug, PartialEq)]
+enum StopPut {
+    /// Sent now.
+    Put,
+    /// One rests already, or one was put for this close before.
+    Has,
+    /// The rules had no stop.
+    NoStop,
+    /// Not put, and why (`NO_POSITION_NUMBER`, `POSITION_DIFFERS`, `SIZE_DIFFERS`, `NOT_PLACEABLE`, `PROTECTION_UNKNOWN`, `CLOSE_KNOWN`).
+    NotPut(&'static str),
+}
+
+/// Why the stop for a close that is not known was not put, by `"{account}/{entry plan}"`, as the last look left it (memory only: the
+/// next look asks again). The screen says it (`stop_not_put`), and whether the state of the stop is known (`UNKNOWN`).
+static STOP_NOT_PUT: Mutex<std::collections::BTreeMap<String, &'static str>> =
+    Mutex::new(std::collections::BTreeMap::new());
+/// What the person was last told of the stop of a close that is not known, by `"{account}/{exit plan}"` (memory only).
+static STOP_TOLD: Mutex<std::collections::BTreeMap<String, &'static str>> =
+    Mutex::new(std::collections::BTreeMap::new());
+
+/// The quantity of the stop put for a part of a close, and whether it is short of the position (the list still shows what it was
+/// before the part, and the stop is for what would be left). `meant` is what the rules meant to leave and `part` what the part
+/// was, both the plan's (where one is not read nothing is made up from the list, or the comparison would always hold); `listed` is the
+/// quantity the list of positions shows; `known`: the part is known to be filled, refused or not sent.
+///  - the list shows `meant`: `meant`;
+///  - the list shows `meant` + the part (as before the part): not known, `meant` and short; known, what the list shows;
+///  - any other quantity: none.
+///
+/// The quantity is decided here, and only here (one place to change).
+pub(super) fn part_stop_size(
+    meant: Option<Decimal>,
+    part: Option<Decimal>,
+    listed: Decimal,
+    known: bool,
+) -> Result<(Decimal, bool), &'static str> {
+    let Some(meant) = meant else {
+        return Err("SIZE_UNKNOWN");
+    };
+    if listed == meant {
+        Ok((meant, false))
+    } else if part.is_some_and(|part| meant + part == listed) {
+        Ok(if known {
+            (listed, false)
+        } else {
+            (meant, true)
+        })
+    } else {
+        Err("SIZE_DIFFERS")
+    }
+}
+
+/// What the screen says of a stop that was not put, by why (`UNKNOWN`: whether one rests at the broker is not known).
+fn not_put_state(why: &str) -> &'static str {
+    match why {
+        "NO_POSITION_NUMBER" | "POSITION_DIFFERS" | "PROTECTION_UNKNOWN" | "SIZE_UNKNOWN" => {
+            "UNKNOWN"
+        }
+        "NOT_PLACEABLE" => "NOT_PLACEABLE",
+        _ => "MISSING",
+    }
+}
+
+/// Tells the person (a line of the currency log that the notifier takes) that a close or a part of it is not known, and what became
+/// of the stop that was taken off for it (`stop`: the state the screen says). Once for each; and once more when a stop that was put
+/// is no longer known to rest.
+fn tell_stop(
+    (account_id, plan_id): (&str, &str),
+    event: &str,
+    (pair, strategy): (&Value, &Value),
+    state: &'static str,
+    log: &dyn Fn(Value),
+) {
+    let before = lock(&STOP_TOLD).insert(format!("{account_id}/{plan_id}"), state);
+    let rests = |state: &str| state.starts_with("RESTING");
+    if before.is_none() || (before.is_some_and(rests) && !rests(state)) {
+        log(json!({"event": event, "pair": pair, "strategy": strategy, "stop": state}));
+    }
+}
+
+/// The state of the stop of an entry whose close is not known, as the screen says it (`exit_unsettled`'s `stop`).
+fn stop_state(book: &Book, entry: &PlanState, account_id: &str) -> &'static str {
+    let row = exit_unsettled(book, entry, account_id);
+    match row["stop"].as_str() {
+        Some("RESTING") if row["stop_short"] == true => "RESTING_SHORT",
+        Some("RESTING") => "RESTING",
+        Some("UNVERIFIED") => "UNVERIFIED",
+        Some("NONE") => "NONE",
+        Some("NOT_PLACEABLE") => "NOT_PLACEABLE",
+        Some("UNKNOWN") => "UNKNOWN",
+        _ => "MISSING",
+    }
 }
 
 /// A stop (and take-profit) put on the position by its number, as a plan of its own (`role: protect`) of the
@@ -1631,7 +1965,6 @@ fn part_unsettled(
         if book.stands(entry) != Stands::Held {
             continue;
         }
-        let key = format!("{}/{}", account.account_id, old.id());
         let mut old = old.clone();
         let mut known = false;
         if matches!(close["state"].as_str(), Some("SENT" | "UNKNOWN")) {
@@ -1644,16 +1977,22 @@ fn part_unsettled(
                     Some("SENT" | "UNKNOWN" | "PENDING")
                 );
             }
-            if !known && lock(&CLOSE_TOLD).insert(key.clone()) {
-                log(json!({
-                    "event": "fx_auto_part_unsettled", "pair": old.plan["pair"],
-                    "strategy": entry.plan["auto"]["strategy"]["id"],
-                }));
-            }
         } else {
             // Not sent, or refused: known.
             known = true;
         }
+        // The person is told of a part that is not known once what became of its stop is (not) put (see [`tell_stop`]).
+        let told_as = |state: &'static str| {
+            if !known {
+                tell_stop(
+                    (&account.account_id, old.id()),
+                    "fx_auto_part_unsettled",
+                    (&old.plan["pair"], &entry.plan["auto"]["strategy"]["id"]),
+                    state,
+                    log,
+                );
+            }
+        };
         let positions = match &held {
             Some(held) => held.clone(),
             None => {
@@ -1663,9 +2002,11 @@ fn part_unsettled(
             }
         };
         let Some(id) = after["position"].as_str() else {
+            told_as("UNKNOWN");
             continue;
         };
         let Some(position) = positions.iter().find(|p| p.id == id) else {
+            told_as("UNKNOWN");
             continue;
         };
         if !known {
@@ -1679,14 +2020,51 @@ fn part_unsettled(
                 .after("protect", entry.id())
                 .any(|p| p.plan["auto"]["part"] == old.id())
         {
+            told_as(stop_state(book, entry, &account.account_id));
             continue;
         }
-        let meant = dec(&after["size"]).unwrap_or(position.size);
-        let size = if known {
-            position.size
-        } else {
-            meant.min(position.size)
+        // What the rules meant to leave (`meant`) and what the part was (`part`) are the plan's: where one is not read, nothing is made up
+        // from what the list of positions says (it would make the comparison below always hold), and no stop is put.
+        let meant = dec(&after["size"]);
+        let part = dec(&close["size"]);
+        let not_put_key = format!("{}/{}", account.account_id, entry.id());
+        let decided = part_stop_size(meant, part, position.size, known);
+        if !known {
+            // The same the other conditions of [`put_stop_again`] ask: the position by its number, the same pair and side, and no order
+            // of the broker's that closes it.
+            let why = if position.id.is_empty()
+                || entry.steps[0]["position"] != position.id.as_str()
+            {
+                Some("NO_POSITION_NUMBER")
+            } else if position.pair != entry.plan["pair"] || position.side != entry.steps[0]["side"]
+            {
+                Some("POSITION_DIFFERS")
+            } else if let Err(why) = decided {
+                Some(why)
+            } else if guard_rests_at_broker(
+                venue,
+                account,
+                &json!({"position": position.id}),
+                &BTreeSet::new(),
+            ) != Some(false)
+            {
+                Some("PROTECTION_UNKNOWN")
+            } else {
+                None
+            };
+            if let Some(why) = why {
+                lock(&STOP_NOT_PUT).insert(not_put_key, why);
+                told_as(not_put_state(why));
+                continue;
+            }
+        } else if let Err(why) = decided {
+            lock(&STOP_NOT_PUT).insert(not_put_key, why);
+            continue;
+        }
+        let Ok((size, _short)) = decided else {
+            continue;
         };
+        lock(&STOP_NOT_PUT).remove(&not_put_key);
         let level = |key: &str| after[key].as_str().map(|price| json!({"price": price}));
         let (stop, take) = (level("stop_price"), level("take_price"));
         // A stop the rate has already passed is not put (the broker would take it as a close at once).
@@ -1703,6 +2081,7 @@ fn part_unsettled(
         lock(&CLOSE_STOP_PAST).remove(&past_key);
         if passed {
             lock(&CLOSE_STOP_PAST).insert(past_key);
+            told_as("NOT_PLACEABLE");
             continue;
         }
         send_protect(
@@ -1718,6 +2097,10 @@ fn part_unsettled(
             log,
         )?;
         written = true;
+        if !known {
+            let fresh = Book::of(&ledger.lines()?);
+            told_as(stop_state(&fresh, entry, &account.account_id));
+        }
     }
     Ok(written)
 }
@@ -1727,7 +2110,10 @@ fn part_unsettled(
 static NO_POSITION_TOLD: Mutex<std::collections::BTreeSet<String>> =
     Mutex::new(std::collections::BTreeSet::new());
 const NO_POSITION_TOLD_MOST: usize = 4_096;
-/// The closes sent with no answer whose result is not known, as told since the Service started (account and plan; a start of the Service forgets them).
+/// When the broker was last asked about a stop that may rest with no position ([`later_known_told`]), by account, plan and kind.
+static LEFT_LOOKED: Mutex<BTreeMap<String, i64>> = Mutex::new(BTreeMap::new());
+/// The stops put while a close was not known that the person was told of once the close is known ([`later_known_told`]), as told
+/// since the Service started.
 static CLOSE_TOLD: Mutex<std::collections::BTreeSet<String>> =
     Mutex::new(std::collections::BTreeSet::new());
 /// The trades whose stop could not be put again while a close is not known, because its value is already past the
@@ -1742,10 +2128,16 @@ static CLOSE_STOP_PAST: Mutex<std::collections::BTreeSet<String>> =
 
 /// Whether anything of the ledger still needs a look: a signal neither ordered for nor
 /// written off, a plan on its way, a limit resting, a position held.
-fn open(book: &Book) -> bool {
+fn open(book: &Book, now: i64) -> bool {
     !book.waiting.is_empty()
         || book.plans.iter().any(|p| p.state() == "RUNNING")
-        || book.role("entry").any(|p| book.stands(p) != Stands::Over)
+        || book.role("entry").any(|p| {
+            book.stands(p) != Stands::Over
+                // A stop put while the exit was not known that may still rest is asked about for a day after it was put.
+                || later_known(book, p, now)["since"]
+                    .as_i64()
+                    .is_some_and(|since| now - since < LEFT_WATCH_MS)
+        })
 }
 
 /// An entry sent with no known result is let go: the `gone` line a position found missing at
@@ -1875,7 +2267,7 @@ pub(crate) fn tick(
     let ledger = ledger(data_root, &account.account_id);
     let _work = lock(&WORK);
     let now = venue.now();
-    if !open(&Book::of(&ledger.lines()?)) {
+    if !open(&Book::of(&ledger.lines()?), now) {
         return Ok(false);
     }
     let due = {
@@ -2020,7 +2412,7 @@ pub(crate) fn tick(
         attempt(account, &ledger, venue, &book, (signal, marked), now, log)?;
     }
     settle(account, &ledger, venue, record, venue.now(), log)?;
-    Ok(open(&Book::of(&ledger.lines()?)))
+    Ok(open(&Book::of(&ledger.lines()?), venue.now()))
 }
 
 /// When the resting orders of each ledger were last read again, since the Service started.
@@ -2058,6 +2450,9 @@ pub(crate) fn restarted() {
     lock(&APPEARED).clear();
     lock(&UNREAD_TOLD).clear();
     lock(&CLOSE_TOLD).clear();
+    lock(&LEFT_LOOKED).clear();
+    lock(&STOP_NOT_PUT).clear();
+    lock(&STOP_TOLD).clear();
     lock(&CLOSE_STOP_PAST).clear();
     lock(&POSITION_READ).clear();
     lock(&UNSETTLED_TOLD).clear();
@@ -2118,7 +2513,124 @@ pub(crate) const CLOSE_UNSETTLED_AUTO_SUBJECT: &str =
 pub(crate) const CLOSE_UNSETTLED_AUTO_TEXT: &str = "為替の自動の決済の注文を送りましたが、結果が分かりません。結果が分かるまで、新しい決済は送りません（時間が経っても、送りません）。外した損切りは、付け直せる時は付け直します。建玉が残っていると、損切りのない状態かもしれません。QuantsDig を動かしている機械の画面で、建玉と注文を確かめてください。";
 pub(crate) const PART_UNSETTLED_AUTO_SUBJECT: &str =
     "QuantsDig 為替の自動の一部決済の結果が分かりません";
-pub(crate) const PART_UNSETTLED_AUTO_TEXT: &str = "為替の自動の一部決済の注文を送りましたが、結果が分かりません。結果が分かるまで、新しい決済は送りません（時間が経っても、送りません）。外した損切り・利確は、残るはずの数量だけ付け直します。建玉が残っていると、損切りのない状態かもしれません。QuantsDig を動かしている機械の画面で、建玉と注文を確かめてください。";
+pub(crate) const PART_UNSETTLED_AUTO_TEXT: &str = "為替の自動の一部決済の注文を送りましたが、結果が分かりません。結果が分かるまで、新しい決済は送りません（時間が経っても、送りません）。外した損切り・利確は、付け直せる時は付け直します。建玉が残っていると、損切りのない状態かもしれません。QuantsDig を動かしている機械の画面で、建玉と注文を確かめてください。";
+/// What is told of a close, or a part of it, whose result is not known, by what became of the stop that was taken off for it (the
+/// `stop` of the event, as the screen's field says it). Said apart: the close's result is not confirmed; a stop was sent, or
+/// accepted; and how far the unprotected reaches.
+macro_rules! unsettled_words {
+    ($what:literal, $middle:literal) => {
+        concat!(
+            "為替の自動の",
+            $what,
+            "の注文を送りましたが、結果を確かめられていません。",
+            $what,
+            "が済んだとは限りません。",
+            $middle,
+            "新しい決済は送らず、確かめ続けます。取引先の画面で、建玉と注文を確かめてください。"
+        )
+    };
+}
+const CLOSE_SAID: [(&str, &str); 6] = [
+    (
+        "RESTING",
+        unsettled_words!(
+            "決済",
+            "外した損切りは付け直し、取引先が受け付けました。決済が済んでいた時は、その損切りの注文が取引先に残ることがあります。"
+        ),
+    ),
+    (
+        "UNVERIFIED",
+        unsettled_words!(
+            "決済",
+            "損切りを付け直す注文は送りましたが、取引先が受け付けたかは確かめられていません。最大で建玉の全量が、損切りのない状態かもしれません。"
+        ),
+    ),
+    (
+        "UNKNOWN",
+        unsettled_words!(
+            "決済",
+            "損切りが付いているかは、確かめられていません。最大で建玉の全量が、損切りのない状態かもしれません。"
+        ),
+    ),
+    (
+        "MISSING",
+        unsettled_words!(
+            "決済",
+            "外した損切りは付け直せていません。建玉が残っていれば、損切りの無い状態です。"
+        ),
+    ),
+    (
+        "NOT_PLACEABLE",
+        unsettled_words!(
+            "決済",
+            "外した損切りは付け直せていません。建玉が残っていれば、損切りの無い状態です。"
+        ),
+    ),
+    (
+        "NONE",
+        unsettled_words!(
+            "決済",
+            "規則に損切りが無いので、付け直す損切りはありません。"
+        ),
+    ),
+];
+const PART_SAID: [(&str, &str); 7] = [
+    (
+        "RESTING",
+        unsettled_words!(
+            "一部決済",
+            "損切りは、この決済の後に残るはずの数量の分だけ付け直し、取引先が受け付けました。"
+        ),
+    ),
+    (
+        "RESTING_SHORT",
+        unsettled_words!(
+            "一部決済",
+            "損切りは、この決済の後に残るはずの数量の分だけ付け直し、取引先が受け付けました。ただ、一部決済の数量の分には、損切りが付いていないかもしれません。"
+        ),
+    ),
+    (
+        "UNVERIFIED",
+        unsettled_words!(
+            "一部決済",
+            "損切りを付け直す注文は送りましたが、取引先が受け付けたかは確かめられていません。最大で建玉の全量が、損切りのない状態かもしれません。"
+        ),
+    ),
+    (
+        "UNKNOWN",
+        unsettled_words!(
+            "一部決済",
+            "損切りが付いているかは、確かめられていません。最大で建玉の全量が、損切りのない状態かもしれません。"
+        ),
+    ),
+    (
+        "MISSING",
+        unsettled_words!(
+            "一部決済",
+            "外した損切りは付け直せていません。建玉が残っていれば、損切りの無い状態です。"
+        ),
+    ),
+    (
+        "NOT_PLACEABLE",
+        unsettled_words!(
+            "一部決済",
+            "外した損切りは付け直せていません。建玉が残っていれば、損切りの無い状態です。"
+        ),
+    ),
+    (
+        "NONE",
+        unsettled_words!(
+            "一部決済",
+            "規則に損切りが無いので、付け直す損切りはありません。"
+        ),
+    ),
+];
+pub(crate) const STOP_LEFT_AUTO_SUBJECT: &str =
+    "QuantsDig 為替の自動の建玉が見えなくなりました。損切りが残っているかもしれません";
+pub(crate) const STOP_LEFT_AUTO_TEXT: &str = "為替の自動の決済は、結果が分からないままでしたが、建玉の一覧から建玉が見えなくなりました（一覧が遅れているだけの事もあります）。その間に付け直した損切りは、建玉が無いまま取引先に残っているかもしれません。QuantsDig はこの損切りを取り消しません。取引先の画面で、建玉が無い事を確かめてから、残っている損切りを取り消してください。建玉が残っていれば、その損切りは要るので、取り消さないでください。";
+pub(crate) const STOP_SHORT_AUTO_SUBJECT: &str =
+    "QuantsDig 為替の自動の一部決済は済んでいませんでした。損切りが足りません";
+pub(crate) const STOP_SHORT_AUTO_TEXT: &str = "為替の自動の一部決済は、結果が分からないままでしたが、済んでいなかったことが分かりました。その間に付け直した損切りは、残るはずだった数量の分だけで、建玉の全量には付いていません。QuantsDig は損切りを重ねて付けません。取引先の画面で建玉と注文を確かめ、必要なら損切りを付け直してください。";
 pub(crate) const PART_OVER_AUTO_SUBJECT: &str = "QuantsDig 為替の自動の一部決済を送りませんでした";
 pub(crate) const PART_OVER_AUTO_TEXT: &str = "規則の一部決済の数量が、QuantsDig が建てて持っている建玉の合計より多いので、送りませんでした（持っている分だけ閉じる、という扱いはしません）。損切り・利確はそのままです。取引先の建玉が、QuantsDig の記録と合っているか、取引先の画面で確かめてください。";
 /// Told once when a ledger of orders has not been readable for [`super::LEDGER_UNREAD_TELLS_MS`] (manual or for signals): what
@@ -2145,15 +2657,32 @@ pub(crate) fn told_of(line: &Value) -> Option<(&'static str, &'static str)> {
         Some("fx_ledger_unreadable_long") => Some((LEDGER_UNREAD_SUBJECT, LEDGER_UNREAD_TEXT)),
         Some("fx_ledger_missing_long") => Some((LEDGER_MISSING_SUBJECT, LEDGER_MISSING_TEXT)),
         Some("fx_ledger_damaged_long") => Some((LEDGER_DAMAGED_SUBJECT, LEDGER_DAMAGED_TEXT)),
-        Some("fx_auto_exit_unsettled") => {
-            Some((CLOSE_UNSETTLED_AUTO_SUBJECT, CLOSE_UNSETTLED_AUTO_TEXT))
-        }
-        Some("fx_auto_part_unsettled") => {
-            Some((PART_UNSETTLED_AUTO_SUBJECT, PART_UNSETTLED_AUTO_TEXT))
-        }
+        Some("fx_auto_exit_unsettled") => Some((
+            CLOSE_UNSETTLED_AUTO_SUBJECT,
+            said(&CLOSE_SAID, line, CLOSE_UNSETTLED_AUTO_TEXT),
+        )),
+        Some("fx_auto_part_unsettled") => Some((
+            PART_UNSETTLED_AUTO_SUBJECT,
+            said(&PART_SAID, line, PART_UNSETTLED_AUTO_TEXT),
+        )),
+        Some("fx_auto_stop_left") => Some((STOP_LEFT_AUTO_SUBJECT, STOP_LEFT_AUTO_TEXT)),
+        Some("fx_auto_stop_short") => Some((STOP_SHORT_AUTO_SUBJECT, STOP_SHORT_AUTO_TEXT)),
         Some("fx_auto_part_over") => Some((PART_OVER_AUTO_SUBJECT, PART_OVER_AUTO_TEXT)),
         _ => None,
     }
+}
+
+/// The words for the `stop` of an event, or `otherwise` for one that has none.
+fn said(
+    words: &[(&'static str, &'static str)],
+    line: &Value,
+    otherwise: &'static str,
+) -> &'static str {
+    let stop = line["stop"].as_str();
+    words
+        .iter()
+        .find(|(state, _)| Some(*state) == stop)
+        .map_or(otherwise, |(_, text)| text)
 }
 
 pub(crate) const STOPPED_AUTO_TEXT: &str = "為替の自動の注文の並びが、終わる前に止まりました。その並びはこれ以上送りません。損切りのない建玉や、かかったままの注文が残っているかもしれません。QuantsDig を動かしている機械の画面で、建玉と注文を確かめてください。";
@@ -2345,7 +2874,8 @@ pub(crate) fn read(
         .role("entry")
         .filter_map(|p| {
             let stands = book.stands(p);
-            (stands != Stands::Over).then(|| {
+            let later = later_known(&book, p, now);
+            (stands != Stands::Over || !later.is_null()).then(|| {
                 let looked = (stands == Stands::Unsettled)
                     .then(|| {
                         lock(&APPEARED)
@@ -2363,26 +2893,32 @@ pub(crate) fn read(
                         Appeared::No => Some((at, false)),
                         Appeared::Unread => None,
                     });
+                let exit_row = match exit_unsettled(&book, p, &account.account_id) {
+                    _ if stands == Stands::Over => later,
+                    Value::Null => later,
+                    row => row,
+                };
                 json!({"plan_id": p.id(), "pair": p.plan["pair"],
-                    "strategy": p.plan["auto"]["strategy"],
-                    "decided": p.plan["auto"]["decided"],
-                    "stands": match stands {
-                        Stands::Held => "HELD",
-                        Stands::Unsettled => "UNSETTLED",
-                        _ => "ENTERING",
-                    },
-                    // What the broker's positions showed at the last look (`checked_at`, ms): whether one
-                    // stands that may be the fill of an entry whose result is not known (true), none
-                    // does (false); null: of an entry that is not unsettled, or not looked at since the
-                    // Service started, or the positions could not be read.
-                    "held_unlisted": held_unlisted.as_ref().map(|(_, found)| *found),
-                    "checked_at": held_unlisted.as_ref().map(|(at, _)| *at),
-                    // The positions could not be read at the last look, since when (the first look that could
-                    // not, after the last that could).
-                    "positions_unread": looked.unread_since.is_some(),
-                    "unread_since": looked.unread_since,
-                    "step": p.steps[0],
-                    "exit_unsettled": exit_unsettled(&book, p, &account.account_id)})
+                "strategy": p.plan["auto"]["strategy"],
+                "decided": p.plan["auto"]["decided"],
+                "stands": match stands {
+                    Stands::Held => "HELD",
+                    Stands::Unsettled => "UNSETTLED",
+                    Stands::Over => "OVER",
+                    _ => "ENTERING",
+                },
+                // What the broker's positions showed at the last look (`checked_at`, ms): whether one
+                // stands that may be the fill of an entry whose result is not known (true), none
+                // does (false); null: of an entry that is not unsettled, or not looked at since the
+                // Service started, or the positions could not be read.
+                "held_unlisted": held_unlisted.as_ref().map(|(_, found)| *found),
+                "checked_at": held_unlisted.as_ref().map(|(at, _)| *at),
+                // The positions could not be read at the last look, since when (the first look that could
+                // not, after the last that could).
+                "positions_unread": looked.unread_since.is_some(),
+                "unread_since": looked.unread_since,
+                "step": p.steps[0],
+                "exit_unsettled": exit_row})
             })
         })
         .collect();

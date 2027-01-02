@@ -441,8 +441,8 @@ async function planAndSend(ask: FxOrderAsk, agent: unknown, what: string): Promi
     // Taken by the Service is not placed (2026-12-18 on a fake GMO: a step REJECTED answered sent): what came of the order itself is
     // said by its steps. One that went out is never said as not placed (an AI would send it again), and one not known is said as not known.
     const x = pressOutcome(run), why = [run.stopped?.message ?? run.stopped?.code, run.notice, ...run.steps.filter(s => s.state === "REJECTED").map(s => s.reason ?? "REJECTED")].filter(Boolean).join("・");
-    const guards = { "": "", off: "損切り・利確の注文は取り消されていて、付け直していません。", offSome: "損切り・利確の注文の一部は取り消されていて、付け直していません。", offUnknown: "損切り・利確の注文が残っているかは分かりません。" }[ask.action === "cancel" ? "" : x.guards];
-    const after = { "": "", unput: "損切り・利確は付いていません。", unputUnknown: "損切り・利確が付いたかは分かりません。" }[x.after];
+    const guards = { "": "", off: "損切り・利確の注文は取り消されていて、付け直していません。", offSome: "損切り・利確の注文の一部は取り消されていて、付け直していません。", offUnknown: "損切り・利確の注文が残っているかは分かりません。", remains: "前の損切り・利確が取引先に残っている見込みです。" }[ask.action === "cancel" ? "" : x.guards];
+    const after = { "": "", unput: "損切り・利確は付いていません。", unputUnknown: "損切り・利確が付いたかは分かりません。", oldRemains: "前の損切り・利確が取引先に残っている見込みなので、残りの建玉の損切り・利確は送っていません。", remains: "前の損切り・利確が取引先に残っている見込みです。", notKnown: "損切り・利確は送っていません。建玉に損切りが付いているかは分かりません。" }[x.after];
     // A plan still going on whose other step (a cancel before the order, the stop-loss after it) was refused or has no known answer.
     const going = run.state !== "STOPPED" && x.order === "sent" && run.steps.some(s => s.state === "UNKNOWN" || s.state === "REJECTED");
     if (x.order === "unknown" || going && !x.orderOut || x.order === "none" && run.state !== "STOPPED" && run.steps.some(s => s.state === "UNKNOWN")) {
@@ -459,8 +459,11 @@ async function planAndSend(ask: FxOrderAsk, agent: unknown, what: string): Promi
       tell({ text: `ブラウザの AI（${agent}）: ${what}は${cancelled ? "済みましたが、途中で止まりました" : "通りませんでした"}。${guards}` });
       return refuse(`${cancelled ? "注文は取り消されましたが、途中で止まりました" : x.order === "notSent" ? (ask.action === "close" ? "決済は送っていません" : "送っていません") : "通っていません"}(${why})。${guards}${JSON.stringify(run)}`);
     }
-    tell({ text: `ブラウザの AI（${agent}）: ${what}を送りました。` });
-    return answer({ sent: true, steps: plan.steps.map(x => x.text), estimates: plan.estimates, run });
+    // Filled, and its stop-loss is not on yet: the order is placed (not to be sent again), and the position is said to have none for now.
+    const yet = ask.action === "close" ? { "": "", notYet: "残りの建玉の損切り・利確は、まだ送っていません。", confirming: "残りの建玉の損切り・利確は、まだ送っていません。残りの数量を確かめています（押してから2分まで。確かめられなければ、送らずに止まります）。" }[x.waiting]
+      : { "": "", notYet: "損切り・利確はまだ付いていません。", confirming: "損切り・利確はまだ付いていません。約定した数量を確かめています（押してから2分まで。確かめられなければ、付けずに止まります）。" }[x.waiting];
+    tell({ text: `ブラウザの AI（${agent}）: ${what}を送りました。${yet}` });
+    return answer({ sent: true, ...(yet ? { note: `${yet}同じ注文を送り直さないこと。quantsdig_fx_positions で、損切りが付いたかを確かめること` } : {}), steps: plan.steps.map(x => x.text), estimates: plan.estimates, run });
   } catch (e) {
     fxSeat()?.refresh();
     // Only a refusal that is made before anything goes to the company is said as not sent, in the Service's own words. Anything else (no answer, an
@@ -484,7 +487,7 @@ export function fxTradingTools(): Tool[] {
   return [
     {
       name: `${PREFIX}fx_positions`,
-      description: "為替の口座(AI の売買を許した口座)の建玉・残高・決まり(数量の単位 limits.size_unit など。AI が1回に送れる上限は fx_order の説明)と、直近24時間の注文(片付いていない注文は、それより前の物も)。読むだけ。account を省くと許した口座すべて。値は本物の口座の数字。各建玉の protect は QuantsDig の記録にある損切り・利確だけです。origin が outside(QuantsDig の記録に無い建玉)で protect が null・covered が false でも、取引先に損切りがあるかは分かりません(stop_known: false)。そのとき closing_orders_at_broker は、取引先で待っている注文のうち、この建玉の決済の注文かもしれない物の数です(QuantsDig の記録に無い注文で、別の建玉の注文も入り得ます。0=読んで見当たらない、null=読めていません)。",
+      description: "為替の口座(AI の売買を許した口座)の建玉・残高・決まり(数量の単位 limits.size_unit など。AI が1回に送れる上限は fx_order の説明)と、直近24時間の注文(片付いていない注文は、それより前の物も)。読むだけ。account を省くと許した口座すべて。値は本物の口座の数字。各建玉の protect は QuantsDig の記録にある損切り・利確だけです。origin が outside(QuantsDig の記録に無い建玉)で protect が null・covered が false でも、取引先に損切りがあるかは分かりません(stop_known: false)。そのとき closing_orders_at_broker は、取引先で待っている注文のうち、この建玉の決済の注文かもしれない物の数です(QuantsDig の記録に無い注文で、別の建玉の注文も入り得ます。0=読んで見当たらない、null=読めていません)。origin が outside でないのに stop_known が false の時は、QuantsDig の記録に書けないので、損切りを付けられたか分かりません。orders の fills_unread が NOT_READ なら取引先の約定を読めていず、CUT_OFF なら一覧が途中で切れている可能性があります。outside_unread が NOT_READ なら、取引先の注文の一覧を読めていません。どちらも、空の一覧は「無い」という意味ではありません。",
       inputSchema: { type: "object", additionalProperties: false, properties: { account: accountArg } },
       execute: async input => {
         const seat = fxSeat();

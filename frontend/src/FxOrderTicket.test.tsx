@@ -388,6 +388,22 @@ it("reads the Service's stop_known and closing_orders_at_broker: a count of orde
   expect(en.rows[1]).toContain("Among the orders waiting at the broker, none looks like a closing order of this position. Check on the broker's screen.");
 });
 
+it("says of a position in the record whose stop_known is false that the record cannot be written, not that the position is not in it; covered false and no protect at all are both said as none", async () => {
+  const held = (position: string, extra: Record<string, unknown>) => ({ position, pair: "USD_JPY", side: "BUY", size: "100", avg_price: "150.050", opened_at: 0, unrealized_pnl: "5", unrealized_pips: "0.5", protect: null, origin: "qrp", stop_known: true, ...extra });
+  const bare = { stop_price: null, take_price: null, size: "0", client_ids: [], covered: false };
+  for (const [lang, unknown, none] of [["ja", "損切りがあるか分かりません（QuantsDig の記録に書けないので、損切りを付けられたか分かりません。取引先の画面で確かめてください。）", "損切りが掛かっていません"],
+    ["en", "It is not known whether there is a stop-loss（QuantsDig cannot write to its ledger, so it is not known whether a stop-loss was put on. Check on the broker's screen.）", "No stop-loss is on it"]] as const) {
+    setLang(lang);
+    serve({ positions: positionsAnswer({ positions: [held("q1", { stop_known: false }), held("q2", { stop_known: false, protect: bare }), held("q3", {}), held("q4", { protect: bare })] as never }) });
+    render(<Desk />);
+    const rows = within(await screen.findByRole("table", { name: "建玉" })).getAllByRole("row").slice(1).map(r => r.textContent!);
+    expect(rows[0]).toContain(unknown);
+    expect(rows[1]).toContain(unknown);
+    for (const row of rows.slice(2)) { expect(row).toContain(none); expect(row).not.toContain(unknown.slice(0, 12)); }
+    cleanup();
+  }
+});
+
 it("lists the positions with add, half and all, marks one without a stop, and shows a stopped sequence in large type", async () => {
   const calls = serve({ orders: ordersAnswer({ plans: [{ plan_id: "p0", at: Date.now(), pair: "USD_JPY", action: "open", state: "STOPPED",
     stopped: { code: "PROTECT_NOT_ATTACHED", message: "損切りを付けられませんでした" },

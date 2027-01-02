@@ -48,7 +48,7 @@ it("says a plan stopped two minutes after its press on the screen left open, wit
   at.send = () => { at.plans = [plan("RUNNING")]; return [200, at.plans[0]]; };
   serve(at); render(<Screen />); await pass(100);
   await buy();
-  expect(screen.getByText("送りました（買い）。")).toBeTruthy();
+  expect(screen.getByText("送りました（買い）。損切り・利確はまだ付いていません。")).toBeTruthy();
   const before = count(at, LIST);
   await pass(120_000);
   expect(screen.queryByRole("button", { name: "確かめた" })).toBeNull();
@@ -58,7 +58,7 @@ it("says a plan stopped two minutes after its press on the screen left open, wit
   await pass(10_000);
   expect(screen.getByRole("button", { name: "確かめた" })).toBeTruthy();
   expect(screen.getAllByText(new RegExp(STOP)).length).toBeGreaterThan(0);
-  expect(screen.queryByText("送りました（買い）。")).toBeNull();
+  expect(screen.queryByText(/^送りました（買い）。/)).toBeNull();
   // Once it is over the list is read, once.
   expect(count(at, LIST)).toBe(before + 1);
   await pass(60_000);
@@ -113,14 +113,14 @@ it("reads the plans again after a press whose answer is an error, and not when n
   const error = (code: string, more: object = {}) => ({ error: { code, message: "x", ...more } });
   const at: At = { plans: [], asked: [] };
   serve(at); render(<Screen />); await pass(100);
-  expect(screen.getByText("今日はまだ出していません。")).toBeTruthy();
+  expect(screen.getByText("この24時間に出した注文はありません。")).toBeTruthy();
   const before = at.asked.length;
   at.send = () => [409, error("FX_AI_LIMIT")];
   await buy(); await pass(4_000);
   expect(at.asked.length).toBe(before);
   at.send = () => { at.plans = [plan("RUNNING")]; return [500, error("FX_ORDER_SENT_UNRECORDED", { words_code: "SENT_THEN_STOPPED", words_values: { what: "place" } })]; };
   await buy();
-  expect(screen.queryByText("今日はまだ出していません。")).toBeNull();
+  expect(screen.queryByText("この24時間に出した注文はありません。")).toBeNull();
   expect(screen.getByText(/新規（進行中）/)).toBeTruthy();
   expect(screen.getByText(/^注文は取引先へ渡しましたが/)).toBeTruthy();
 });
@@ -129,4 +129,68 @@ it("does not ask a Service from before this read for the whole list on the inter
   const at: At = { plans: [], older: true, asked: [] };
   serve(at); render(<Screen />); await pass(100); await pass(60_000);
   expect(at.asked).toEqual([LEDGER]);
+});
+
+it("does not say a press as not sent when QuantsDig was started again after it: what came of it is not known, beside the buttons and in the list", async () => {
+  const at: At = { plans: [], asked: [] };
+  at.send = () => { at.plans = [plan("RUNNING", { steps: [{ n: 1, kind: "MARKET", position_effect: "OPEN", side: "BUY", size: "100", state: "PLANNED", text: "成行で買う" }] })]; return [200, at.plans[0]]; };
+  serve(at); render(<Screen />); await pass(100);
+  await buy();
+  const message = "押した後に QuantsDig が起動し直されたので、この注文はここから送りません。";
+  at.plans = [plan("STOPPED", { stopped: { code: "PLAN_RESTARTED", message }, steps: [{ n: 1, kind: "MARKET", position_effect: "OPEN", side: "BUY", size: "100", state: "SKIPPED", reason: "NOT_SENT_RESTARTED", text: "成行で買う" }] })];
+  await pass(10_000);
+  expect(screen.getByText(new RegExp(message))).toBeTruthy();
+  expect(screen.getByText("注文の結果が分かりません。")).toBeTruthy();
+  expect(screen.queryByText(/送りました|^送っていません/)).toBeNull();
+  expect(screen.getByText(/^成行で買う — 不明/)).toBeTruthy();
+});
+
+it("says that the stop-loss is not on yet while the fills are confirmed, at the press and to one who did not press, until it is on or the plan stops", async () => {
+  const waits = (p: { steps: object[] }, more: object) => ({ ...p, steps: [p.steps[0], { ...p.steps[1], ...more }] });
+  const YET = /損切り・利確がまだ付いていません/, AT_PRESS = /^損切り・利確はまだ付いていません。/, steps = () => screen.getByText(/損切りを置く/).textContent;
+  for (const pressedHere of [true, false]) for (const ends of ["on", "split"]) {
+    const waiting = waits(plan("RUNNING"), { reason: "FILLS_UNCONFIRMED" }), at: At = { plans: pressedHere ? [] : [waiting], asked: [] };
+    at.send = () => { at.plans = [waiting]; return [200, waiting]; };
+    serve(at); render(<Screen />); await pass(100);
+    if (pressedHere) { await buy(); expect(screen.getByText(AT_PRESS)).toBeTruthy(); await pass(10_000); }
+    const asked = count(at, LIST);
+    expect(screen.getByText(YET).closest("[role=alert]")).toHaveTextContent("もう一度押さないでください。");
+    expect(steps()).toContain("約定の数量を確かめています");
+    expect(steps()).not.toContain("FILLS_UNCONFIRMED");
+    await pass(60_000);
+    expect(screen.getByText(YET)).toBeTruthy();
+    // The broker is not asked for more meanwhile.
+    expect(count(at, LIST)).toBe(asked);
+    at.plans = [ends === "on" ? { ...waits(waiting, { state: "PENDING" }), state: "DONE" }
+      : { ...waits(waiting, { state: "SKIPPED", reason: "SPLIT_FILLS_NO_STOP" }), state: "STOPPED", stopped: { code: "PROTECT_PARTIAL", message: "建玉 p0（50）・p1（50）には損切りが付いていません。" }, words_code: "PROTECT_SPLIT", words_values: { positions: "p0（50）・p1（50）" }, holds_ai: true }];
+    await pass(10_000);
+    expect(screen.queryByText(YET)).toBeNull();
+    expect(screen.queryByText(AT_PRESS)).toBeNull();
+    if (ends === "on") {
+      expect(steps()).toContain("受付済み");
+      expect(steps()).not.toContain("FILLS_UNCONFIRMED");
+      if (pressedHere) expect(screen.getByText("送りました（買い）。")).toBeTruthy();
+    } else {
+      expect(screen.getByText(/建玉 p0（50）・p1（50）には損切りが付いていません。/)).toBeTruthy();
+      expect(screen.getByRole("button", { name: "確かめた" })).toBeTruthy();
+      if (pressedHere) expect(screen.getByText(/もう一度押す前に、取引先の画面で注文と建玉を確かめてください。/)).toBeTruthy();
+    }
+    cleanup();
+  }
+});
+
+it("follows the words of a close that did not go through at the press too: the stop-loss waited for, put again, and then nothing said of it", async () => {
+  const WAITS = "決済が断られました。取引先に前の損切り・利確が残っている見込みなので、消えるのを待っています。付け直しの注文はまだ送っていません。", AGAIN = "決済が断られたので、外した損切り・利確を付け直しました。";
+  const refused = (notice?: string) => plan("DONE", { action: "close", notice, steps: [{ n: 1, kind: "CANCEL", state: "CANCELLED" }, { n: 2, kind: "MARKET", position_effect: "CLOSE", side: "SELL", size: "100", state: "REJECTED" }] });
+  const at: At = { plans: [], asked: [] }, strip = () => document.querySelector(".fx-order-strip")!.textContent;
+  at.send = () => { at.plans = [refused(WAITS)]; return [200, at.plans[0]]; };
+  serve(at); render(<Screen />); await pass(100);
+  await buy();
+  expect(strip()).toBe(`決済は通りませんでした。${WAITS}`);
+  at.plans = [refused(AGAIN)];
+  await pass(10_000);
+  expect(strip()).toBe(`決済は通りませんでした。${AGAIN}`);
+  at.plans = [refused()];
+  await pass(10_000);
+  expect(strip()).toBe("決済は通りませんでした。");
 });

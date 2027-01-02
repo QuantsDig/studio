@@ -1108,10 +1108,12 @@ impl App {
                 )
                 .unwrap_or_else(|| Err(Response::error(404, "NOT_FOUND", "no such API")))
             }
-            // Whether the ledgers of an account are there, and making a ledger that was made and is gone again (this screen only).
+            // Whether the ledgers of an account are there, and making a ledger that was made and is gone again (this screen only); and the
+            // person's word that a plan that holds an AI's new orders back was looked at.
             (_, ["fx", "ledger"])
             | (_, ["fx", "ledger", "restart"])
-            | (_, ["fx", "ledger", "checked"]) => {
+            | (_, ["fx", "ledger", "checked"])
+            | (_, ["fx", "orders", "checked"]) => {
                 let made_up = self.fx_orders_of(request, &body);
                 crate::fx_orders::route(
                     made_up.as_ref().map_or(&self.data_root, |s| &s.place),
@@ -3285,6 +3287,132 @@ mod tests {
                 "{method} {path}"
             );
         }
+    }
+
+    /// The person's word that they looked at a plan that holds an AI's new orders back (`POST /api/fx/orders/checked`) is reached at
+    /// this machine's own screen (it was once answered "no such API" here, and the hold never let go): it is refused to an AI and
+    /// without the person's confirmation, and with it the plan is let go of (the list stops saying it holds). A LAN peer does not reach it.
+    #[test]
+    fn the_person_lets_go_of_a_held_plan_through_the_door_of_the_screen() {
+        let (app, dir) = app(Some("192.168.1.0/24"));
+        let local = "127.0.0.1:8000";
+        let root = dir.path().join("data");
+        let first = qrp_data::Date::parse("2024-03-18").unwrap().0 as i64 * 86_400_000_000;
+        let bars: Vec<qrp_data::FxBar> = (0..180)
+            .map(|m| qrp_data::FxBar {
+                open_time: first + m * qrp_data::FX_MINUTE_MICROS,
+                bid: [150.0; 4],
+                ask: [150.002; 4],
+            })
+            .collect();
+        let plane = qrp_data::DataPlane::new(&root);
+        let mut ingest = plane.ingest().unwrap();
+        ingest.add_fx_bars("USD_JPY", &bars).unwrap();
+        ingest.publish().unwrap();
+        let on = Request {
+            body: json!({"human_confirmed": true, "on": true})
+                .to_string()
+                .into_bytes(),
+            ..request("127.0.0.1", "POST", "/api/fx/synthetic", local, None)
+        };
+        assert_eq!(app.handle(&on).status, 200);
+        let ask = |peer: &str, host: &str, method: &str, path: &str, body: Value| {
+            let response = app.handle(&Request {
+                body: body.to_string().into_bytes(),
+                ..request(peer, method, path, host, None)
+            });
+            (
+                response.status,
+                serde_json::from_slice::<Value>(&response.body).unwrap_or(Value::Null),
+            )
+        };
+        // A plan of the ledger of this account that stopped with an order of no known result: it holds an AI's new orders back.
+        let place = crate::fx_synthetic::dir(&root);
+        let ledger = crate::fx_orders::Ledger::new(&place, "x1");
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let step = json!({
+            "n": 1, "kind": "MARKET", "side": "BUY", "size": "100", "position_effect": "OPEN", "when": "NOW",
+            "client_id": "q-held-1", "state": "UNKNOWN", "text": "test",
+        });
+        crate::fx_orders::plan_line(
+            &ledger,
+            now,
+            &json!({
+                "kind": "plan", "plan_id": "held-plan", "account": "x1", "pair": "USD_JPY", "action": "open",
+                "pressed_at": now, "confirmed_at": now, "steps": [step], "auto": Value::Null, "at": now,
+            }),
+        )
+        .ok()
+        .expect("written");
+        crate::fx_orders::plan_line(
+            &ledger,
+            now,
+            &json!({"kind": "note", "plan_id": "held-plan", "stopped": {"code": "ORDER_UNKNOWN", "message": "test"}}),
+        )
+        .ok()
+        .expect("written");
+        let holds = || {
+            let (status, listed) = ask(
+                "127.0.0.1",
+                local,
+                "GET",
+                "/api/fx/orders?account=x1&ledger_only=1",
+                json!({}),
+            );
+            assert_eq!(status, 200, "{listed}");
+            let plan = listed["plans"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|p| p["plan_id"] == "held-plan")
+                .cloned();
+            plan.map(|p| p["holds_ai"] == true)
+        };
+        assert_eq!(holds(), Some(true));
+        let checked = |body: Value| ask("127.0.0.1", local, "POST", "/api/fx/orders/checked", body);
+        // Reached (not "no such API"), and not for an AI, not without the person's word, not for a plan that holds nothing.
+        let (status, answer) =
+            checked(json!({"account": "x1", "plan_id": "held-plan", "by": "webmcp:some-ai.1"}));
+        assert_eq!(
+            (status, &answer["error"]["code"]),
+            (403, &json!("HUMAN_ONLY")),
+            "{answer}"
+        );
+        let (status, answer) = checked(json!({"account": "x1", "plan_id": "held-plan"}));
+        assert_eq!(
+            (status, &answer["error"]["code"]),
+            (400, &json!("HUMAN_CONFIRMATION_REQUIRED")),
+            "{answer}"
+        );
+        let (status, answer) =
+            checked(json!({"account": "x1", "plan_id": "nothing", "human_confirmed": true}));
+        assert_eq!(
+            (status, &answer["error"]["code"]),
+            (404, &json!("FX_HELD_PLAN_NOT_FOUND")),
+            "{answer}"
+        );
+        assert_eq!(holds(), Some(true));
+        // The person's word: let go of.
+        let (status, answer) =
+            checked(json!({"account": "x1", "plan_id": "held-plan", "human_confirmed": true}));
+        assert_eq!(status, 200, "{answer}");
+        assert_eq!(answer["checked"], true);
+        assert_eq!(holds(), Some(false));
+        // Not at the door of a LAN peer.
+        let (status, answer) = ask(
+            "192.168.1.20",
+            "192.168.1.5:8000",
+            "POST",
+            "/api/fx/orders/checked",
+            json!({"account": "x1", "plan_id": "held-plan", "human_confirmed": true}),
+        );
+        assert_eq!(
+            (status, &answer["error"]["code"]),
+            (403, &json!("LAN_LOCAL_ONLY"))
+        );
     }
 
     /// The made-up currency pair beside the real ones (runtime.md §1.6.2): turned on and off at
@@ -5841,6 +5969,14 @@ mod tests {
             // missing); through public-origin the answer is the same one.
             let here = app.handle(&asked("127.0.0.1", local, None, method, path));
             assert!(![403, 405].contains(&here.status), "{method} {path}");
+            // The doors of the orders are there: an answer of "no such API" is a door that the dispatch does not reach.
+            if path.starts_with("/api/fx/")
+                && !path.contains("/ticks/")
+                && !path.contains("/watch/")
+            {
+                let said: Value = serde_json::from_slice(&here.body).unwrap_or_default();
+                assert_ne!(said["error"]["message"], "no such API", "{method} {path}");
+            }
             let there = app.handle(&asked("127.0.0.1", public, page, method, path));
             // The time an answer took (the bars of seconds carry it) and the time the made minutes are as of (the live route) are
             // their own each time.
