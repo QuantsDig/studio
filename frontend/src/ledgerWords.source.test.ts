@@ -1,5 +1,6 @@
 import { expect, it } from "vitest";
-import { BEHIND_WORDS, GUARD_WORDS, guardWords } from "./FxLedger";
+import { BEHIND_WORDS, GUARD_WORDS, damagedText, guardWords, refusalText } from "./FxLedger";
+import { ApiError } from "./api";
 import { LEDGER_UNREAD_WORDS, wordsOf } from "./FxOrderTicket";
 import { setLang } from "./i18n";
 import { en } from "./i18n/en";
@@ -112,17 +113,37 @@ it("has the Japanese sentences of those codes, word for word, as the screen keep
   expect(guardWords(theJa("fxl.behind.words"), "LEDGER_BEHIND", values)).toBe(theJa("fxl.behind.words"));
 });
 
-// What is stopped while a ledger cannot be read or cannot be found is said the same by the Service (the mail and LINE, the refusal) and the screen (the band, the refusal):
+// What is stopped while a ledger cannot be read, cannot be found or has a damaged line is said the same by the Service (the mail and LINE, the refusal) and the screen (the band, the refusal):
 // new orders, closes and the checks of sent orders. Each ledger's own: a manual ledger stops the manual ones and an automatic ledger the automatic ones, so no sentence says "automatic" for both.
 it("says what is stopped while the ledger cannot be read in the words of the Service's mail, refusal and the screen's band", () => {
   const clause = "新しい注文も、決済も、送った注文の見回りも止めて";
   const auto = fs.readFileSync("../crates/qrp-cli/src/fx_auto.rs", "utf8"), orders = source();
-  expect(auto.split(clause).length - 1, "LEDGER_UNREAD_TEXT and LEDGER_MISSING_TEXT").toBe(2);
-  expect(orders.split(clause).length - 1, "FX_LEDGER_MISSING").toBe(1);
+  // The mail and LINE: each of the three has it, once, and no other sentence of the file does.
+  const texts = ["LEDGER_UNREAD_TEXT", "LEDGER_MISSING_TEXT", "LEDGER_DAMAGED_TEXT"];
+  for (const name of texts) {
+    const text = new RegExp(`const ${name}: &str = "([^"]*)";`).exec(auto)?.[1];
+    expect(text, `fx_auto.rs no longer has \`const ${name}: &str = "…";\` where this test reads it`).toBeDefined();
+    expect(text!.split(clause).length - 1, name).toBe(1);
+  }
+  expect(auto.split(clause).length - 1, texts.join(", ")).toBe(texts.length);
+  // The refusals: the ledger not found, and the one with a damaged line (its message, beside the code the screen reads).
+  const missing = /"FX_LEDGER_MISSING",\s*"([^"]*)"/.exec(orders)?.[1], damaged = /"message": format!\("([^"]*)"\),\s*"words_code": "LEDGER_DAMAGED"/.exec(orders)?.[1];
+  expect(missing, "the message of FX_LEDGER_MISSING").toContain(clause);
+  expect(damaged, "the message of FX_LEDGER_UNREADABLE with LEDGER_DAMAGED").toContain(clause);
+  expect(orders.split(clause).length - 1, "FX_LEDGER_MISSING and LEDGER_DAMAGED").toBe(2);
   expect(auto + orders).not.toContain("決済や送った注文の見回り");
   const words = ja as Record<string, string>;
   for (const key of ["fxl.band.missing", "fxl.band.unreadable", "fxl.refused.missing", "fxl.refused.unreadable"]) {
     expect(words[key], key).toContain(clause);
     expect((en as Record<string, string>)[key], key).toContain("New orders, closes and the checks of sent orders are paused");
+  }
+  // The damaged line, as the screen puts it together: the band (manual and automatic) and the refusal of a press, the line told or not.
+  const said = (line: number | null) => [
+    ...(["manual", "auto"] as const).map(ledger => damagedText({ month: "2027-01.ndjson", line }, { account: "a", kind: "k", ledger })),
+    refusalText(new ApiError(503, "", "FX_LEDGER_UNREADABLE", { error: { words_code: "LEDGER_DAMAGED", words_values: { month: "2027-01.ndjson", line } } })),
+  ];
+  for (const [lang, words] of [["ja", clause], ["en", "New orders, closes and the checks of sent orders are paused"]] as const) {
+    setLang(lang);
+    try { for (const text of [...said(3), ...said(null)]) { expect(text).toContain("2027-01.ndjson"); expect(text).toContain(words); } } finally { setLang("ja"); }
   }
 });
