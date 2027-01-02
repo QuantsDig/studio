@@ -28,7 +28,7 @@ use qrp_data::DataPlane;
 use serde_json::{Value, json};
 
 use super::csv_compare_test::{
-    CODES, DATASET, HANDS_ON, Template, plane_with_prices, shown, trades,
+    CODES, DATASET, HANDS_ON, Template, at, plane_with_prices, shown, trades,
 };
 use super::story_test::jst;
 use super::{Progress, Request, fetch, resolve};
@@ -1114,4 +1114,128 @@ fn a_check_read_in_several_calls_names_a_span_that_covers_the_differences_of_all
         "{all}"
     );
     assert_eq!(sum(&answers, "differ"), 2 * codes);
+}
+
+#[test]
+fn an_ordinary_intake_after_a_check_still_takes_in_the_rows_it_has_not_taken_in() {
+    // One code, three periods taken in; then the file replaces 03-04 (same publication time, so an
+    // ordinary intake does not ask for it) and gains 03-06, which nothing has taken in yet. A check
+    // (of the whole file, or of a span) tells both and leaves the progress and the data alone; the
+    // ordinary intake after it takes in 03-06, not 03-04; the check after that still tells 03-04.
+    let row = |day: &str, value: u32| {
+        format!("1301,2026-03-{day},2026-03-{day}T16:00:00+09:00,{value}\n")
+    };
+    let first = format!("{}{}{}", row("03", 7), row("04", 8), row("05", 9));
+    let second = format!(
+        "{}{}{}{}",
+        row("03", 7),
+        row("04", 80),
+        row("05", 9),
+        row("06", 10)
+    );
+    for span in [None, Some(("2026-03-04", "2026-03-07"))] {
+        let (_root, plane) = plane_with_prices(2);
+        let sample = Template::new("my_daily", &first);
+        let relation = sample.relation();
+        let mut progress = Progress::default();
+        // 1. The first intake: three rows, the last period 03-05.
+        let (took, _) = intake(&sample, &plane, &mut progress, "03-05 19:00", None);
+        assert_eq!(took.rows, 3, "{span:?}");
+        let kept = progress.clone();
+        let shown_first = at(&[
+            ("2026-03-03", 7.0),
+            ("2026-03-04", 8.0),
+            ("2026-03-05", 9.0),
+        ]);
+        assert_eq!(shown(&plane, &relation, "1301", "03-31 00:00"), shown_first);
+        // 2. The file changes.
+        sample.rows(&second);
+        // 3. The check: 03-04 differs, 03-06 is not shown; nothing is stored, the progress is as it was.
+        let rows_before = plane
+            .open_view()
+            .unwrap()
+            .declared(&relation)
+            .map(|d| d.rows());
+        let (_, checked) = match span {
+            None => check_read(&sample, &plane, &progress, "03-06 19:00"),
+            Some((from, to)) => {
+                check_read_span(&sample, &plane, &progress, "03-06 19:00", from, to)
+            }
+        };
+        assert_eq!(
+            (
+                sum(&checked, "differ"),
+                sum(&checked, "missing"),
+                sum(&checked, "rows")
+            ),
+            (1, 1, 0),
+            "{span:?}"
+        );
+        assert_eq!(
+            plane
+                .open_view()
+                .unwrap()
+                .declared(&relation)
+                .map(|d| d.rows()),
+            rows_before,
+            "{span:?}: a check stores nothing"
+        );
+        assert_eq!(progress, kept, "{span:?}: and keeps the progress");
+        assert_eq!(
+            shown(&plane, &relation, "1301", "03-31 00:00"),
+            shown_first,
+            "{span:?}"
+        );
+        // 4. The ordinary intake: it asks from the last period it read (03-05), so it takes in the
+        // one row it has not taken in (03-06) and not the replaced value of 03-04.
+        let (took, _) = intake(&sample, &plane, &mut progress, "03-06 19:00", None);
+        assert!(took.ordinary, "{span:?}");
+        assert_eq!(
+            (took.rows, took.same),
+            (1, 1),
+            "{span:?}: 03-06 is new, 03-05 is the same"
+        );
+        assert_ne!(progress, kept, "{span:?}: the progress goes on to 03-06");
+        assert_eq!(
+            shown(&plane, &relation, "1301", "03-31 00:00"),
+            at(&[
+                ("2026-03-03", 7.0),
+                ("2026-03-04", 8.0),
+                ("2026-03-05", 9.0),
+                ("2026-03-06", 10.0)
+            ]),
+            "{span:?}: 03-06 is shown, 03-04 is as it was"
+        );
+        // 5. The check again: 03-04 is still told; 03-06 is shown now.
+        let (_, again) = check_read(&sample, &plane, &progress, "03-06 20:00");
+        assert_eq!(
+            (
+                sum(&again, "checked"),
+                sum(&again, "differ"),
+                sum(&again, "missing")
+            ),
+            (4, 1, 0),
+            "{span:?}"
+        );
+    }
+}
+
+#[test]
+fn a_check_names_at_most_five_examples_however_many_keys_differ() {
+    // One code, eight days taken in; then the first `n` days are replaced (one more in the value).
+    // The check counts all `n` and names five at most; with five or fewer it names each.
+    for n in [1_u64, 4, 5, 6, 8] {
+        let root = tempfile::tempdir().unwrap();
+        let plane = DataPlane::new(root.path());
+        let sample = Template::new("my_daily", &generated(1, 0, 8, None));
+        let mut progress = Progress::default();
+        intake(&sample, &plane, &mut progress, "06-01 19:00", None);
+        sample.rows(&generated_many(1, 0, 8, &(0..n).collect::<Vec<_>>()));
+        let (_, answers) = check_read(&sample, &plane, &progress, "06-02 19:00");
+        assert_eq!(answers.len(), 1, "one call is enough for eight rows");
+        assert_eq!(sum(&answers, "checked"), 8);
+        assert_eq!(sum(&answers, "differ"), n, "n = {n}");
+        let examples = answers[0]["examples"].as_array().unwrap();
+        assert_eq!(examples.len() as u64, n.min(5), "n = {n}");
+    }
 }
