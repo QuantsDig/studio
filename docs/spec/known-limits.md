@@ -413,6 +413,15 @@
 - 出典: `provider_history.rs` の `fetch` の説明、K19、K41。
 - 参照する警告: なし
 
+### K44 保存した試算の記録を読み戻して作る結果（口座の再生 `account`・比べる `compare` の現金）は、16〜17桁の小数の最後の桁が読み方で1つずれ得る
+- 種別: 近似／状態: 現行（2027-01-02）／対象: QQL（`account`、`compare` の現金。試算の記録を読み戻して作る結果）
+- エンジンの扱い: 口座の再生（`account`）と、比べる（`compare`）の判断日の現金は、試算が書いた記録ファイルを読み戻して作る。読みは `serde_json` の既定で、16〜17桁の小数の一部を最後の桁で1つずらす（`float_roundtrip` は、全体で有効にすると `qrp-qql` の試験2本の値が変わるので、有効にしていない）。同じ版・同じデータなら、読みが決まっているので、毎回同じ値・同じ digest になる。試算本体（`portfolio` の各流し方の成績など）はメモリの値から作るので、この読みに影響されない。MCP の道具が Service の答えを読む所だけは、別の読み（`exact_json`）で最も近い値に読む。
+- 現実: 読み戻した値から作る結果の最後の桁は、正確に読んだ値とずれ得る。読みを変えた版では、既に履歴に保存してある `account` の digest と流し直した digest が変わり、`same_as_history` が偽になり得る（`compare` は、測った例では中身も digest も変わらなかったが、判断日の現金も読み戻した値から作るので、読み戻した値の最後の桁がずれる入力では、中身も digest も変わり得る【未確認】）。digest は結果の本体だけを見て、結果ページの図のための系列（`series`）と図の定義は含まないので、それらだけが変わっても `same_as_history` は真のままになる（その形に作ってある。測った例では、比べる1本の応答は、時刻と図のファイルの置き場を除いて同じだった）。
+- 偏りの向き: 【未確認】ずれの大きさは最後の桁（相対で 1e-16 ほど）で、向きは測っていない。
+- 測定: 【事実】2027-01-02、合成の日本株（終値を、整数円のものと、長い小数のものの2通り）、Linux の debug ビルドで、`crates/qrp-cli/tests/mcp_strategy.rs` の3本（`the_default_reader_reads_some_long_decimals_one_bit_apart_and_the_digest_follows`・`the_records_of_a_preview_have_numbers_the_default_reader_reads_one_bit_apart`・`a_compare_and_an_account_run_again_from_the_history_are_the_same_as_history`）が確かめた。固定の数列の16文字以上の最短表記 198,327 件のうち 20,378 件（約10%）が、既定の読みで最後の桁がずれる。試算の記録ファイルの小数のうち、ずれた数（ずれた数/小数の数）は、整数円の終値では寄与 30/764 だけ（約定・注文・評価額・保有は 0）、長い小数の終値では寄与 58/740・約定 28/206・注文 12/206・評価額 6/110・保有 2/110。別のビルドで確かめた（既定のビルドが保存した履歴を、`float_roundtrip` を有効にしたビルドで流し直した。main b2be1e1f と、その前の 899cb143 の両方）: 整数円の終値は比べる1本・口座とも `same_as_history` が真、長い小数の終値は比べる1本が真（応答の数は時刻と図のファイルの置き場を除いて同じ）、口座が偽（`final_equity`・`max_drawdown`・`total_return` など8つの数の最後の桁が変わり digest も変わる）。実データ、Mac・Windows、`serde_json::from_*` を使う他の道は【未確認】。
+- 出典: qql.md 2.11（`account`）・`crates/qrp-cli/src/exact_json.rs` の先頭の説明。
+- 参照する警告: なし。
+
 ## 規約
 
 規約の「現実」は、近似のような食い違いではなく、その取り決めが置き換えている前提を書く。
