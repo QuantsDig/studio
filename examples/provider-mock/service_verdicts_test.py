@@ -21,8 +21,11 @@ import importlib.util
 import json
 import os
 import re
+import shlex
+import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -112,6 +115,12 @@ class Mirror(unittest.TestCase):
                 self.assertEqual(got, case["verdict"], "%s: %s" % (name, case["case"]))
 
 
+def start_command(words):
+    """pit_check.py の --provider に渡す1本の文字列(空白・引用符を含む語は引用符で囲む)。pit_check.py の読み方に合わせる:
+    Windows は語を "" で囲む(subprocess.list2cmdline)、それ以外は shlex の引用符。"""
+    return subprocess.list2cmdline(words) if os.name == "nt" else shlex.join(words)
+
+
 def run_tool(args, mistake):
     env = dict(os.environ, MISTAKE=mistake, PYTHONDONTWRITEBYTECODE="1")
     proc = subprocess.run([sys.executable] + args, capture_output=True, text=True, encoding="utf-8", env=env, cwd=HERE)
@@ -131,7 +140,20 @@ class Mistakes(unittest.TestCase):
             self.assertEqual(code, 1 if failed else 0, case["mistake"])
 
     def test_pit_check_says_what_it_says_of_each_mistake(self):
-        command = "%s %s" % (sys.executable, self.provider)
+        self.pit_check_says_what_it_says_of_each_mistake(self.provider)
+
+    def test_the_same_when_the_provider_and_python_are_in_a_path_with_spaces_and_japanese(self):
+        # --provider は1本の文字列なので、空白・日本語・引用符のあるパスは、引用符で囲んで渡す(provider-series の README)。
+        folder = tempfile.mkdtemp(prefix="空白 と 日本語 's ")
+        try:
+            moved = os.path.join(folder, "my provider.py")
+            shutil.copyfile(self.provider, moved)
+            self.pit_check_says_what_it_says_of_each_mistake(moved)
+        finally:
+            shutil.rmtree(folder, ignore_errors=True)
+
+    def pit_check_says_what_it_says_of_each_mistake(self, provider):
+        command = start_command([sys.executable, provider])
         for case in self.cases:
             code, text = run_tool([os.path.join(SERIES, "pit_check.py"), "--provider", command, "--env-pass", "MISTAKE"], case["mistake"])
             lines = [line for line in text.splitlines() if re.match(r"(合格|失敗|注意)\s+C0 ", line)]

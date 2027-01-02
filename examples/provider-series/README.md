@@ -53,7 +53,13 @@ python3 examples/provider-series/pit_check.py --dry-run --provider "python3 mine
 
 自分のプロバイダーには `--provider "起動コマンド"` を付けます。取得元の「今」を環境変数で決める入口(上の節)があれば、`--now-env 名前` と、時刻の順に2つ以上の `--now`(UTC の RFC 3339)を付けると、C1〜C5 を全部見ます。入口が無いときは実時計で C1・C2・C3・C5 の一部だけを見て、C4 は `--live-wait 秒`(時間をあけた2回の読み)を付けた時だけ見ます。
 
-空白を含むパスは、コマンド全体を1つの文字列にして、中のパスを引用符で囲みます。PowerShell の例:
+空白・日本語・引用符を含むパスは、コマンド全体を1つの文字列にして、中のパスを引用符で囲みます(このキット自身を空白のある場所に置いた時の、`python3`・`python` のパスも同じです)。macOS・Linux の例(パスの空白を `'…'` で囲む):
+
+```
+python3 examples/provider-series/pit_check.py --provider "python3 '/home/me/my provider/provider.py'"
+```
+
+PowerShell の例:
 
 ```
 python .\pit_check.py --provider '"C:\Program Files\My Provider\provider.exe" --readonly' --now-env MY_SOURCE_NOW --now 2026-03-02T00:00:00Z --now 2026-03-05T00:00:00Z --provider-json "C:\Program Files\My Provider\provider.json"
