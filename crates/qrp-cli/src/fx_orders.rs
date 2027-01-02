@@ -1031,6 +1031,11 @@ fn parsed(bytes: &[u8], month: &Path, from_start: bool) -> std::io::Result<(Vec<
     for (at, raw) in bytes.split(|&b| b == b'\n').enumerate() {
         // The lines are nearly all JSON: what is not is looked at after it failed to be read.
         if let Ok(line) = serde_json::from_slice::<Value>(raw) {
+            // A plan is written with its steps (at least the one). One with none is a line whose words were changed (the key of
+            // its steps, a bracket): the looks take its first step, and one that is not there stopped them at every look.
+            if line["kind"] == "plan" && line["steps"].as_array().is_none_or(Vec::is_empty) {
+                return Err(damaged(at));
+            }
             lines.push(line);
         } else if raw.iter().all(u8::is_ascii_whitespace) {
             continue;
@@ -5488,11 +5493,63 @@ fn look_at(
         if !dir.is_dir() && !made(&dir).unwrap_or(true) {
             continue;
         }
-        still |= look_account(data_root, &account, &venue, now, tell, &|line| {
-            crate::fx_view::fx_log(data_root, line)
-        });
+        still |= guarded_look(
+            &format!("manual/{}/{}", data_root.display(), account.account_id),
+            tell,
+            &|line| crate::fx_view::fx_log(data_root, line),
+            || {
+                look_account(data_root, &account, &venue, now, tell, &|line| {
+                    crate::fx_view::fx_log(data_root, line)
+                })
+            },
+        );
     }
     still
+}
+
+/// How long a look at one account may go on panicking before the person is told.
+const LOOK_PANIC_TELLS_MS: i64 = 120_000;
+
+/// Each account (by its key) whose look panics at every look: since when, how many looks, and whether the person was told.
+static LOOK_PANICS: Mutex<BTreeMap<String, (i64, u64, bool)>> = Mutex::new(BTreeMap::new());
+
+const LOOK_PANIC_SUBJECT: &str = "QuantsDig 為替の注文の見回りが、ある口座で失敗し続けています";
+const LOOK_PANIC_TEXT: &str = "為替の注文の見回りが、ある口座で続けて失敗しています（QuantsDig の中のエラー）。その口座の建玉の管理（損切りの付け直し・決済など）が動いていないかもしれません。取引先に置いた損切り・利確の注文は、そのまま残っています。取引先の画面で、建玉と注文を確かめてください。";
+
+/// The look at one account, so that a panic in it does not keep the looks at the accounts after it (the look goes through every
+/// account in turn) from being made: the look is made again at the next, counted, and written to the log (the first time and then
+/// every hundredth), and the person is told once when every look of it has panicked for [`LOOK_PANIC_TELLS_MS`]. No account, path
+/// or word of the panic is in the line or the text. Whether it is to be looked at again.
+pub(crate) fn guarded_look(
+    key: &str,
+    tell: &dyn Fn(&str, &str),
+    write: &dyn Fn(Value),
+    look: impl FnOnce() -> bool,
+) -> bool {
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(look));
+    let mut all = lock(&LOOK_PANICS);
+    match panicked {
+        Ok(again) => {
+            if !all.is_empty() && all.remove(key).is_some() {
+                write(json!({"event": "fx_look_panicked", "state": "end"}));
+            }
+            again
+        }
+        Err(_) => {
+            let now = crate::clock::now_millis() as i64;
+            let one = all.entry(key.to_owned()).or_insert((now, 0, false));
+            one.1 += 1;
+            if one.1 % 100 == 1 {
+                write(json!({"event": "fx_look_panicked", "state": "begin", "looks": one.1}));
+            }
+            if !one.2 && now - one.0 >= LOOK_PANIC_TELLS_MS {
+                one.2 = true;
+                write(json!({"event": "fx_look_panicked_long"}));
+                tell(LOOK_PANIC_SUBJECT, LOOK_PANIC_TEXT);
+            }
+            true
+        }
+    }
 }
 
 /// The look at one account: its plans are taken on, a look that failed is made again, and the person is told of a plan that
