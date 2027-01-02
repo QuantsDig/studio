@@ -2221,7 +2221,7 @@ fn the_lines_kept_are_the_lines_of_the_files() {
     let dir = tempfile::tempdir().unwrap();
     let ledger = Ledger::at(dir.path().join("ledger"), "a");
     let same = || {
-        let whole = read_whole(&ledger.months().unwrap()).unwrap();
+        let whole = read_whole(&ledger.months().unwrap()).unwrap().0;
         assert_eq!(*ledger.lines().ok().unwrap(), whole);
         whole.len()
     };
@@ -2235,7 +2235,7 @@ fn the_lines_kept_are_the_lines_of_the_files() {
     );
     assert_eq!(same(), 1);
     assert!(kept());
-    // Lines added behind what was read, and a line that is not JSON among them.
+    // Lines added behind what was read, and a line cut off (not whole JSON) among them.
     let month = dir
         .path()
         .join("ledger")
@@ -2251,7 +2251,7 @@ fn the_lines_kept_are_the_lines_of_the_files() {
                 .append(true)
                 .open(&month)
                 .unwrap();
-            file.write_all(b"not a line\n").unwrap();
+            file.write_all(b"{\"kind\":\"no\n").unwrap();
         }
         assert_eq!(same(), n);
     }
@@ -2314,6 +2314,8 @@ fn the_lines_kept_have_a_most() {
         reads: 0,
         known: BTreeSet::new(),
         marks: BTreeMap::new(),
+        cut: BTreeSet::new(),
+        fresh: BTreeSet::new(),
     };
     let read = |keep: &mut Keep, ledger: &Ledger| {
         keep.read(&ledger.dir, &ledger.months().unwrap()).unwrap()
@@ -2370,7 +2372,7 @@ fn a_line_cut_off_leaves_out_only_itself() {
     };
     assert_eq!(numbers(&ledger.lines().ok().unwrap()), [1, 2, 3]);
     assert_eq!(
-        numbers(&read_whole(&ledger.months().unwrap()).unwrap()),
+        numbers(&read_whole(&ledger.months().unwrap()).unwrap().0),
         [1, 2, 3]
     );
     // Nothing written before was taken away, and the cut line was closed once.
@@ -3758,6 +3760,491 @@ fn an_entry_found_gone_before_the_cancel_says_what_was_filled_or_nothing() {
 /// empty ledger. Read as empty, it showed no plan and no order whose result was unknown, and a second market order went out.
 mod unread {
     use super::*;
+
+    /// Which lines of a ledger are left out as cut off by a stop, and which make it unreadable.
+    #[test]
+    fn a_line_that_is_not_json_is_left_out_only_when_it_was_cut_off() {
+        let path = Path::new("2026-12.ndjson");
+        let read = |bytes: &[u8]| parsed(bytes, path, true).map(|(lines, _)| lines);
+        let ok = |bytes: &[u8]| read(bytes).unwrap().len();
+        // Cut off: the start of a JSON text, ended early (at the end of the file or closed by the next line); an empty line;
+        // zeros a power cut leaves; a line of JSON that this version does not know the kind of is a line.
+        assert_eq!(
+            ok(b"{\"kind\":\"note\"}\n{\"kind\":\"ste\n{\"kind\":\"note\"}\n"),
+            2
+        );
+        assert_eq!(ok(b"{\"kind\":\"note\"}\n{\"kind\":\"step\",\"at\":"), 1);
+        assert_eq!(ok(b"{\"kind\":\"note\"}\n\n\r\n{\"kind\":\"x\"}\r\n"), 2);
+        assert_eq!(ok(b"{\"kind\":\"note\"}\n{\"kind\":\"no\0\0\0"), 1);
+        assert_eq!(ok(b"{\"kind\":\"note\"}\n\0\0\0\0\n{\"kind\":\"x\"}\n"), 2);
+        assert_eq!(ok(b"{\"kind\":\"something-new\",\"n\":1}\n[1,2]\n"), 2);
+        // Cut inside a character (the first two bytes of a three-byte one).
+        let mut cut = b"{\"kind\":\"".to_vec();
+        cut.extend_from_slice(&"日".as_bytes()[..2]);
+        assert_eq!(ok(&cut), 0);
+        // Not cut off: a byte changed in a line (same length), a line joined to a cut one, something that is not JSON, and bytes that
+        // are not text in the middle of a line.
+        for bad in [
+            &b"{\"kind\":\"note\"}\nX\"kind\":\"step\"}\n"[..],
+            &b"{\"kind\":\"note\"}\n{\"kind\":\"st{\"kind\":\"note\"}\n"[..],
+            &b"{\"kind\":\"note\"}\nnot a line\n"[..],
+            &b"{\"kind\":\"note\"}\n{\"kind\":\"\xff\"}\n"[..],
+            &b"{\"kind\":\"note\"}\n{\"kind\":\"x\"}}\n"[..],
+        ] {
+            let error = read(bad).unwrap_err();
+            let text = error.to_string();
+            // Where, and nothing of the line.
+            assert!(text.contains("2026-12.ndjson の 2 行目"), "{text}");
+            assert!(!text.contains("step") && !text.contains("note"), "{text}");
+        }
+        // The number of the line is not said for lines read on from what was kept.
+        let error = parsed(b"{\"kind\":\"x\"}\nX\n", path, false).unwrap_err();
+        assert!(
+            error.to_string().contains("後から足された壊れた行"),
+            "{error}"
+        );
+    }
+
+    /// A line of the ledger that is damaged (one byte, the length kept, so that no mark says it) makes the ledger unreadable, whether
+    /// its lines were kept or not, and not the ledger only on the first read: one cut off by a stop, and closed by the next line,
+    /// does not.
+    #[test]
+    fn a_damaged_line_makes_the_ledger_unreadable_whether_its_lines_are_kept_or_not() {
+        let desk = Desk::new();
+        let (_, plan) = desk.arm(buy(None));
+        desk.press(&plan);
+        let ledger = Ledger::new(desk.dir.path(), &desk.account.account_id);
+        let month = ledger.months().unwrap().pop().unwrap();
+        assert!(ledger.lines().is_ok());
+        assert!(lock(&KEEP).ledgers.contains_key(&ledger.dir), "kept");
+        let (_, second) = desk.arm(buy(None));
+        let sure = std::fs::read_to_string(&month).unwrap();
+        // One line of the plan is damaged, in place. Kept: the file written again is read again (its time is not the time kept).
+        let damaged = sure.replacen('{', "X", 1);
+        assert_eq!(damaged.len(), sure.len());
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&month, &damaged).unwrap();
+        for kept in [true, false] {
+            if !kept {
+                forgotten(&ledger.dir);
+            }
+            let (status, error) = body(Err(ledger.lines().expect_err("damaged")));
+            assert_eq!(
+                (status, &error["error"]["code"]),
+                (503, &json!("FX_LEDGER_UNREADABLE")),
+                "kept: {kept}"
+            );
+            let message = error["error"]["message"].as_str().unwrap();
+            assert!(
+                message.contains(".ndjson の 1 行目が壊れています"),
+                "{message}"
+            );
+        }
+        // Nothing is sent or planned from it, a press included (the plan was shown before).
+        let sent = desk.fake.placed().len();
+        let (status, _) = desk.press(&second);
+        assert_eq!(status, 503);
+        assert_eq!(desk.fake.placed().len(), sent);
+        // Put back: read again, as it was.
+        std::fs::write(&month, &sure).unwrap();
+        forgotten(&ledger.dir);
+        assert!(ledger.lines().is_ok());
+        // A damaged line added behind what was kept is found by the read of what was added.
+        assert!(lock(&KEEP).ledgers.contains_key(&ledger.dir), "kept");
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&month)
+            .unwrap();
+        file.write_all(b"not a line\n").unwrap();
+        assert_eq!(body(Err(ledger.lines().expect_err("damaged"))).0, 503);
+        // A line cut off, and closed by the next line written: the ledger reads on, with every line of its own.
+        std::fs::write(&month, &sure).unwrap();
+        forgotten(&ledger.dir);
+        let whole = ledger.lines().ok().unwrap().len();
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&month)
+            .unwrap();
+        file.write_all(b"{\"kind\":\"step\",\"plan_id\":\"x")
+            .unwrap();
+        assert_eq!(ledger.lines().ok().unwrap().len(), whole);
+        assert!(ledger.append(T0, json!({"kind": "note", "n": 1})).is_ok());
+        forgotten(&ledger.dir);
+        assert_eq!(ledger.lines().ok().unwrap().len(), whole + 1);
+    }
+
+    /// One byte of a manual ledger changed, at every place of every line (to a letter, to a line end, to a zero): the ledger cannot
+    /// be read, or it holds every plan it did. The end of a line, and the quote that closes its last text, make a line look cut off,
+    /// and such a line is left out only when nothing refers to what it was.
+    #[test]
+    fn a_byte_changed_anywhere_leaves_the_ledger_unreadable_or_with_its_plans() {
+        let desk = Desk::new();
+        let (_, plan) = desk.arm(buy(None));
+        desk.press(&plan);
+        let ledger = Ledger::new(desk.dir.path(), &desk.account.account_id);
+        let month = ledger.months().unwrap().pop().unwrap();
+        let whole = std::fs::read(&month).unwrap();
+        let ids = |lines: &[Value]| -> Vec<String> {
+            fold(lines)
+                .0
+                .iter()
+                .map(|p| p.plan["plan_id"].to_string())
+                .collect()
+        };
+        let before = ids(&ledger.lines().ok().unwrap());
+        assert_eq!(before.len(), 1);
+        let (mut stopped, mut left_out) = (0, 0);
+        for at in 0..whole.len() {
+            for byte in [b'X', b'\n', 0_u8] {
+                let mut damaged = whole.clone();
+                damaged[at] = byte;
+                if damaged.split(|&b| b == b'\n').all(|l| {
+                    l.iter().all(u8::is_ascii_whitespace)
+                        || serde_json::from_slice::<Value>(l).is_ok()
+                }) {
+                    continue;
+                }
+                std::fs::write(&month, &damaged).unwrap();
+                forgotten(&ledger.dir);
+                match ledger.lines() {
+                    Err(error) => {
+                        assert_eq!(body(Err(error)).0, 503, "{at} {byte}");
+                        stopped += 1;
+                    }
+                    Ok(lines) => {
+                        assert_eq!(
+                            ids(&lines),
+                            before,
+                            "a plan left out for a change at {at} -> {byte}"
+                        );
+                        left_out += 1;
+                    }
+                }
+            }
+        }
+        assert!(stopped > 0 && left_out > 0, "{stopped} {left_out}");
+    }
+
+    /// A line cut off in the middle of the ledger (a write that stopped, closed by the next) and what comes after it: when no line
+    /// refers to what it was, the ledger reads on; when one does (it may be a plan whose order went out), it cannot be read.
+    #[test]
+    fn a_cut_line_in_the_middle_is_left_out_only_when_no_line_refers_to_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Ledger::at(dir.path().join("ledger"), "q");
+        assert!(
+            ledger
+                .append(
+                    T0,
+                    json!({"kind": "plan", "plan_id": "p1", "steps": [{"n": 1}]})
+                )
+                .is_ok()
+        );
+        let month = ledger.months().unwrap().pop().unwrap();
+        let add = |bytes: &[u8]| {
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&month)
+                .unwrap();
+            file.write_all(bytes).unwrap();
+        };
+        // A plan cut off, and a line of another plan after it: nothing refers to the cut one.
+        add(b"{\"kind\":\"plan\",\"plan_id\":\"p2\",\"ste");
+        assert!(
+            ledger
+                .append(
+                    T0,
+                    json!({"kind": "step", "plan_id": "p1", "n": 1, "set": {}})
+                )
+                .is_ok()
+        );
+        forgotten(&ledger.dir);
+        assert_eq!(fold(&ledger.lines().ok().unwrap()).0.len(), 1);
+        // A line of the plan that was cut off: what it was may have been sent.
+        assert!(
+            ledger
+                .append(
+                    T0,
+                    json!({"kind": "step", "plan_id": "p2", "n": 1, "set": {}})
+                )
+                .is_ok()
+        );
+        forgotten(&ledger.dir);
+        assert_eq!(
+            body(Err(ledger
+                .lines()
+                .expect_err("refers to a plan with no line")))
+            .0,
+            503
+        );
+        // Kept lines: the line that refers is added behind what was read.
+        std::fs::write(&month, b"").unwrap();
+        forgotten(&ledger.dir);
+        assert!(
+            ledger
+                .append(
+                    T0,
+                    json!({"kind": "plan", "plan_id": "p1", "steps": [{"n": 1}]})
+                )
+                .is_ok()
+        );
+        add(b"{\"kind\":\"plan\",\"plan_id\":\"p2\",\"ste");
+        assert!(ledger.append(T0, json!({"kind": "note", "n": 1})).is_ok());
+        assert!(ledger.lines().is_ok());
+        assert!(
+            ledger
+                .append(
+                    T0,
+                    json!({"kind": "step", "plan_id": "p2", "n": 1, "set": {}})
+                )
+                .is_ok()
+        );
+        assert_eq!(body(Err(ledger.lines().expect_err("refers"))).0, 503);
+    }
+
+    /// The last line that says an order is sent is the one damaged, and nothing is written behind it (so the plan reads as not sent).
+    /// The plan is not sent again, whatever the broker answers to the look for it: the order is found, it is not found yet (not
+    /// taken, not shown yet, a market order that was filled and left the list), or the look fails. It is read as sent; a plan that is
+    /// never found is stopped (`ORDER_UNKNOWN`), with nothing sent.
+    #[test]
+    fn a_plan_whose_last_sent_line_is_lost_is_never_sent_again() {
+        for (hidden, wait_ms, stopped) in [
+            (false, 1_000, false),
+            (true, 1_000, false),
+            (true, UNKNOWN_FOR_MS + 1_000, true),
+        ] {
+            let desk = Desk::new();
+            let (_, plan) = desk.arm(buy(None));
+            desk.press(&plan);
+            assert_eq!(desk.fake.placed().len(), 1);
+            let ledger = Ledger::new(desk.dir.path(), &desk.account.account_id);
+            let month = ledger.months().unwrap().pop().unwrap();
+            let text = std::fs::read_to_string(&month).unwrap();
+            let mut kept: Vec<&str> = Vec::new();
+            for line in text.lines() {
+                kept.push(line);
+                if line.contains("\"kind\":\"step\"") && line.contains("SENT") {
+                    break;
+                }
+            }
+            assert_eq!(kept.len(), 2, "{kept:?}");
+            // The end of the line that says it is sent is damaged (its last brace is a line end).
+            let damaged = format!("{}\n{}\n\n", kept[0], kept[1].strip_suffix('}').unwrap());
+            std::fs::write(&month, damaged).unwrap();
+            forgotten(&ledger.dir);
+            // The process that read it is another: the plan is not one it wrote.
+            lock(&KEEP).fresh.clear();
+            if hidden {
+                desk.fake.orders.borrow_mut()[0]["x-hidden"] = json!(true);
+            }
+            desk.later(1_000);
+            desk.tick();
+            desk.later(wait_ms);
+            desk.tick();
+            assert_eq!(
+                desk.fake.placed().len(),
+                1,
+                "hidden {hidden} wait {wait_ms}"
+            );
+            let plans = desk.orders();
+            assert_eq!(plans["plans"][0]["state"] == "STOPPED", stopped, "{plans}");
+            if stopped {
+                assert_eq!(plans["plans"][0]["stopped"]["code"], "ORDER_UNKNOWN");
+            }
+        }
+    }
+
+    /// A plan that this process wrote, in a ledger a line was left out of, is sent as any: the order is not held back.
+    #[test]
+    fn a_plan_written_now_is_sent_in_a_ledger_a_line_was_left_out_of() {
+        let desk = Desk::new();
+        let ledger = Ledger::new(desk.dir.path(), &desk.account.account_id);
+        let (_, first) = desk.arm(buy(None));
+        desk.press(&first);
+        let month = ledger.months().unwrap().pop().unwrap();
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&month)
+            .unwrap();
+        file.write_all(b"{\"kind\":\"note\",\"plan_id\":\"x")
+            .unwrap();
+        drop(file);
+        forgotten(&ledger.dir);
+        let (_, second) = desk.arm(buy(None));
+        desk.press(&second);
+        assert!(ledger.lines().is_ok());
+        assert!(ledger.has_cut());
+        assert_eq!(desk.fake.placed().len(), 2);
+    }
+
+    /// A damaged line is said as what it is: the answer has words of its own with the file and the line, the state of the ledger
+    /// carries them, and the person is told (once, after the time) that waiting does not mend it and how to go on.
+    #[test]
+    fn a_damaged_line_is_said_with_its_file_and_line_and_told_as_one_that_waiting_does_not_mend() {
+        let desk = Desk::new();
+        let (_, id) = desk.arm(buy(None));
+        desk.press(&id);
+        let ledger = Ledger::new(desk.dir.path(), &desk.account.account_id);
+        let month = ledger.months().unwrap().pop().unwrap();
+        let sure = std::fs::read_to_string(&month).unwrap();
+        std::fs::write(&month, sure.replacen('{', "X", 1)).unwrap();
+        forgotten(&ledger.dir);
+        let (status, answer) = body(Err(ledger.lines().expect_err("damaged")));
+        assert_eq!(status, 503);
+        let error = &answer["error"];
+        assert_eq!(error["code"], "FX_LEDGER_UNREADABLE");
+        assert_eq!(error["words_code"], "LEDGER_DAMAGED");
+        assert_eq!(error["words_values"]["line"], 1);
+        assert_eq!(
+            error["words_values"]["month"],
+            month.file_name().unwrap().to_str().unwrap()
+        );
+        let message = error["message"].as_str().unwrap();
+        assert!(message.contains("待っても直りません"), "{message}");
+        assert!(
+            message.contains("取引先の画面で建玉と注文を確かめてください"),
+            "{message}"
+        );
+        // A file that cannot be opened is another thing: no words of a damaged line.
+        let told = std::cell::RefCell::new(Vec::<(String, String)>::new());
+        let tell = |subject: &str, text: &str| {
+            told.borrow_mut()
+                .push((subject.to_owned(), text.to_owned()))
+        };
+        let lines = std::cell::RefCell::new(Vec::<Value>::new());
+        let write = |line: Value| lines.borrow_mut().push(line);
+        let look = |now: i64| {
+            look_account(
+                desk.dir.path(),
+                &desk.account,
+                &desk.fake,
+                now,
+                &tell,
+                &write,
+            )
+        };
+        let t = T0 + 10_000_000;
+        assert!(look(t));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&ledger_states(desk.dir.path(), &desk.account).body)
+                .unwrap()["ledgers"]["manual"]["state"],
+            "UNREADABLE"
+        );
+        let states =
+            serde_json::from_slice::<Value>(&ledger_states(desk.dir.path(), &desk.account).body)
+                .unwrap();
+        assert_eq!(states["ledgers"]["manual"]["damaged"]["line"], 1);
+        assert!(
+            states["ledgers"]["manual"]["damaged"]["month"]
+                .as_str()
+                .unwrap()
+                .ends_with(".ndjson")
+        );
+        assert!(told.borrow().is_empty());
+        assert!(look(t + LEDGER_UNREAD_TELLS_MS));
+        assert!(look(t + LEDGER_UNREAD_TELLS_MS + 60_000));
+        let told_now = told.borrow().clone();
+        assert_eq!(told_now.len(), 1, "{told_now:?}");
+        assert_eq!(told_now[0].0, super::super::auto::LEDGER_DAMAGED_SUBJECT);
+        assert!(told_now[0].1.contains("待っても直りません"));
+        assert!(
+            told_now[0]
+                .1
+                .contains("作り直す前に、取引先の建玉と注文を確かめてください")
+        );
+        let events: Vec<String> = lines
+            .borrow()
+            .iter()
+            .filter_map(|l| l["event"].as_str().map(str::to_owned))
+            .collect();
+        assert!(
+            events.contains(&"fx_ledger_damaged_long".to_owned()),
+            "{events:?}"
+        );
+        assert!(
+            !events.contains(&"fx_ledger_unreadable_long".to_owned()),
+            "{events:?}"
+        );
+        // Put back: read again, the words are gone.
+        std::fs::write(&month, &sure).unwrap();
+        forgotten(&ledger.dir);
+        assert!(look(t + LEDGER_UNREAD_TELLS_MS + 120_000));
+        assert!(
+            serde_json::from_slice::<Value>(&ledger_states(desk.dir.path(), &desk.account).body)
+                .unwrap()["ledgers"]["manual"]
+                .get("damaged")
+                .is_none()
+        );
+    }
+
+    /// What is cut off at the end of a month that is not the last has the next month's lines after it: as in the middle of a file,
+    /// it is left out only when no line refers to what it was, and the file is said when one does.
+    #[test]
+    fn a_cut_line_at_the_end_of_a_month_before_the_last_is_in_the_middle_of_the_ledger() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Ledger::at(dir.path().join("ledger"), "q");
+        let at = |month: &str| {
+            crate::clock::parse_utc_timestamp(&format!("{month}-15T00:00:00Z")).unwrap() * 1000
+        };
+        assert!(
+            ledger
+                .append(
+                    at("2027-01"),
+                    json!({"kind": "plan", "plan_id": "p1", "steps": [{"n": 1}]})
+                )
+                .is_ok()
+        );
+        let first = ledger.months().unwrap().pop().unwrap();
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&first)
+            .unwrap();
+        file.write_all(b"{\"kind\":\"plan\",\"plan_id\":\"p2\",\"ste")
+            .unwrap();
+        drop(file);
+        assert!(
+            ledger
+                .append(
+                    at("2027-02"),
+                    json!({"kind": "step", "plan_id": "p2", "n": 1, "set": {}})
+                )
+                .is_ok()
+        );
+        assert_eq!(ledger.months().unwrap().len(), 2);
+        forgotten(&ledger.dir);
+        let (status, answer) = body(Err(ledger
+            .lines()
+            .expect_err("a line refers to the cut plan")));
+        assert_eq!(status, 503);
+        assert_eq!(answer["error"]["words_code"], "LEDGER_DAMAGED");
+        assert_eq!(
+            answer["error"]["words_values"]["month"],
+            first.file_name().unwrap().to_str().unwrap()
+        );
+    }
+
+    /// A manual ledger with a damaged line at rest (no plan open): the light look of the worker finds it, as it finds a file it
+    /// cannot read, when the ledger is small enough to be kept; a larger ledger is found by the next read of the orders.
+    #[test]
+    fn a_damaged_line_is_found_by_the_light_look_of_a_ledger_that_is_kept() {
+        let desk = Desk::new();
+        let (_, plan) = desk.arm(buy(None));
+        desk.press(&plan);
+        let ledger = Ledger::new(desk.dir.path(), &desk.account.account_id);
+        let month = ledger.months().unwrap().pop().unwrap();
+        let sure = std::fs::read_to_string(&month).unwrap();
+        std::fs::write(&month, sure.replacen('{', "X", 1)).unwrap();
+        forgotten(&ledger.dir);
+        assert!(probe_account(
+            desk.dir.path(),
+            &desk.account,
+            T0,
+            &|_, _| {},
+            &|_| {}
+        ));
+        let answer = ledger_states(desk.dir.path(), &desk.account);
+        let state = serde_json::from_slice::<Value>(&answer.body).unwrap();
+        assert_eq!(state["ledgers"]["manual"]["state"], "UNREADABLE");
+    }
 
     /// The month file is put aside and a directory stands in its place: opening it fails with something other than "not
     /// found" (what out of open files and a refused permission do too). Gives where it was put.
@@ -5915,6 +6402,58 @@ mod behind_the_broker {
         readable(&aside);
         let (_, _) = ledger_look(&key, Found::Read, T0 + 1_000);
         assert_eq!(state(), "OK");
+    }
+
+    /// The light look does not read the ledger through whatever its size: nothing is parsed or kept, so that no other read waits for
+    /// it (a ledger larger than the kept bytes is read whole, with the lock of the kept lines held, by `lines`), and a ledger that
+    /// is gone is found as `lines` finds it.
+    #[test]
+    fn the_light_look_at_a_large_manual_ledger_reads_nothing_through_and_finds_it_gone() {
+        let desk = Desk::new();
+        let (_, plan) = desk.arm(buy(None));
+        desk.press(&plan);
+        let ledger = Ledger::new(desk.dir.path(), &desk.account.account_id);
+        // Some 6 MB of lines in the month (larger than what is kept).
+        let month = ledger.months().unwrap().pop().unwrap();
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&month)
+            .unwrap();
+        let filler = format!("{}\n", json!({"kind": "note", "pad": "x".repeat(900)}));
+        for _ in 0..(6 << 20) / filler.len() {
+            file.write_all(filler.as_bytes()).unwrap();
+        }
+        drop(file);
+        // Learnt as it is now (the mark's lower bound follows the file).
+        assert!(ledger.lines().is_ok());
+        let reads = KEEP_READS_HERE.with(|n| n.get());
+        for _ in 0..3 {
+            assert!(!probe_account(
+                desk.dir.path(),
+                &desk.account,
+                T0,
+                &|_, _| {},
+                &|_| {}
+            ));
+        }
+        assert_eq!(
+            KEEP_READS_HERE.with(|n| n.get()),
+            reads,
+            "no read of the lines was made"
+        );
+        // Gone: found, told as missing.
+        std::fs::remove_dir_all(desk.dir.path().join("fx")).unwrap();
+        forgotten(&ledger.dir);
+        assert!(probe_account(
+            desk.dir.path(),
+            &desk.account,
+            T0 + 1_000,
+            &|_, _| {},
+            &|_| {}
+        ));
+        let answer = ledger_states(desk.dir.path(), &desk.account);
+        let state = serde_json::from_slice::<Value>(&answer.body).unwrap();
+        assert_eq!(state["ledgers"]["manual"]["state"], "MISSING");
     }
 
     /// An account whose only ledger is the manual one, with no plan open: nothing reads the ledger, so the light look of the worker

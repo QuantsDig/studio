@@ -450,6 +450,11 @@ impl Ledger {
         };
         file.write_all(format!("{cut}{line}\n").as_bytes())
             .map_err(not_written)?;
+        if line["kind"] == "plan"
+            && let Some(id) = line["plan_id"].as_str()
+        {
+            lock(&KEEP).fresh.insert(id.to_owned());
+        }
         if first {
             // Not needed for the line or for any order: a failure here is made good when the mark is next looked at.
             let _ = settle_month(&self.dir, &month);
@@ -484,12 +489,70 @@ impl Ledger {
         Ok(lines)
     }
 
+    /// Whether the ledger can be read: a ledger that is kept is read as [`lines`] reads it. A larger one is only looked at: the
+    /// files of its months are listed (a ledger that is gone is found as `lines` finds it) and each is opened and read at its first
+    /// byte, nothing is parsed or kept, and [`KEEP`] is held only to note that the ledger was seen, so that no other read waits for
+    /// it. What that finds is what `lines` finds of a file that cannot be opened or read at all; a line that is not JSON is not
+    /// looked at there.
+    fn readable(&self) -> Result<(), Response> {
+        use std::io::Read;
+        let checked = || -> std::io::Result<()> {
+            let months = self.months()?;
+            if !months.is_empty() {
+                lock(&KEEP).known.insert(self.dir.clone());
+            }
+            // A ledger that is kept is read as the orders read it (what was added since, a line that cannot be read included): not
+            // more than a look at the files' ends. One too large to be kept is not read through here (each look would hold every
+            // other read up for as long as reading it takes, [`KEPT_BYTES_MOST`]): a line of it that is damaged is found by the
+            // next read of the orders and of the worker.
+            let size: u64 = months
+                .iter()
+                .map(|m| std::fs::metadata(m).map_or(0, |meta| meta.len()))
+                .sum();
+            if size <= KEPT_BYTES_MOST {
+                return self.read_lines().map(|_| ());
+            }
+            for month in &months {
+                let mut first = [0u8; 1];
+                // How many bytes came is not asked: an empty month has none.
+                let _came = std::fs::File::open(month)?.read(&mut first)?;
+            }
+            Ok(())
+        };
+        checked().map_err(|error| {
+            if error.get_ref().is_some_and(|inner| inner.is::<Missing>()) {
+                missing()
+            } else {
+                unread(error)
+            }
+        })?;
+        READ_HERE.with(|read| read.borrow_mut().insert(self.dir.clone()));
+        Ok(())
+    }
+
+    /// Whether a line cut off by a stop was found in this ledger and left out: what was written behind it may be the line that says
+    /// an order is sent, and the order may be out.
+    fn has_cut(&self) -> bool {
+        lock(&KEEP).cut.contains(&self.dir)
+    }
+
+    /// Whether the line of the plan was written by this process and nothing of it is sent yet.
+    fn is_fresh(&self, plan_id: &str) -> bool {
+        lock(&KEEP).fresh.contains(plan_id)
+    }
+
     fn read_lines(&self) -> std::io::Result<Arc<Vec<Value>>> {
         let months = self.months()?;
         let mut keep = lock(&KEEP);
         match keep.read(&self.dir, &months)? {
             Some(lines) => Ok(lines),
-            None => Ok(Arc::new(read_whole(&months)?)),
+            None => {
+                let (lines, cut) = read_whole(&months)?;
+                if cut.any {
+                    keep.cut.insert(self.dir.clone());
+                }
+                Ok(Arc::new(lines))
+            }
         }
     }
 
@@ -837,21 +900,199 @@ fn ends_cut(file: &mut std::fs::File) -> std::io::Result<bool> {
 
 /// The lines of the files, each read whole: what the kept lines must equal, and what is
 /// returned when they cannot be kept.
-fn read_whole(months: &[PathBuf]) -> std::io::Result<Vec<Value>> {
+fn read_whole(months: &[PathBuf]) -> std::io::Result<(Vec<Value>, Cut)> {
     let mut lines = Vec::new();
-    for month in months {
-        lines.extend(parsed(&std::fs::read(month)?));
+    let mut cut = Cut::default();
+    for (at, month) in months.iter().enumerate() {
+        let (read, mut cut_here) = parsed(&std::fs::read(month)?, month, true)?;
+        lines.extend(read);
+        // What is cut off at the end of a month that is not the last has the next month's lines after it.
+        if cut_here.any && at + 1 < months.len() && !cut_here.inside {
+            cut_here.inside = true;
+            cut_here.month = Some(file_name_of(month));
+        }
+        cut = cut.or(cut_here);
     }
-    Ok(lines)
+    if cut.inside && !Refs::default().take(&lines) {
+        return Err(std::io::Error::other(Damaged::Orphan {
+            month: cut.month.clone().unwrap_or_default(),
+        }));
+    }
+    Ok((lines, cut))
 }
 
-/// The lines that are JSON values, each line by itself: bytes that are not text (a line cut
-/// off inside a character) leave out that line and not the rest of the file.
-fn parsed(bytes: &[u8]) -> Vec<Value> {
-    bytes
-        .split(|&b| b == b'\n')
-        .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
-        .collect()
+/// Lines left out of a file as cut off by a stop: `any`, and `inside`: with a line ended after one (not at the end of the file).
+#[derive(Clone, Debug, Default)]
+struct Cut {
+    any: bool,
+    inside: bool,
+    /// The file of the first one `inside`.
+    month: Option<String>,
+}
+
+impl Cut {
+    fn or(self, other: Cut) -> Cut {
+        Cut {
+            any: self.any || other.any,
+            inside: self.inside || other.inside,
+            month: self.month.or(other.month),
+        }
+    }
+}
+
+/// The name of a month's file.
+fn file_name_of(month: &Path) -> String {
+    month
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// A line of a ledger that is not JSON and is not one cut off by a stop: the file was changed or damaged from outside. Nothing is
+/// decided from a ledger with such a line (a plan or an order line left out would send the same order again, or leave a position
+/// out of what QuantsDig keeps an eye on), so it cannot be read ([`unread`]). Says where, and nothing of the line.
+#[derive(Debug)]
+enum Damaged {
+    /// A line that is not JSON and not a cut one. `line`: its number in the file, when the lines read are the file's from its start.
+    Line { month: String, line: Option<usize> },
+    /// A line cut off in the middle of the ledger (which a damaged line is taken for: the end of a line changed) and lines that
+    /// refer to what it may have been: a plan or a signal there is no line of.
+    Orphan { month: String },
+}
+
+impl Damaged {
+    /// The file and the line (when it is said) the ledger is damaged at.
+    fn place(&self) -> (&str, Option<usize>) {
+        match self {
+            Damaged::Line { month, line } => (month, *line),
+            Damaged::Orphan { month } => (month, None),
+        }
+    }
+}
+
+impl std::fmt::Display for Damaged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Damaged::Line { month, line } => {
+                match line {
+                    Some(line) => write!(f, "{month} の {line} 行目が壊れています")?,
+                    None => write!(f, "{month} に、後から足された壊れた行があります")?,
+                }
+                write!(
+                    f,
+                    "（書き途中で止まった行ではありません）。その月のファイルを別の場所へ移すと「見つからない」状態になり、作り直して再開できます"
+                )
+            }
+            Damaged::Orphan { month } => write!(
+                f,
+                "{month} に、書き途中で止まったように見える行が途中にあり、その行にあったはずの計画や合図を指す行が残っています（行の終わりが壊れた形かもしれません）。その月のファイルを別の場所へ移すと「見つからない」状態になり、作り直して再開できます"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for Damaged {}
+
+/// Whether `raw` is a line cut off while it was written: the start of a JSON text, ended early (a line cut inside a character too).
+/// Zeros at its end are what a power cut leaves (a file that is longer than what was written through), and are left out first
+/// (this is a reading of how file systems behave, not something that was measured here). Any line that is not the start of JSON
+/// is not.
+fn cut_off(raw: &[u8]) -> bool {
+    // What a power cut leaves of a block not written through: zeros after the start of the line (or only zeros).
+    let end = raw.iter().rposition(|&b| b != 0).map_or(0, |at| at + 1);
+    if end == 0 {
+        return !raw.is_empty();
+    }
+    let raw = &raw[..end];
+    let text = match std::str::from_utf8(raw) {
+        Ok(text) => text,
+        // Ended inside a character: what is before it. Bytes that are not text in the middle are not a cut line.
+        Err(error) if error.error_len().is_none() => {
+            std::str::from_utf8(&raw[..error.valid_up_to()]).unwrap_or_default()
+        }
+        Err(_) => return false,
+    };
+    serde_json::from_str::<Value>(text).is_err_and(|error| error.is_eof())
+}
+
+/// The lines that are JSON values, each line by itself. A line that is empty or was cut off by a stop while it was written (the
+/// start of a JSON text, ended early: the last line of a file a stop came in, or one a later line closed) is left out. Any other
+/// line that is not JSON is [`Damaged`], so that the ledger cannot be read. `from_start`: the bytes are the file from its first
+/// line (the number of the line is then said).
+fn parsed(bytes: &[u8], month: &Path, from_start: bool) -> std::io::Result<(Vec<Value>, Cut)> {
+    let mut lines = Vec::new();
+    let mut cut = Cut::default();
+    let damaged = |at: usize| {
+        std::io::Error::other(Damaged::Line {
+            month: file_name_of(month),
+            line: from_start.then_some(at + 1),
+        })
+    };
+    for (at, raw) in bytes.split(|&b| b == b'\n').enumerate() {
+        // The lines are nearly all JSON: what is not is looked at after it failed to be read.
+        if let Ok(line) = serde_json::from_slice::<Value>(raw) {
+            lines.push(line);
+        } else if raw.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        } else if cut_off(raw) {
+            // Cut off, with a line ended after it (not the end of the file a stop came in): this is what a damaged line looks like
+            // too when the end of it changed, so what refers to it is looked for ([`Refs`]).
+            let from = raw.as_ptr() as usize - bytes.as_ptr() as usize;
+            cut.any = true;
+            if from + raw.len() < bytes.len() && !cut.inside {
+                cut.inside = true;
+                cut.month = Some(file_name_of(month));
+            }
+        } else {
+            return Err(damaged(at));
+        }
+    }
+    Ok((lines, cut))
+}
+
+/// What the lines of a ledger that has a cut line in its middle refer to. A line cut off by a stop is left out, and nothing was sent
+/// for it (what is written before an order is sent is not left half written: the order is not sent when it is). A damaged line
+/// whose end changed looks the same, and leaving it out would leave out a plan whose order was sent, or a signal taken. Lines that
+/// refer to a plan (its steps, a note, a position gone) or to a signal (the plan of its entry) with no line of it say that.
+#[derive(Default)]
+struct Refs {
+    plans: HashSet<String>,
+    signals: HashSet<String>,
+}
+
+impl Refs {
+    /// Takes the lines in the order written. `false`: one refers to a plan or a signal none of the lines before it is of.
+    fn take(&mut self, lines: &[Value]) -> bool {
+        let mut whole = true;
+        for line in lines {
+            match line["kind"].as_str() {
+                Some("plan") => {
+                    self.plans.insert(line["plan_id"].to_string());
+                    let auto = &line["auto"];
+                    if auto["role"] == "entry"
+                        && !auto["signal"].is_null()
+                        && !self.signals.contains(&auto["signal"].to_string())
+                    {
+                        whole = false;
+                    }
+                    if !auto["of"].is_null() && !self.plans.contains(&auto["of"].to_string()) {
+                        whole = false;
+                    }
+                }
+                Some("signal") => {
+                    self.signals.insert(line["id"].to_string());
+                }
+                Some("step" | "note" | "gone")
+                    if !line["plan_id"].is_null()
+                        && !self.plans.contains(&line["plan_id"].to_string()) =>
+                {
+                    whole = false;
+                }
+                _ => {}
+            }
+        }
+        whole
+    }
 }
 
 /// The most bytes of ledger files whose lines are kept, of all ledgers together (the parsed
@@ -864,12 +1105,20 @@ const KEPT_LEDGERS_MOST: usize = 64;
 /// How many of the last bytes read of a file are compared before more is read behind them.
 const KEPT_SEAM_BYTES: usize = 64;
 
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread read the kept lines (for the tests: the other threads' reads are not counted).
+    static KEEP_READS_HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// The lines of the ledgers as last read, by the directory of the ledger.
 static KEEP: Mutex<Keep> = Mutex::new(Keep {
     ledgers: BTreeMap::new(),
     reads: 0,
     known: BTreeSet::new(),
     marks: BTreeMap::new(),
+    cut: BTreeSet::new(),
+    fresh: BTreeSet::new(),
 });
 
 struct Keep {
@@ -882,12 +1131,18 @@ struct Keep {
     known: BTreeSet<PathBuf>,
     /// The marks of the ledgers (by their folders) this process has seen there or put there.
     marks: BTreeMap<PathBuf, Mark>,
+    /// The ledgers (by their folders) a line cut off by a stop was found in, and left out, since this process read them.
+    cut: BTreeSet<PathBuf>,
+    /// The plans whose line was written by this process and whose first order is not sent yet: what it is to send, it sends.
+    fresh: BTreeSet<String>,
 }
 
 struct Kept {
     months: Vec<KeptMonth>,
     lines: Arc<Vec<Value>>,
     read_at: u64,
+    /// What the lines refer to, kept once a line cut off in the middle was found (and only then).
+    refs: Option<Refs>,
 }
 
 /// A file as far as it was read: its lines are in [`Kept::lines`].
@@ -903,7 +1158,7 @@ impl KeptMonth {
     /// The lines added to the file since it was read this far, and the file as far as read
     /// now. `None`: the file cannot be read on from here (not there, rewritten, its end not
     /// a whole line), and the ledger is read whole.
-    fn more(&self) -> std::io::Result<Option<(Vec<Value>, KeptMonth)>> {
+    fn more(&self) -> std::io::Result<Option<(Vec<Value>, Cut, KeptMonth)>> {
         use std::io::{Read, Seek, SeekFrom};
         let mut file = std::fs::File::open(&self.path)?;
         let Some(at) = self.len.checked_sub(self.seam.len() as u64) else {
@@ -934,7 +1189,8 @@ impl KeptMonth {
             modified,
             seam: bytes[from..].to_vec(),
         };
-        Ok(Some((parsed(added), month)))
+        let (lines, cut) = parsed(added, &self.path, self.len == 0)?;
+        Ok(Some((lines, cut, month)))
     }
 
     fn new(path: &Path) -> KeptMonth {
@@ -957,6 +1213,8 @@ impl Keep {
     /// cannot be kept (then nothing of this ledger is); an error when a file cannot be read.
     fn read(&mut self, dir: &Path, months: &[PathBuf]) -> std::io::Result<Option<Arc<Vec<Value>>>> {
         self.reads += 1;
+        #[cfg(test)]
+        KEEP_READS_HERE.with(|n| n.set(n.get() + 1));
         if !months.is_empty() {
             self.known.insert(dir.to_owned());
         }
@@ -970,8 +1228,10 @@ impl Keep {
             months: Vec::new(),
             lines: Arc::default(),
             read_at: 0,
+            refs: None,
         });
         let mut added = Vec::new();
+        let mut cut = Cut::default();
         let mut now = Vec::with_capacity(months.len());
         for (at, path) in months.iter().enumerate() {
             let before = kept.months.get(at);
@@ -979,7 +1239,7 @@ impl Keep {
                 Some(before) => before.more()?,
                 None => KeptMonth::new(path).more()?,
             };
-            let (lines, month) = match read {
+            let (lines, cut_here, month) = match read {
                 Some(read) => read,
                 // Read before and no longer as it was: once more, with nothing kept.
                 None if !kept.months.is_empty() => return self.read(dir, months),
@@ -990,7 +1250,26 @@ impl Keep {
                 return self.read(dir, months);
             }
             added.extend(lines);
+            cut = cut.or(cut_here);
             now.push(month);
+        }
+        // Once a line was found cut off in the middle, what the lines refer to is looked at as they come (what was kept before is
+        // only taken in: a ledger from an older form may hold lines that refer to nothing).
+        if cut.any {
+            self.cut.insert(dir.to_owned());
+        }
+        if cut.inside || kept.refs.is_some() {
+            let fresh = kept.refs.is_none();
+            let mut refs = kept.refs.take().unwrap_or_default();
+            if fresh {
+                refs.take(&kept.lines);
+            }
+            if !refs.take(&added) {
+                return Err(std::io::Error::other(Damaged::Orphan {
+                    month: cut.month.clone().unwrap_or_default(),
+                }));
+            }
+            kept.refs = Some(refs);
         }
         if !added.is_empty() {
             // Whoever still holds the lines read before keeps them as they were.
@@ -1034,6 +1313,7 @@ pub(crate) fn forgotten(dir: &Path) {
     keep.ledgers.remove(dir);
     keep.known.remove(dir);
     keep.marks.remove(dir);
+    keep.cut.remove(dir);
 }
 
 /// Nothing of the ledger of `dir` is kept in memory, and it is not known to have been there: as a Service started again would
@@ -1043,6 +1323,7 @@ fn forget(dir: &Path) {
     keep.ledgers.remove(dir);
     keep.known.remove(dir);
     keep.marks.remove(dir);
+    keep.cut.remove(dir);
 }
 
 /// How long an account's ledger may stay unread, as the looks of the worker find it, before the person is told (once): two
@@ -1066,6 +1347,26 @@ struct Unreadable {
 /// Each ledger the worker looks at (by its key) that has been found unreadable, and not yet read again for long enough.
 static UNREAD_LOOKS: Mutex<BTreeMap<String, Unreadable>> = Mutex::new(BTreeMap::new());
 
+/// The ledgers (by their folders) the looks found damaged, and where: the file's name and the line.
+static DAMAGED: Mutex<BTreeMap<PathBuf, (String, Option<usize>)>> = Mutex::new(BTreeMap::new());
+
+/// Where the answer says the ledger is damaged (`words_values`), when it does.
+fn damaged_in(response: &Response) -> Option<(String, Option<usize>)> {
+    let body: Value = serde_json::from_slice(&response.body).ok()?;
+    let error = &body["error"];
+    (error["words_code"] == "LEDGER_DAMAGED").then(|| {
+        (
+            error["words_values"]["month"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            error["words_values"]["line"]
+                .as_u64()
+                .and_then(|line| usize::try_from(line).ok()),
+        )
+    })
+}
+
 fn code_is(response: &Response, code: &str) -> bool {
     serde_json::from_slice::<Value>(&response.body).is_ok_and(|body| body["error"]["code"] == code)
 }
@@ -1087,6 +1388,9 @@ pub(crate) enum Found {
     Unread,
     /// It was made (its mark is there) and its lines are gone: it cannot be read either, and is told as another thing to the person.
     Missing,
+    /// It cannot be read because a line of it is damaged (waiting does not mend it): told as another thing to the person, with the
+    /// file and the line (see [`DAMAGED`]).
+    Damaged,
     /// The look failed for another reason (the broker not reached, a write): nothing is known of whether it was read.
     Unknown,
 }
@@ -1107,8 +1411,20 @@ impl Found {
     /// ledger was read), not readable, or failed for another reason before it was read, so that nothing is known.
     pub(crate) fn of<T>(looked: &Result<T, Response>, dir: &Path) -> Found {
         match looked {
-            Ok(_) => Found::Read,
-            Err(response) if is_unread(response) => Found::Unread,
+            Ok(_) => {
+                let mut damaged = lock(&DAMAGED);
+                if !damaged.is_empty() {
+                    damaged.remove(dir);
+                }
+                Found::Read
+            }
+            Err(response) if is_unread(response) => match damaged_in(response) {
+                Some(place) => {
+                    lock(&DAMAGED).insert(dir.to_owned(), place);
+                    Found::Damaged
+                }
+                None => Found::Unread,
+            },
             Err(response) if is_missing(response) => Found::Missing,
             Err(_) if READ_HERE.with(|read| read.borrow().contains(dir)) => Found::Read,
             Err(_) => Found::Unknown,
@@ -1134,12 +1450,16 @@ pub(crate) fn ledger_look(key: &str, found: Found, now: i64) -> (Vec<Value>, boo
                 time.read_since = None;
             }
         }
-        Found::Unread | Found::Missing => {
-            // The ledger was made and is gone (its mark is there), or it cannot be read: told apart in the log and to the person.
+        Found::Unread | Found::Missing | Found::Damaged => {
+            // The ledger was made and is gone (its mark is there), or a line of it is damaged, or it cannot be read: told apart in
+            // the log and to the person.
             let gone = found == Found::Missing;
+            let damaged = found == Found::Damaged;
             let time = all.entry(key.to_owned()).or_insert_with(|| {
                 lines.push(if gone {
                     json!({"event": "fx_ledger_unreadable", "state": "begin", "why": "missing"})
+                } else if damaged {
+                    json!({"event": "fx_ledger_unreadable", "state": "begin", "why": "damaged"})
                 } else {
                     json!({"event": "fx_ledger_unreadable", "state": "begin"})
                 });
@@ -1154,7 +1474,13 @@ pub(crate) fn ledger_look(key: &str, found: Found, now: i64) -> (Vec<Value>, boo
             time.read_since = None;
             if !time.told && now - time.began >= LEDGER_UNREAD_TELLS_MS {
                 time.told = true;
-                lines.push(json!({"event": if gone { "fx_ledger_missing_long" } else { "fx_ledger_unreadable_long" }}));
+                lines.push(json!({"event": if gone {
+                    "fx_ledger_missing_long"
+                } else if damaged {
+                    "fx_ledger_damaged_long"
+                } else {
+                    "fx_ledger_unreadable_long"
+                }}));
             }
         }
         Found::Read => {
@@ -1173,6 +1499,22 @@ pub(crate) fn ledger_look(key: &str, found: Found, now: i64) -> (Vec<Value>, boo
 
 /// The ledger cannot be read: nothing is decided from it (no order is sent, no plan is judged) until it can.
 pub(crate) fn unread(error: std::io::Error) -> Response {
+    // A line that is damaged is not read by waiting: the file and the line are said, as words of their own for the screen.
+    if let Some(damaged) = error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<Damaged>())
+    {
+        let (month, line) = damaged.place();
+        return Response::json(
+            503,
+            &json!({"error": {
+                "code": "FX_LEDGER_UNREADABLE",
+                "message": format!("為替の注文の記録に壊れた行があり、読めません。待っても直りません。新しい注文も、決済や送った注文の見回りも止めています: {error}。作り直す前に、取引先の画面で建玉と注文を確かめてください（作り直すと、全自動が新しく注文を出すことがあります）"),
+                "words_code": "LEDGER_DAMAGED",
+                "words_values": {"month": month, "line": line},
+            }}),
+        );
+    }
     refuse(
         503,
         "FX_LEDGER_UNREADABLE",
@@ -2615,6 +2957,9 @@ fn set(
         now,
         json!({"kind": "step", "plan_id": plan.plan["plan_id"], "n": n, "set": changed}),
     )?;
+    if changed["sent_at"].is_i64() || changed["state"] == "SENT" {
+        lock(&KEEP).fresh.remove(plan.id());
+    }
     if let Some(step) = plan.steps.iter_mut().find(|s| s["n"] == n) {
         for (key, value) in changed.as_object().into_iter().flatten() {
             step[key.as_str()] = value.clone();
@@ -3404,6 +3749,21 @@ pub(crate) fn advance(
                 }
             }
             continue;
+        }
+        // A plan that is not sent yet, read from a ledger a line was left out of as cut off, and whose line this process did not write:
+        // the line that says it was sent may be the one that is gone (its end damaged), and the order may be out. It is not sent
+        // again (the same name is no refusal to a market order that was filled, and a search that finds nothing does not say that
+        // nothing was taken): it is read as sent, and what became of it is looked for as for any order whose answer was lost.
+        if !sent_before(plan) && ledger.has_cut() && !ledger.is_fresh(plan.id()) {
+            log(json!({"event": "fx_sent_line_not_found"}));
+            set(
+                ledger,
+                plan,
+                n,
+                now,
+                json!({"state": "SENT", "sent_at": now}),
+            )?;
+            return advance(account, ledger, venue, plan, now, log);
         }
         // Not sent yet. What it waits for:
         let mut changed = json!({});
@@ -4692,6 +5052,12 @@ fn ledger_states(data_root: &Path, account: &BoundAccount) -> Response {
         if state == "MISSING" {
             answer["missing_months"] = json!(missing_months);
         }
+        // A damaged line: which file and which line (waiting does not mend it).
+        if state == "UNREADABLE"
+            && let Some((month, line)) = lock(&DAMAGED).get(&ledger.dir)
+        {
+            answer["damaged"] = json!({"month": month, "line": line});
+        }
         answer
     };
     let manual = Ledger::new(data_root, &account.account_id);
@@ -4993,14 +5359,14 @@ pub(crate) fn look(desks: &[Looked<'_>], live: &crate::fx_live::FxLive) {
 }
 
 /// How often the ledgers are read while the worker has nothing to look at (no plan open), so that one that cannot be read is
-/// found, and is told of after [`LEDGER_UNREAD_TELLS_MS`] as when a plan is open. The read of an unchanged ledger is one look
-/// at the size of each month's file (the lines are kept).
+/// found, and is told of after [`LEDGER_UNREAD_TELLS_MS`] as when a plan is open.
 const LEDGER_PROBE_EVERY_MS: i64 = 30_000;
 
 /// When the ledgers are next read by [`probe_ledgers`] (UTC ms).
 static LEDGER_PROBE_AT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
 
-/// A light look, at most every [`LEDGER_PROBE_EVERY_MS`], at the ledgers of the accounts that have one while no plan is open: it
+/// A light look, at most every [`LEDGER_PROBE_EVERY_MS`], at the ledgers of the accounts that have one while no plan is open (the
+/// ledgers are not read through, and not whatever their size: [`Ledger::readable`]): it
 /// says of each what a look of the worker says ([`ledger_look`]: the state, and the notice once after two minutes). Whether any
 /// is unreadable for now (so that the worker goes on looking at each second, as it does with a plan open).
 fn probe_ledgers(desks: &[Looked<'_>]) -> bool {
@@ -5039,7 +5405,7 @@ fn probe_account(
         return false;
     }
     Found::start();
-    let read = ledger.lines();
+    let read = ledger.readable();
     let key = format!("manual/{}/{}", data_root.display(), account.account_id);
     let (lines, open) = ledger_look(&key, Found::of(&read, &ledger.dir), now);
     for line in lines {
@@ -5048,6 +5414,9 @@ fn probe_account(
         }
         if line["event"] == "fx_ledger_missing_long" {
             tell(auto::LEDGER_MISSING_SUBJECT, auto::LEDGER_MISSING_TEXT);
+        }
+        if line["event"] == "fx_ledger_damaged_long" {
+            tell(auto::LEDGER_DAMAGED_SUBJECT, auto::LEDGER_DAMAGED_TEXT);
         }
         write(line);
     }
@@ -5153,6 +5522,9 @@ fn look_account(
         }
         if line["event"] == "fx_ledger_missing_long" {
             tell(auto::LEDGER_MISSING_SUBJECT, auto::LEDGER_MISSING_TEXT);
+        }
+        if line["event"] == "fx_ledger_damaged_long" {
+            tell(auto::LEDGER_DAMAGED_SUBJECT, auto::LEDGER_DAMAGED_TEXT);
         }
         log(line);
     }

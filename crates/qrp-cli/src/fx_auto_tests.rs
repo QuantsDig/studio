@@ -124,6 +124,18 @@ impl Marked {
         .unwrap_or_else(|_| panic!("the look failed"))
     }
 
+    /// A look that could not be made (the ledger cannot be read).
+    fn look_fails(&self) -> bool {
+        tick(
+            self.desk.dir.path(),
+            &self.desk.account,
+            &self.desk.fake,
+            &|_, _| self.record.get(),
+            &|line| self.log.borrow_mut().push(line),
+        )
+        .is_err()
+    }
+
     fn lines(&self, kind: &str) -> Vec<Value> {
         ledger(self.desk.dir.path(), "a9")
             .lines()
@@ -4677,4 +4689,259 @@ fn a_taken_signal_is_not_looked_at_again_when_the_service_starts_after_the_bound
     assert_eq!(m.desk.fake.placed().len(), 1, "not sent twice");
     assert!(m.lines("skip").is_empty(), "and not written off either");
     crate::fx_orders::behind::set_started(0);
+}
+
+/// A line of the auto ledger that is damaged (a byte changed, the length kept, so that no mark says it) stops what is decided from
+/// that ledger, as a ledger that cannot be read does. Before, the line was left out, and the entry whose plan it was looked as if
+/// it was never taken: the same signal was sent again, with a new plan, whether the position of the first was held or not.
+mod damaged {
+    use super::*;
+
+    /// Puts an `X` in place of the first byte of the first line of `kind`, in the month file of the auto ledger.
+    fn damage(m: &Marked, kind: &str) {
+        let dir = ledger(m.desk.dir.path(), "a9").dir.clone();
+        let mut done = false;
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|e| e != "ndjson") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            let mut out = String::new();
+            for line in text.lines() {
+                let v: Value = serde_json::from_str(line).unwrap_or(Value::Null);
+                if !done && v["kind"] == kind {
+                    out.push_str(&format!("X{}\n", &line[1..]));
+                    done = true;
+                } else {
+                    out.push_str(line);
+                    out.push('\n');
+                }
+            }
+            std::fs::write(&path, out).unwrap();
+        }
+        assert!(done, "a line of {kind}");
+    }
+
+    fn again(m: &Marked, signal: &Signal) -> Result<(), Response> {
+        m.bind(Some(&mark()));
+        called(
+            m.desk.dir.path(),
+            &m.desk.account,
+            &m.desk.fake,
+            &mark(),
+            signal,
+            &|_, _| m.record.get(),
+            &|line| m.log.borrow_mut().push(line),
+        )
+    }
+
+    fn unread(answer: Result<(), Response>) -> String {
+        let response = answer.expect_err("the ledger cannot be read");
+        assert_eq!(response.status, 503);
+        let body: Value = serde_json::from_slice(&response.body).unwrap();
+        body["error"]["code"].as_str().unwrap().to_owned()
+    }
+
+    fn entries(m: &Marked) -> usize {
+        m.desk
+            .fake
+            .placed()
+            .iter()
+            .filter(|o| o["position_effect"] == "OPEN")
+            .count()
+    }
+
+    /// The plan line of the entry is damaged, the position is held (or not): the same signal is not sent again, with the Service
+    /// running (its lines not kept, or the file written again) and started again, and after the person has checked.
+    #[test]
+    fn the_same_signal_is_not_sent_again_when_the_plan_line_of_its_entry_is_damaged() {
+        let _one = super::super::super::auto::one_worker();
+        for (started_again, held) in [(false, true), (false, false), (true, true), (true, false)] {
+            let m = Marked::new();
+            m.call(&mark(), &signal(true, T0));
+            assert_eq!(entries(&m), 1);
+            assert_eq!(m.desk.fake.positions.borrow().len(), 1, "held");
+            if !held {
+                m.desk.fake.positions.borrow_mut().clear();
+            }
+            damage(&m, "plan");
+            if started_again {
+                m.restart();
+            }
+            m.desk.later(2_000);
+            // The record hands the same signal over again, and the look goes on.
+            m.record.set(Some((true, T0)));
+            let code = unread(again(&m, &signal(true, T0)));
+            assert_eq!(code, "FX_LEDGER_UNREADABLE");
+            assert!(m.look_fails(), "the look cannot read it either");
+            assert_eq!(entries(&m), 1, "restarted {started_again}, held {held}");
+            // The person has checked the broker (the Service is started again and the check went through): the damaged line stays
+            // a damaged line, and nothing is sent.
+            let checked = crate::fx_orders::behind::checked(
+                m.desk.dir.path(),
+                &m.desk.account,
+                &m.desk.fake,
+                &json!({"human_confirmed": true, "accept_open": {"positions": 1, "orders": 0,
+                    "executions": 0, "ids": {"positions": [], "orders": [], "executions": []}}}),
+                m.desk.fake.now.get(),
+                &|_| {},
+            );
+            assert!(
+                checked.is_err(),
+                "a check does not make a damaged ledger readable"
+            );
+            crate::fx_orders::behind::reviewed(&ledger(m.desk.dir.path(), "a9"));
+            assert_eq!(unread(again(&m, &signal(true, T0))), "FX_LEDGER_UNREADABLE");
+            assert_eq!(entries(&m), 1);
+        }
+    }
+
+    /// One byte of the ledger changed, at every place of every line (to a letter, to a line end, to a zero): no second entry goes
+    /// out for the same signal, whether the ledger then reads as it is or cannot be read. The end of a line and the quote that
+    /// closes its last text make a line look cut off, and such a line is left out only when nothing refers to what it was.
+    #[test]
+    fn no_second_entry_goes_out_for_a_byte_changed_anywhere_in_the_ledger() {
+        no_second_entry_for_a_byte_changed(false);
+    }
+
+    /// The same, the answer of the broker to the entry lost (its result is not known).
+    #[test]
+    fn no_second_entry_goes_out_for_a_byte_changed_anywhere_when_the_result_is_unknown() {
+        no_second_entry_for_a_byte_changed(true);
+    }
+
+    fn no_second_entry_for_a_byte_changed(lose_answer: bool) {
+        let _one = super::super::super::auto::one_worker();
+        let m = Marked::new();
+        m.desk.fake.lose_answer.set(lose_answer);
+        m.call(&mark(), &signal(true, T0));
+        assert_eq!(entries(&m), 1);
+        let dir = ledger(m.desk.dir.path(), "a9").dir.clone();
+        let month = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.extension().is_some_and(|e| e == "ndjson"))
+            .unwrap();
+        let whole = std::fs::read(&month).unwrap();
+        m.desk.later(2_000);
+        let base = m.desk.fake.now.get();
+        let mut went_on = Vec::new();
+        let mut stopped = 0;
+        for at in 0..whole.len() {
+            for byte in [b'X', b'\n', 0_u8] {
+                if whole[at] == byte {
+                    continue;
+                }
+                let mut damaged = whole.clone();
+                damaged[at] = byte;
+                // A line that is still JSON (a letter of a name or a digit changed) is a line with other words: it is not a line
+                // that is not JSON, and nothing can tell it from a line written so.
+                if damaged.split(|&b| b == b'\n').all(|l| {
+                    l.iter().all(u8::is_ascii_whitespace)
+                        || serde_json::from_slice::<Value>(l).is_ok()
+                }) {
+                    continue;
+                }
+                std::fs::write(&month, &damaged).unwrap();
+                m.desk.fake.now.set(base);
+                crate::fx_orders::forgotten(&dir);
+                m.record.set(Some((true, T0)));
+                if let Err(response) = again(&m, &signal(true, T0)) {
+                    assert_eq!(response.status, 503, "byte {at} -> {byte}");
+                    stopped += 1;
+                }
+                // The look of the Worker goes on with the signals that wait (the clock goes back, for the signal is not to run out).
+                m.desk.fake.now.set(base);
+                m.desk.later(1_000);
+                let _ = m.look_fails();
+                if entries(&m) != 1 {
+                    went_on.push((at, byte));
+                    break;
+                }
+            }
+            if !went_on.is_empty() {
+                break;
+            }
+        }
+        let text = String::from_utf8_lossy(&whole).into_owned();
+        assert!(
+            went_on.is_empty(),
+            "a second entry went out for a change at {went_on:?} of {} bytes ({stopped} stopped): {}",
+            whole.len(),
+            went_on
+                .first()
+                .map(|(at, _)| text
+                    .lines()
+                    .scan(0, |end, l| {
+                        *end += l.len() + 1;
+                        Some((*end, l))
+                    })
+                    .find(|(end, _)| end > at)
+                    .map(|(_, l)| l.chars().take(60).collect::<String>())
+                    .unwrap_or_default())
+                .unwrap_or_default()
+        );
+    }
+
+    /// The signal line, the skip line and the step lines too: any damaged line stops it, not only the plan's.
+    #[test]
+    fn a_damaged_signal_step_or_skip_line_stops_the_ledger_as_well() {
+        let _one = super::super::super::auto::one_worker();
+        for kind in ["signal", "step", "plan"] {
+            let m = Marked::new();
+            m.desk.fake.lose_answer.set(true);
+            m.call(&mark(), &signal(true, T0));
+            damage(&m, kind);
+            crate::fx_orders::forgotten(&ledger(m.desk.dir.path(), "a9").dir);
+            m.desk.later(1_000);
+            assert!(m.look_fails(), "{kind}");
+            assert_eq!(unread(again(&m, &signal(true, T0))), "FX_LEDGER_UNREADABLE");
+            // What was sent once is not sent again for the line that was lost (the step of the same `client_id`).
+            assert_eq!(m.desk.fake.placed().len(), 1, "{kind}");
+        }
+    }
+
+    /// A line cut off by a stop at the end of the file is not damage: the Service started again reads on, and closes it with the
+    /// next line (the entry is not stopped, the exit closes what the entry opened).
+    #[test]
+    fn a_line_cut_off_at_the_end_is_not_damage_and_the_next_line_closes_it() {
+        let _one = super::super::super::auto::one_worker();
+        let m = Marked::new();
+        m.call(&mark(), &signal(true, T0));
+        let dir = ledger(m.desk.dir.path(), "a9").dir.clone();
+        let month = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.extension().is_some_and(|e| e == "ndjson"))
+            .unwrap();
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&month)
+            .unwrap();
+        std::io::Write::write_all(&mut file, b"{\"kind\":\"signal\",\"id\":\"q").unwrap();
+        drop(file);
+        m.restart();
+        m.desk.later(BAR);
+        m.call(&mark(), &signal(false, T0 + BAR));
+        m.look();
+        // The close went out, and the ledger was written behind the cut line.
+        let closes = m
+            .desk
+            .fake
+            .placed()
+            .iter()
+            .filter(|o| o["position_effect"] == "CLOSE")
+            .count();
+        assert_eq!(closes, 1, "{:?}", m.desk.fake.placed());
+        assert_eq!(entries(&m), 1);
+        let text = std::fs::read_to_string(&month).unwrap();
+        assert_eq!(
+            text.lines()
+                .filter(|l| serde_json::from_str::<Value>(l).is_err())
+                .count(),
+            1,
+            "only the cut line"
+        );
+    }
 }
