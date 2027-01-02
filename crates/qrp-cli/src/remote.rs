@@ -371,6 +371,7 @@ mod tests {
         for (method, path) in [
             ("GET", "setup"),
             ("PUT", "setup/credentials/jquants"),
+            ("GET", "earlier-homes"),
             ("GET", "updates"),
             ("PUT", "updates/settings"),
             ("POST", "updates/check"),

@@ -229,6 +229,11 @@ export const lotSizeApi = {
     request<{ added: number; same: number; rows: LotSizeRow[] }>("POST", "/api/lot-sizes", { rows }),
 };
 
+/** The folders of earlier names the desktop app could not choose a home between (names only: the app started with a new place). Empty when it chose, or is not the desktop app. */
+export const earlierHomesApi = {
+  get: () => request<{ undecided: string[] }>("GET", "/api/earlier-homes"),
+};
+
 export const updatesApi = {
   get: () => request<Updates>("GET", "/api/updates"),
   settings: (check: boolean) => request<Updates>("PUT", "/api/updates/settings", { check }),

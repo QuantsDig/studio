@@ -368,6 +368,7 @@ mod tests {
             ("GET", "notify"),
             ("PUT", "notify/line"),
             ("POST", "notify/test"),
+            ("GET", "earlier-homes"),
             ("GET", "updates"),
             ("PUT", "updates/settings"),
             ("POST", "updates/check"),

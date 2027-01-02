@@ -44,6 +44,38 @@ fn owner_of(name: &str, ending: &str) -> Option<String> {
     (!owner.is_empty() && !owner.contains('.')).then(|| owner.to_string())
 }
 
+/// The folders beside `data` that have the shape of an earlier name and a `home` in them, as
+/// (the rank of the ending, the owner in lower case, the folder), in that order. Both shapes are
+/// counted together: a home of an earlier name of this app is one `<owner>`'s (the same owner may
+/// have both shapes: the later name is taken first), and a second `<owner>` with a home, whatever
+/// the shape, is another build's (a fork's, say), which is not told from this app's own: none is
+/// chosen.
+fn with_home_beside(data: &Path, beside: &Path) -> Vec<(usize, String, PathBuf)> {
+    let own = data.file_name();
+    let folders: Vec<PathBuf> = std::fs::read_dir(beside)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_name().as_os_str() != own.unwrap_or_default())
+        .map(|entry| entry.path())
+        .collect();
+    let mut with_home: Vec<(usize, String, PathBuf)> = Vec::new();
+    for folder in &folders {
+        let Some(name) = folder.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        for (rank, ending) in ENDINGS.iter().enumerate() {
+            if let Some(owner) = owner_of(name, ending)
+                && folder.join("home").is_dir()
+            {
+                with_home.push((rank, owner, folder.clone()));
+            }
+        }
+    }
+    with_home.sort();
+    with_home
+}
+
 /// The Service's home for the app whose own data folder is `data`.
 pub fn home_in(data: &Path) -> Found {
     let here = data.join("home");
@@ -59,32 +91,7 @@ pub fn home_in(data: &Path) -> Found {
     let Some(beside) = data.parent() else {
         return found(None, Vec::new());
     };
-    let own = data.file_name();
-    let folders: Vec<PathBuf> = std::fs::read_dir(beside)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|entry| entry.file_name().as_os_str() != own.unwrap_or_default())
-        .map(|entry| entry.path())
-        .collect();
-    // Both shapes are counted together: a home of an earlier name of this app is one `<owner>`'s
-    // (the same owner may have both shapes: the later name is taken first), and a second
-    // `<owner>` with a home, whatever the shape, is another build's (a fork's, say), which is not
-    // told from this app's own: none is chosen.
-    let mut with_home: Vec<(usize, String, PathBuf)> = Vec::new();
-    for folder in &folders {
-        let Some(name) = folder.file_name().and_then(|name| name.to_str()) else {
-            continue;
-        };
-        for (rank, ending) in ENDINGS.iter().enumerate() {
-            if let Some(owner) = owner_of(name, ending)
-                && folder.join("home").is_dir()
-            {
-                with_home.push((rank, owner, folder.clone()));
-            }
-        }
-    }
-    with_home.sort();
+    let mut with_home = with_home_beside(data, beside);
     let mut owners: Vec<&str> = with_home
         .iter()
         .map(|(_, owner, _)| owner.as_str())
@@ -108,6 +115,46 @@ pub fn home_in(data: &Path) -> Found {
             found(None, several)
         }
     }
+}
+
+/// The note of [`write_several`]: its file name. It stays in the app's own data folder after the start that wrote it.
+pub const SEVERAL_NOTE: &str = "several-homes.txt";
+
+/// The folders the screen says it cannot choose between, on a start after the one that found them:
+/// the app has a home of its own (so [`home_in`] looks no further), the note of the start that
+/// found several is there, and folders of more than one owner with a home are still beside it.
+/// Nothing is read of them, moved or written. Empty on any other start (no note, no home of its
+/// own yet, or the folders were taken away).
+pub fn undecided(data: &Path) -> Vec<PathBuf> {
+    if !data.join(SEVERAL_NOTE).is_file() || !data.join("home").is_dir() {
+        return Vec::new();
+    }
+    let Some(beside) = data.parent() else {
+        return Vec::new();
+    };
+    let with_home = with_home_beside(data, beside);
+    let mut owners: Vec<&str> = with_home
+        .iter()
+        .map(|(_, owner, _)| owner.as_str())
+        .collect();
+    owners.sort_unstable();
+    owners.dedup();
+    if owners.len() < 2 {
+        return Vec::new();
+    }
+    let mut folders: Vec<PathBuf> = with_home.into_iter().map(|(_, _, folder)| folder).collect();
+    folders.sort();
+    folders
+}
+
+/// What the app tells the Service (`QUANTSDIG_HOMES_UNDECIDED`): the names of the folders (not their
+/// paths: the path holds the person's name on Windows), joined by `|`, which no folder name has.
+pub fn told_to_service(folders: &[PathBuf]) -> String {
+    folders
+        .iter()
+        .filter_map(|folder| folder.file_name().and_then(|name| name.to_str()))
+        .collect::<Vec<_>>()
+        .join("|")
 }
 
 /// Writes down (or takes away) where the home is in place: [`RECORD`] in `data`.
@@ -141,7 +188,7 @@ pub fn record(data: &Path, found: &Found) -> std::io::Result<()> {
 pub fn write_several(dir: &Path, note: &str, folders: &[String]) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
     std::fs::write(
-        dir.join("several-homes.txt"),
+        dir.join(SEVERAL_NOTE),
         format!("{note}\r\n{}\r\n", folders.join("\r\n")),
     )
 }
@@ -312,6 +359,119 @@ mod tests {
         let found = home_in(&data);
         assert_eq!(found.in_place, Some(root.join("io.github.Alice.quantsdig")));
         assert!(found.several.is_empty());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn the_folders_are_said_again_on_a_later_start_only_while_several_are_still_there() {
+        let (root, data) = local_data("undecided");
+        make_home(&root, "io.github.alice.quantsdig");
+        make_home(&root, "io.github.bob.qrp");
+        // The first start: no home of its own yet, and no note: nothing is told on the later-start path.
+        assert!(undecided(&data).is_empty());
+        let first = home_in(&data);
+        assert_eq!(first.several.len(), 2);
+        write_several(&data, "note", &[]).unwrap();
+        // The Service made its home: the next start sees a home of its own and `home_in` says nothing.
+        std::fs::create_dir_all(data.join("home")).unwrap();
+        assert!(home_in(&data).several.is_empty());
+        let later = undecided(&data);
+        assert_eq!(
+            later,
+            vec![
+                root.join("io.github.alice.quantsdig"),
+                root.join("io.github.bob.qrp")
+            ]
+        );
+        assert_eq!(
+            told_to_service(&later),
+            "io.github.alice.quantsdig|io.github.bob.qrp"
+        );
+        // One is taken away: the folders of one owner are one choice, and nothing is said.
+        std::fs::remove_dir_all(root.join("io.github.bob.qrp")).unwrap();
+        assert!(undecided(&data).is_empty());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn taking_the_note_away_ends_it_from_the_next_start_and_no_folder_is_needed_gone() {
+        let (root, data) = local_data("undecided-end");
+        make_home(&root, "io.github.alice.quantsdig");
+        make_home(&root, "io.github.alice.qrp");
+        make_home(&root, "io.github.bob.qrp");
+        write_several(&data, "note", &[]).unwrap();
+        std::fs::create_dir_all(data.join("home")).unwrap();
+        assert_eq!(undecided(&data).len(), 3);
+        // Only the note is deleted: the next start tells nothing, and has nothing to write it again for.
+        std::fs::remove_file(data.join(SEVERAL_NOTE)).unwrap();
+        assert!(undecided(&data).is_empty());
+        assert!(home_in(&data).several.is_empty());
+        assert_eq!(told_to_service(&undecided(&data)), "");
+        assert!(root.join("io.github.bob.qrp/home").is_dir());
+        // With the note: two folders of one owner are one choice (the word after `io.github.` is the same).
+        write_several(&data, "note", &[]).unwrap();
+        std::fs::rename(root.join("io.github.bob.qrp"), root.join("moved")).unwrap();
+        assert!(undecided(&data).is_empty());
+        // The home in use stays the app's own either way.
+        assert_eq!(home_in(&data).home, data.join("home"));
+        assert_eq!(home_in(&data).in_place, None);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn nothing_is_said_of_earlier_folders_when_the_app_never_found_several() {
+        let (root, data) = local_data("undecided-none");
+        make_home(&root, "io.github.alice.quantsdig");
+        make_home(&root, "io.github.bob.qrp");
+        // A home of its own and two folders beside it, but no note of a start that found several
+        // (the person set it up so): not said.
+        std::fs::create_dir_all(data.join("home")).unwrap();
+        assert!(undecided(&data).is_empty());
+        // No home of its own: the same.
+        let (root2, data2) = local_data("undecided-nohome");
+        make_home(&root2, "io.github.alice.quantsdig");
+        make_home(&root2, "io.github.bob.qrp");
+        write_several(&data2, "note", &[]).unwrap();
+        assert!(undecided(&data2).is_empty());
+        // One folder, or none: nothing.
+        let (root3, data3) = local_data("undecided-one");
+        make_home(&root3, "io.github.alice.quantsdig");
+        write_several(&data3, "note", &[]).unwrap();
+        std::fs::create_dir_all(data3.join("home")).unwrap();
+        assert!(undecided(&data3).is_empty());
+        for root in [root, root2, root3] {
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
+    #[test]
+    fn nothing_is_moved_or_changed_by_looking_again() {
+        let (root, data) = local_data("untouched");
+        let a = make_home(&root, "io.github.alice.quantsdig");
+        let b = make_home(&root, "io.github.bob.quantsdig");
+        std::fs::write(a.join("keep.txt"), b"alice").unwrap();
+        std::fs::write(b.join("keep.txt"), b"bob").unwrap();
+        write_several(&data, "note", &[]).unwrap();
+        std::fs::create_dir_all(data.join("home")).unwrap();
+        let before = std::fs::read(a.join("keep.txt")).unwrap();
+        let listing = |dir: &Path| {
+            let mut names: Vec<String> = std::fs::read_dir(dir)
+                .unwrap()
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+        let (beside, mine) = (listing(&root), listing(&data));
+        for _ in 0..3 {
+            let _ = undecided(&data);
+            let _ = home_in(&data);
+        }
+        assert_eq!(listing(&root), beside);
+        assert_eq!(listing(&data), mine);
+        assert_eq!(std::fs::read(a.join("keep.txt")).unwrap(), before);
+        assert_eq!(std::fs::read(b.join("keep.txt")).unwrap(), b"bob");
         std::fs::remove_dir_all(&root).unwrap();
     }
 

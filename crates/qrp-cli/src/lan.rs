@@ -355,6 +355,7 @@ mod tests {
             ("POST", "setup/tasks/1/cancel"),
             ("PUT", "setup/jquants/daily"),
             ("GET", "mcp"),
+            ("GET", "earlier-homes"),
             ("GET", "updates"),
             ("PUT", "updates/settings"),
             ("POST", "updates/check"),

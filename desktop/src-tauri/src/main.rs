@@ -82,10 +82,18 @@ fn main() {
                     &format!("the place of the home was not written down: {error}"),
                 );
             }
+            // The screen says why the data are in a new place while the homes of earlier names cannot be chosen between: on the
+            // start that found them, and on the later ones (the note of that start is in the data folder, home.rs).
+            let undecided = if found.several.is_empty() {
+                home::undecided(&data)
+            } else {
+                found.several.clone()
+            };
             let qrp = Arc::new(Qrp {
                 dist: app.path().resource_dir()?.join("dist"),
                 home: found.home.clone(),
                 version: app.package_info().version.to_string(),
+                undecided: home::told_to_service(&undecided),
             });
             app.manage(Arc::clone(&qrp));
             if quit {

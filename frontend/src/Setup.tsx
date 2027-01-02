@@ -3,6 +3,7 @@ import { FieldHint } from "./RunFormParts";
 import { useEffect, useRef, useState } from "react";
 import { shutFeatures } from "./shutFeatures";
 import { UpdatesSection } from "./Updates";
+import EarlierHomes from "./EarlierHomes";
 import { LegalSection } from "./Legal";
 import AcquisitionPanel from "./AcquisitionPanel";
 import BojAcquisitionPanel from "./BojAcquisitionPanel";
@@ -305,6 +306,7 @@ export default function Setup({ demoEnded }: { demoEnded?: () => void }) {
         </div>
         <button className="secondary" onClick={() => open("mcp")}>{t("setup.ai.see")}</button>
       </section>
+      <EarlierHomes />
       <UpdatesSection />
       <LegalSection />
       <p role="status">{message}</p>
