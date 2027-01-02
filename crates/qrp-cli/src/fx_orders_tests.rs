@@ -4356,15 +4356,16 @@ mod unread {
         ];
         for text in texts {
             let expected = serde_json::from_slice::<Value>(text.as_bytes());
-            let read = read_line(text.as_bytes());
-            assert_eq!(read.is_ok(), expected.is_ok(), "{text}");
-            let (Ok((line, plan_without_steps)), Ok(expected)) = (read, expected) else {
-                continue;
-            };
-            assert_eq!(line, expected, "{text}");
-            let wanted = expected["kind"] == "plan"
-                && expected["steps"].as_array().is_none_or(Vec::is_empty);
-            assert_eq!(plan_without_steps, wanted, "{text}");
+            for read in [read_line_bytes(text.as_bytes()), read_text_line(text)] {
+                assert_eq!(read.is_ok(), expected.is_ok(), "{text}");
+                let (Ok((line, plan_without_steps)), Ok(expected)) = (read, &expected) else {
+                    continue;
+                };
+                assert_eq!(&line, expected, "{text}");
+                let wanted = expected["kind"] == "plan"
+                    && expected["steps"].as_array().is_none_or(Vec::is_empty);
+                assert_eq!(plan_without_steps, wanted, "{text}");
+            }
         }
     }
 

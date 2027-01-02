@@ -510,7 +510,7 @@ impl Ledger {
                 .map(|m| std::fs::metadata(m).map_or(0, |meta| meta.len()))
                 .sum();
             if size <= KEPT_BYTES_MOST {
-                return self.read_lines().map(|_| ());
+                return self.read_lines_of(&months).map(|_| ());
             }
             for month in &months {
                 let mut first = [0u8; 1];
@@ -542,12 +542,16 @@ impl Ledger {
     }
 
     fn read_lines(&self) -> std::io::Result<Arc<Vec<Value>>> {
-        let months = self.months()?;
+        self.read_lines_of(&self.months()?)
+    }
+
+    /// The lines of the files of `months` (as [`Ledger::months`] lists them).
+    fn read_lines_of(&self, months: &[PathBuf]) -> std::io::Result<Arc<Vec<Value>>> {
         let mut keep = lock(&KEEP);
-        match keep.read(&self.dir, &months)? {
+        match keep.read(&self.dir, months)? {
             Some(lines) => Ok(lines),
             None => {
-                let (lines, cut) = read_whole(&months)?;
+                let (lines, cut) = read_whole(months)?;
                 if cut.any {
                     keep.cut.insert(self.dir.clone());
                 }
@@ -1031,45 +1035,25 @@ fn cut_off(raw: &[u8]) -> bool {
     serde_json::from_str::<Value>(text).is_err_and(|error| error.is_eof())
 }
 
-/// One line as JSON, and whether it is a plan with no steps (`kind` is `plan` and `steps` is not an array with a step in it). The
-/// two words are looked at as the object is made, so that no line is looked into again for them (which each line of a ledger read
-/// whole would be).
-fn read_line(raw: &[u8]) -> Result<(Value, bool), serde_json::Error> {
-    use serde::Deserializer as _;
-    use serde::de::{MapAccess, Visitor};
+/// Whether a line read is a plan with no steps: `kind` is `plan` and `steps` is not an array with a step in it.
+fn plan_without_steps(line: &Value) -> bool {
+    line["kind"] == "plan" && line["steps"].as_array().is_none_or(Vec::is_empty)
+}
 
-    struct Line;
+/// One line as JSON, and whether it is a plan with no steps.
+fn read_line_bytes(raw: &[u8]) -> Result<(Value, bool), serde_json::Error> {
+    serde_json::from_slice::<Value>(raw).map(|line| {
+        let plan = plan_without_steps(&line);
+        (line, plan)
+    })
+}
 
-    impl<'de> Visitor<'de> for Line {
-        type Value = (Value, bool);
-
-        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("a JSON object")
-        }
-
-        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(Value, bool), A::Error> {
-            let mut object = serde_json::Map::new();
-            let (mut plan, mut steps) = (false, false);
-            while let Some(key) = map.next_key::<String>()? {
-                let value: Value = map.next_value()?;
-                // As the last of a key written twice is the one kept.
-                match key.as_str() {
-                    "kind" => plan = value == "plan",
-                    "steps" => steps = value.as_array().is_some_and(|steps| !steps.is_empty()),
-                    _ => {}
-                }
-                object.insert(key, value);
-            }
-            Ok((Value::Object(object), plan && !steps))
-        }
-    }
-
-    let mut reader = serde_json::Deserializer::from_slice(raw);
-    match (&mut reader).deserialize_map(Line) {
-        Ok(read) => reader.end().map(|()| read),
-        // Not an object (or not JSON): read as any value is, which says what is wrong with it.
-        Err(_) => serde_json::from_slice::<Value>(raw).map(|value| (value, false)),
-    }
+/// The same for a line that is known to be text: its strings are not checked to be text again.
+fn read_text_line(raw: &str) -> Result<(Value, bool), serde_json::Error> {
+    serde_json::from_str::<Value>(raw).map(|line| {
+        let plan = plan_without_steps(&line);
+        (line, plan)
+    })
 }
 
 /// The lines that are JSON values, each line by itself. A line that is empty or was cut off by a stop while it was written (the
@@ -1077,40 +1061,78 @@ fn read_line(raw: &[u8]) -> Result<(Value, bool), serde_json::Error> {
 /// line that is not JSON is [`Damaged`], so that the ledger cannot be read. `from_start`: the bytes are the file from its first
 /// line (the number of the line is then said).
 fn parsed(bytes: &[u8], month: &Path, from_start: bool) -> std::io::Result<(Vec<Value>, Cut)> {
-    let mut lines = Vec::new();
-    let mut cut = Cut::default();
-    let damaged = |at: usize| {
-        std::io::Error::other(Damaged::Line {
-            month: file_name_of(month),
-            line: from_start.then_some(at + 1),
-            kind: kind_of(month),
-        })
+    let mut taking = Taking {
+        bytes,
+        month,
+        from_start,
+        lines: Vec::new(),
+        cut: Cut::default(),
     };
-    for (at, raw) in bytes.split(|&b| b == b'\n').enumerate() {
+    match std::str::from_utf8(bytes) {
+        // The whole of it is text (all but a line cut off inside a character): each line is read as text, which is not checked again
+        // string by string.
+        Ok(text) => {
+            for (at, raw) in text.split('\n').enumerate() {
+                taking.take(at, raw.as_bytes(), read_text_line(raw))?;
+            }
+        }
+        Err(_) => {
+            for (at, raw) in bytes.split(|&b| b == b'\n').enumerate() {
+                taking.take(at, raw, read_line_bytes(raw))?;
+            }
+        }
+    }
+    Ok((taking.lines, taking.cut))
+}
+
+/// The lines taken so far of the bytes of a file, and what was left out as cut off.
+struct Taking<'a> {
+    bytes: &'a [u8],
+    month: &'a Path,
+    from_start: bool,
+    lines: Vec<Value>,
+    cut: Cut,
+}
+
+impl Taking<'_> {
+    fn damaged(&self, at: usize) -> std::io::Error {
+        std::io::Error::other(Damaged::Line {
+            month: file_name_of(self.month),
+            line: self.from_start.then_some(at + 1),
+            kind: kind_of(self.month),
+        })
+    }
+
+    /// The line `at` (its bytes `raw`, inside the file's bytes), read as `read` says.
+    fn take(
+        &mut self,
+        at: usize,
+        raw: &[u8],
+        read: Result<(Value, bool), serde_json::Error>,
+    ) -> std::io::Result<()> {
         // The lines are nearly all JSON: what is not is looked at after it failed to be read.
-        if let Ok((line, plan_without_steps)) = read_line(raw) {
+        if let Ok((line, plan_without_steps)) = read {
             // A plan is written with its steps (at least the one). One with none is a line whose words were changed (the key of
             // its steps, a bracket): the looks take its first step, and one that is not there stopped them at every look.
             if plan_without_steps {
-                return Err(damaged(at));
+                return Err(self.damaged(at));
             }
-            lines.push(line);
+            self.lines.push(line);
         } else if raw.iter().all(u8::is_ascii_whitespace) {
-            continue;
         } else if cut_off(raw) {
             // Cut off, with a line ended after it (not the end of the file a stop came in): this is what a damaged line looks like
             // too when the end of it changed, so what refers to it is looked for ([`Refs`]).
-            let from = raw.as_ptr() as usize - bytes.as_ptr() as usize;
-            cut.any = true;
-            if from + raw.len() < bytes.len() && !cut.inside {
-                cut.inside = true;
-                cut.month = Some(file_name_of(month));
+            let from = raw.as_ptr() as usize - self.bytes.as_ptr() as usize;
+            self.cut.any = true;
+            if from + raw.len() < self.bytes.len() && !self.cut.inside {
+                self.cut.inside = true;
+                self.cut.month = Some(file_name_of(self.month));
             }
         } else {
-            return Err(damaged(at));
+            return Err(self.damaged(at));
         }
+        Ok(())
     }
-    Ok((lines, cut))
 }
 
 /// What the lines of a ledger that has a cut line in its middle refer to. A line cut off by a stop is left out, and nothing was sent
