@@ -348,7 +348,7 @@
   - **冪等**: 同じ `client_id` なら新しく出さず、既存の記録を返す。会社の機構に写せなければ（`idempotency: none`）、`orders.list` で同じ `client_id` を探せるようにする。QRP は、台帳に「送った」と書いてから初めて送る注文に `x-first_send: true` を付ける（その `client_id` は二度と送らない）。プロバイダーは、そのとき会社での重複の照会を省いてよい。同じプロセスが送った `client_id` の確認は残す（受け手は知らなければ無視してよい）。
   - 宣言していない `order_type`、`min_unit` の倍数でない数量などは `error.code = "ORDER_NOT_ALLOWED"`（`retryable: false`）。QRPも事前に同じ検査をする。
 - `orders.cancel` `{"client_id": "…"}` → 注文の記録。取消できない状態は `error.code = "CANCEL_NOT_ALLOWED"`。
-- `orders.list` `{"day"?: "YYYY-MM-DD", "client_id"?: "…"}` → `{"orders": [記録…], "as_of": "…"}`。**正は問い合わせ**: 状態が不明になったとき（送信の時間切れ、再接続）は、QRPはこれで確かめ、盲目的に再送しない。
+- `orders.list` `{"day"?: "YYYY-MM-DD", "client_id"?: "…"}` → `{"orders": [記録…], "as_of": "…"}`。**正は問い合わせ**: 状態が不明になったとき（送信の時間切れ、再接続）は、QRPはこれで確かめ、盲目的に再送しない。`day` は日本時間の暦日（0:00 に変わる）。QRP は `day` を付けた時も付けない時も、日本時間の日付で渡す。
 - **注文の記録**: `{"client_id", "broker_order_id"?, "instrument", "side", "quantity", "order_type", "state", "filled_quantity", "avg_price"?, "reason"?, "updated_at"}`。
   - `expires_at`（任意、**既定**、2026-12-04。長期の運用でも期限を見落とさないため）: かかっている注文を、会社が自分の期限で取り消しうる最も早い時刻（UTC の RFC3339）。会社に期限がない・分からないなら書かない。IFD・IFDOCO は、脚ごとに `x-legs[].expires_at`。会社の元の値は `x-` の欄に残してよい（gmo-fx は `x-expiry_raw`）。QRP は会社ごとの日数を持たず、この値だけを読む（[live.md](live.md) §4）。会社の期限が日付だけなら、早い側の時刻に寄せる（GMOコインは、その日の 06:00 日本時間。IFD・IFDOCO の決済の注文は新規の約定から30日、ほかの注文は出してから30日で取り消される〔GMOコインの FAQ、2026-12-04 に確認〕）。
 - `state`: `PENDING`（受付済み・未約定）/ `PARTIALLY_FILLED` / `FILLED` / `CANCELLED` / `REJECTED`（`reason` に会社の理由）/ `EXPIRED`（失効）/ `UNKNOWN`（送信したが結果が分からない）。`UNKNOWN` はプロバイダが決めてよいが、QRPは送信の時間切れを自分でも `UNKNOWN` として扱う。

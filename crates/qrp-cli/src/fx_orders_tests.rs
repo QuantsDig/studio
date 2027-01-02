@@ -9,6 +9,479 @@ const T0: i64 = 1_795_000_000_000;
 
 fn none(_: Value) {}
 
+#[test]
+fn what_fails_after_the_order_was_handed_over_does_not_say_it_was_not_sent() {
+    // The lines of the ledger that go through after the broker took the market order: none, the result only, and so on.
+    // The line that fails is the result of the order (the order may have arrived, the ledger does not know), the stop's `SENT`
+    // line (the order's result is written, the stop is not handed over), or the result of the stop.
+    for (through, words) in [
+        (0u32, "SENT_NOT_WRITTEN"),
+        (1, "SENT_THEN_STOPPED"),
+        (2, "SENT_THEN_STOPPED"),
+        (3, "SENT_THEN_STOPPED"),
+        (4, "SENT_NOT_WRITTEN"),
+    ] {
+        let desk = Desk::new();
+        let (_, plan) = desk.arm(buy(Some("20")));
+        desk.fake.fail_writes_after_place.set(Some((through, 99)));
+        let (status, answer) = desk.press(&plan);
+        super::FAIL_WRITES.with(|f| f.set((0, 0)));
+        let error = &answer["error"];
+        assert_eq!(status, 500, "through={through}");
+        assert_eq!(error["code"], "FX_ORDER_SENT_UNRECORDED", "{answer}");
+        assert_eq!(error["words_code"], words, "through={through} {answer}");
+        let message = error["message"].as_str().unwrap();
+        assert!(message.contains("取引先へ渡しました"), "{message}");
+        assert!(message.contains("取引先の画面で"), "{message}");
+        // Neither that it was sent nor that it was not, and no word to press again.
+        for not_said in ["送れませんでした", "送りました", "もう一度", "押し直"]
+        {
+            assert!(!message.contains(not_said), "{not_said}: {message}");
+        }
+        assert_eq!(error["words_values"]["cause"], "FX_LEDGER_NOT_WRITTEN");
+    }
+}
+
+#[test]
+fn a_ledger_that_cannot_be_written_before_anything_is_handed_over_says_it_was_not_sent() {
+    // What was handed over by a press before does not make the next one say so (nothing is kept from one press to the next).
+    let first = Desk::new();
+    let (_, plan) = first.arm(buy(Some("20")));
+    first.fake.fail_writes_after_place.set(Some((0, 99)));
+    let (_, answer) = first.press(&plan);
+    super::FAIL_WRITES.with(|f| f.set((0, 0)));
+    assert_eq!(answer["error"]["code"], "FX_ORDER_SENT_UNRECORDED");
+    for fails in [1u32, 2, 3] {
+        let desk = Desk::new();
+        let (_, plan) = desk.arm(buy(Some("20")));
+        super::FAIL_WRITES.with(|f| f.set((0, fails)));
+        let (status, answer) = desk.press(&plan);
+        super::FAIL_WRITES.with(|f| f.set((0, 0)));
+        assert_eq!(status, 500, "fails={fails}");
+        assert_eq!(answer["error"]["code"], "FX_LEDGER_NOT_WRITTEN", "{answer}");
+        assert_eq!(answer["error"]["words_code"], "ORDER_NOT_SENT", "{answer}");
+        assert!(desk.fake.placed().is_empty(), "fails={fails}");
+    }
+}
+
+/// A press answered as not sent (the line of the plan is written, the line that says the order is sent is not) leaves no plan that a
+/// look sends later: nothing is handed over by the look, the plan is stopped, and pressing again is the one order.
+#[test]
+fn a_plan_answered_as_not_sent_is_not_sent_later_and_pressing_again_sends_once() {
+    let desk = Desk::new();
+    let (_, plan) = desk.arm(buy(Some("20")));
+    // The plan's line goes through, the next line does not, once.
+    super::FAIL_WRITES.with(|f| f.set((1, 1)));
+    let (status, answer) = desk.press(&plan);
+    super::FAIL_WRITES.with(|f| f.set((0, 0)));
+    assert_eq!(status, 500, "{answer}");
+    assert_eq!(answer["error"]["code"], "FX_LEDGER_NOT_WRITTEN", "{answer}");
+    assert_eq!(answer["error"]["words_code"], "ORDER_NOT_SENT", "{answer}");
+    assert!(desk.fake.placed().is_empty());
+    // The plan is stopped in the ledger as not sent, and no look sends it.
+    assert_eq!(plans_of(&desk)[0].0, "STOPPED");
+    let stopped = desk.orders()["plans"][0]["stopped"].clone();
+    assert_eq!(stopped["code"], "PLAN_NOT_SENT", "{stopped}");
+    // It says the ledger could not be written or could not be read.
+    assert!(
+        stopped["message"]
+            .as_str()
+            .unwrap()
+            .contains("記録に書けなかったか、読めなかったので"),
+        "{stopped}"
+    );
+    // Nothing was sent: its words do not speak of a position with no stop.
+    assert!(
+        !stopped["message"]
+            .as_str()
+            .unwrap()
+            .contains("損切り・利確は置いていません"),
+        "{stopped}"
+    );
+    // (The clock stays within the time a plan made stands: the drafts are shared by the tests.)
+    for _ in 0..3 {
+        desk.later(5_000);
+        desk.tick();
+    }
+    assert!(desk.fake.placed().is_empty(), "a look sent it");
+    // Pressed again (a new plan, as the screen has the person arm it again): one order.
+    let (_, again) = desk.arm(buy(Some("20")));
+    assert_eq!(desk.press(&again).0, 200);
+    assert_eq!(opens(&desk), 1);
+    desk.later(5_000);
+    desk.tick();
+    assert_eq!(opens(&desk), 1);
+}
+
+/// The ledger keeps failing after the press: the plan is given up in memory, the looks send nothing, a press is refused while the plan
+/// is not stopped in the ledger, and the stop is written once the ledger takes it.
+#[test]
+fn a_plan_answered_as_not_sent_sends_nothing_while_its_stop_cannot_be_written() {
+    let desk = Desk::new();
+    let (_, plan) = desk.arm(buy(Some("20")));
+    // The line of the plan, then the order's line and the stop's fail, and a look's try at the stop too.
+    super::FAIL_WRITES.with(|f| f.set((1, 3)));
+    assert_eq!(desk.press(&plan).0, 500);
+    assert_eq!(plans_of(&desk)[0].0, "RUNNING");
+    desk.later(5_000);
+    desk.tick();
+    assert!(desk.fake.placed().is_empty());
+    assert_eq!(
+        plans_of(&desk)[0].0,
+        "RUNNING",
+        "the stop cannot be written yet"
+    );
+    // The ledger takes lines again: the next look writes the stop, and sends nothing.
+    super::FAIL_WRITES.with(|f| f.set((0, 0)));
+    desk.later(5_000);
+    desk.tick();
+    assert!(desk.fake.placed().is_empty());
+    assert_eq!(plans_of(&desk)[0].0, "STOPPED");
+    let (_, again) = desk.arm(buy(Some("20")));
+    assert_eq!(desk.press(&again).0, 200);
+    assert_eq!(opens(&desk), 1);
+}
+
+/// What a restart forgets (nothing but the plan's line is in the ledger): a plan written a moment ago is sent by the first look, and
+/// one the two minutes have passed over is stopped, with nothing sent.
+#[test]
+fn a_restart_forgets_a_plan_given_up_and_the_two_minutes_bound_what_it_does() {
+    for wait in [10_000, PLAN_MOST_MS + 10_000] {
+        let desk = Desk::new();
+        let (_, plan) = desk.arm(buy(Some("20")));
+        super::FAIL_WRITES.with(|f| f.set((1, 99)));
+        assert_eq!(desk.press(&plan).0, 500);
+        super::FAIL_WRITES.with(|f| f.set((0, 0)));
+        forget_not_sent(&Ledger::new(desk.dir.path(), &desk.account.account_id));
+        desk.later(wait);
+        desk.tick();
+        if wait < PLAN_MOST_MS {
+            assert_eq!(opens(&desk), 1, "a look sends it (R70)");
+        } else {
+            assert_eq!(opens(&desk), 0, "{wait}");
+            assert_eq!(plans_of(&desk)[0].0, "STOPPED");
+        }
+    }
+}
+
+/// How many new orders (not the stop after it) the broker has been handed.
+/// The orders of the fake that close (the stops and takes put on positions).
+fn closes(desk: &Desk) -> Vec<Value> {
+    desk.fake
+        .placed()
+        .into_iter()
+        .filter(|order| order["position_effect"] == "CLOSE")
+        .collect()
+}
+
+/// A new order that the broker filled into two positions: the stop goes on the first, for that one's quantity (the broker refuses a
+/// stop for more than the position holds), the plan stops there and says so, and an AI's new order is held for the positions with no
+/// stop.
+#[test]
+fn a_new_order_filled_into_two_positions_puts_its_stop_on_the_first_and_holds_an_ais_new_order() {
+    let desk = ai_desk();
+    desk.fake.split_into.set(2);
+    desk.fake.strict_sizes.set(true);
+    let (_, plan) = desk.arm(buy(Some("20")));
+    let (status, pressed) = desk.press(&plan);
+    assert_eq!(status, 200, "{pressed}");
+    assert_eq!(pressed["steps"][0]["state"], "FILLED", "{pressed}");
+    assert_eq!(pressed["steps"][1]["state"], "PENDING", "{pressed}");
+    let stops = closes(&desk);
+    assert_eq!(stops.len(), 1, "{stops:?}");
+    assert_eq!(
+        stops[0]["close"]["positions"][0]["quantity"], "50",
+        "{stops:?}"
+    );
+    let first = desk.fake.fills.borrow()[0]["position_id"].clone();
+    assert_eq!(stops[0]["close"]["positions"][0]["id"], first);
+    assert_eq!(pressed["state"], "STOPPED", "{pressed}");
+    assert_eq!(pressed["stopped"]["code"], "PROTECT_PARTIAL", "{pressed}");
+    let (status, held) = ai_sends(&desk, "open");
+    assert_eq!(
+        (
+            status,
+            &held["error"]["code"],
+            &held["error"]["words_values"]["why"]
+        ),
+        (409, &json!("FX_AI_HELD"), &json!("UNPROTECTED")),
+        "{held}"
+    );
+    // The person looked: let go of.
+    let id = desk.orders()["plans"][0]["plan_id"].clone();
+    let answer = held::checked(
+        desk.dir.path(),
+        &desk.account,
+        &json!({"plan_id": id, "human_confirmed": true}),
+    );
+    assert!(answer.is_ok());
+    assert_eq!(ai_sends(&desk, "open").0, 200);
+}
+
+/// The stop of such an order is refused: the plan stops with the stop not put, and both positions are without one.
+#[test]
+fn a_new_order_filled_into_two_positions_whose_stop_is_refused_holds_both() {
+    let desk = ai_desk();
+    desk.fake.split_into.set(2);
+    desk.fake.refuse_guards.set(9);
+    let (_, plan) = desk.arm(buy(Some("20")));
+    let (_, pressed) = desk.press(&plan);
+    assert_eq!(pressed["state"], "STOPPED", "{pressed}");
+    assert_eq!(
+        pressed["stopped"]["code"], "PROTECT_NOT_ATTACHED",
+        "{pressed}"
+    );
+    let plans = fold(&desk.ledger()).0;
+    assert_eq!(
+        held::unprotected(&plans, &plans[0]).0,
+        ["p0", "p1"],
+        "{pressed}"
+    );
+}
+
+/// With a take-profit too, one order (an OCO) for the first position's quantity goes out: no second order puts the take on.
+#[test]
+fn a_new_order_filled_into_two_positions_puts_one_order_for_the_stop_and_the_take() {
+    let desk = Desk::new();
+    desk.fake.split_into.set(2);
+    desk.fake.strict_sizes.set(true);
+    let mut intent = buy(Some("20"));
+    intent["take_pips"] = json!("30");
+    let (_, plan) = desk.arm(intent);
+    let (_, pressed) = desk.press(&plan);
+    let stops = closes(&desk);
+    assert_eq!(stops.len(), 1, "{stops:?} {pressed}");
+    assert_eq!(stops[0]["order_type"]["kind"], "OCO", "{stops:?}");
+    assert_eq!(stops[0]["quantity"], "50", "{stops:?}");
+    assert_eq!(pressed["stopped"]["code"], "PROTECT_PARTIAL", "{pressed}");
+}
+
+/// A list of fills that is behind (it has one of the two fills) is waited for, not taken for an order that was split; a stop goes
+/// on what is read when it is not there in ten seconds.
+#[test]
+fn a_list_of_fills_that_is_behind_is_waited_for_and_then_the_stop_goes_on_what_is_read() {
+    let desk = Desk::new();
+    desk.fake.split_into.set(2);
+    desk.fake.record_hides_fills.set(true);
+    desk.fake.list_behind.set(1);
+    let (_, plan) = desk.arm(buy(Some("20")));
+    let (status, pressed) = desk.press(&plan);
+    assert_eq!(status, 200, "{pressed}");
+    assert_eq!(pressed["state"], "RUNNING", "{pressed}");
+    assert!(closes(&desk).is_empty());
+    // It is not behind any more: both positions are read, and the stop goes on the first, for its quantity.
+    desk.fake.list_behind.set(0);
+    desk.later(3_000);
+    desk.tick();
+    assert_eq!(closes(&desk).len(), 1);
+    assert_eq!(closes(&desk)[0]["close"]["positions"][0]["quantity"], "50");
+    assert_eq!(plans_of(&desk)[0].0, "STOPPED");
+    // Behind for good: after the wait the stop goes on the position that is read, for what is read of it.
+    let desk = Desk::new();
+    desk.fake.split_into.set(2);
+    desk.fake.record_hides_fills.set(true);
+    desk.fake.list_behind.set(1);
+    let (_, plan) = desk.arm(buy(Some("20")));
+    desk.press(&plan);
+    desk.later(5_000);
+    desk.tick();
+    assert!(closes(&desk).is_empty(), "waited for");
+    desk.later(8_000);
+    desk.tick();
+    // One position is read and the fills do not add up: the stop is for the whole quantity (it is the whole that is filled), and the plan says
+    // that not all is confirmed.
+    assert_eq!(closes(&desk).len(), 1);
+    assert_eq!(closes(&desk)[0]["close"]["positions"][0]["quantity"], "100");
+    let stopped = fold(&desk.ledger()).0[0].stopped.clone().unwrap();
+    assert_eq!(stopped["code"], "PROTECT_PARTIAL", "{stopped}");
+    assert!(
+        stopped["message"]
+            .as_str()
+            .unwrap()
+            .contains("まだ確かめられていません"),
+        "{stopped}"
+    );
+}
+
+/// One position that holds it all, with a list of fills that stays behind for good: the stop goes on for the whole quantity as it did, and
+/// the plan is not over with no word (it stops and says so, and an AI's new order is held).
+#[test]
+fn one_position_with_a_list_of_fills_that_stays_behind_has_its_whole_stop_and_a_plan_that_says_so()
+{
+    let desk = ai_desk();
+    desk.fake.strict_sizes.set(true);
+    desk.fake.record_hides_fills.set(true);
+    *desk.fake.list_quantity.borrow_mut() = Some("60".to_owned());
+    let (_, plan) = desk.arm(buy(Some("20")));
+    let (_, pressed) = desk.press(&plan);
+    assert_eq!(pressed["state"], "RUNNING", "{pressed}");
+    desk.later(11_000);
+    desk.tick();
+    assert_eq!(closes(&desk).len(), 1);
+    assert_eq!(closes(&desk)[0]["close"]["positions"][0]["quantity"], "100");
+    let stopped = fold(&desk.ledger()).0[0].stopped.clone().unwrap();
+    assert_eq!(stopped["code"], "PROTECT_PARTIAL", "{stopped}");
+    let (status, held) = ai_sends(&desk, "open");
+    assert_eq!(
+        (status, &held["error"]["words_values"]["why"]),
+        (409, &json!("UNPROTECTED")),
+        "{held}"
+    );
+}
+
+/// It was split, and only one position is read for good: the whole quantity is asked for. The broker takes it (the plan stops and says so, the
+/// AI is held), or refuses it (the stop not put, as any refusal).
+#[test]
+fn a_split_order_of_which_one_position_is_read_asks_for_the_whole_and_is_told_either_way() {
+    for strict in [false, true] {
+        let desk = ai_desk();
+        desk.fake.split_into.set(2);
+        desk.fake.strict_sizes.set(strict);
+        desk.fake.record_hides_fills.set(true);
+        desk.fake.list_behind.set(1);
+        let (_, plan) = desk.arm(buy(Some("20")));
+        desk.press(&plan);
+        desk.later(11_000);
+        desk.tick();
+        let stopped = fold(&desk.ledger()).0[0].stopped.clone().unwrap();
+        let code = if strict {
+            "PROTECT_NOT_ATTACHED"
+        } else {
+            "PROTECT_PARTIAL"
+        };
+        assert_eq!(stopped["code"], code, "strict={strict} {stopped}");
+        assert_eq!(closes(&desk).len(), 1, "strict={strict}");
+        let (status, held) = ai_sends(&desk, "open");
+        assert_eq!(
+            (status, &held["error"]["words_values"]["why"]),
+            (409, &json!("UNPROTECTED")),
+            "strict={strict} {held}"
+        );
+    }
+}
+
+/// A whole fill (one position) with a list that is behind, or a record with no fills, is not taken for a split one: the stop goes on
+/// for the whole quantity and the plan is over.
+#[test]
+fn a_whole_fill_is_not_taken_for_a_split_one_when_the_list_of_fills_is_behind() {
+    let desk = Desk::new();
+    desk.fake.list_behind.set(1);
+    let (_, plan) = desk.arm(buy(Some("20")));
+    let (_, pressed) = desk.press(&plan);
+    assert_eq!(pressed["state"], "DONE", "{pressed}");
+    assert_eq!(closes(&desk)[0]["close"]["positions"][0]["quantity"], "100");
+    // The fills of one position in several rows are one position of the whole quantity.
+    let step = json!({"client_id": "c", "filled": "100"});
+    let fills = json!([
+        {"fill_id": "a", "client_id": "c", "position_id": "p1", "quantity": "60", "price": "150"},
+        {"fill_id": "b", "client_id": "c", "position_id": "p1", "quantity": "40", "price": "150"},
+        {"fill_id": "b", "client_id": "c", "position_id": "p1", "quantity": "40", "price": "150"},
+    ]);
+    let (opened, whole) = super::opened_in(&fills, &step);
+    assert_eq!((opened.len(), whole), (1, true));
+    assert_eq!(opened[0].size, Some(Decimal::from(100)));
+    // Two positions, or a shortfall, is not whole; fills with no quantity are of one position or not.
+    let split = json!([
+        {"fill_id": "a", "client_id": "c", "position_id": "p1", "quantity": "60", "price": "150"},
+        {"fill_id": "b", "client_id": "c", "position_id": "p2", "quantity": "40", "price": "150"},
+    ]);
+    assert!(super::opened_in(&split, &step).1);
+    assert!(!super::opened_in(&split, &json!({"client_id": "c", "filled": "120"})).1);
+    let no_size = json!([{"fill_id": "a", "client_id": "c", "position_id": "p1"}]);
+    assert!(super::opened_in(&no_size, &step).1);
+    let two = json!([
+        {"fill_id": "a", "client_id": "c", "position_id": "p1"},
+        {"fill_id": "b", "client_id": "c", "position_id": "p2"},
+    ]);
+    assert!(!super::opened_in(&two, &step).1);
+}
+
+fn opens(desk: &Desk) -> usize {
+    desk.fake
+        .placed()
+        .iter()
+        .filter(|order| order["position_effect"] == "OPEN")
+        .count()
+}
+
+/// The plans of the ledger as (state, the states of their steps).
+fn plans_of(desk: &Desk) -> Vec<(String, Vec<String>)> {
+    fold(&desk.ledger())
+        .0
+        .iter()
+        .map(|plan| {
+            (
+                plan.state().to_owned(),
+                plan.steps
+                    .iter()
+                    .map(|step| format!("{}:{}", step["kind"], step["state"]))
+                    .collect(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn a_ledger_that_cannot_be_written_after_the_order_went_takes_no_second_order() {
+    // The lines of the ledger that go through after the broker took the market order: none (its result is not written), the
+    // result only, or the result and the stop's `SENT` line and so on. Then every line fails.
+    for through in 0..=4u32 {
+        for recovers in [true, false] {
+            let desk = Desk::new();
+            let (_, plan) = desk.arm(buy(Some("20")));
+            desk.fake.fail_writes_after_place.set(Some((through, 99)));
+            let (status, _) = desk.press(&plan);
+            let label = format!("through={through} recovers={recovers}");
+            assert_eq!(status, 500, "{label}");
+            assert_eq!(opens(&desk), 1, "{label}");
+            if recovers {
+                super::FAIL_WRITES.with(|f| f.set((0, 0)));
+            }
+            // The person presses again, and arms and presses a new one: nothing more is handed over.
+            desk.later(1_000);
+            desk.press(&plan);
+            let (_, again) = desk.arm(buy(Some("20")));
+            if again["plan_id"].is_string() {
+                desk.press(&again);
+            }
+            assert_eq!(opens(&desk), 1, "after the presses: {label}");
+            // The looks of the next minutes (each 30 seconds), and the two minutes an order of no known result is waited for.
+            for _ in 0..8 {
+                desk.later(30_000);
+                desk.tick_fails();
+            }
+            assert_eq!(opens(&desk), 1, "after the looks: {label}");
+            let plans = plans_of(&desk);
+            if recovers {
+                // What the broker took is now in the ledger: the order's result is written and the stop went once.
+                assert_eq!(plans.len(), 1, "{plans:?} {label}");
+                assert_eq!(plans[0].0, "DONE", "{plans:?} {label}");
+                let stops = desk
+                    .fake
+                    .placed()
+                    .iter()
+                    .filter(|order| order["order_type"]["kind"] == "STOP")
+                    .count();
+                assert_eq!(stops, 1, "{label}");
+            }
+            super::FAIL_WRITES.with(|f| f.set((0, 0)));
+        }
+    }
+}
+
+#[test]
+fn a_ledger_that_cannot_be_written_before_anything_is_sent_sends_nothing() {
+    for fails in [1u32, 2, 3] {
+        let desk = Desk::new();
+        let (_, plan) = desk.arm(buy(Some("20")));
+        super::FAIL_WRITES.with(|f| f.set((0, fails)));
+        let (status, _) = desk.press(&plan);
+        super::FAIL_WRITES.with(|f| f.set((0, 0)));
+        assert_eq!(status, 500, "fails={fails}");
+        assert!(desk.fake.placed().is_empty(), "fails={fails}");
+    }
+}
+
 /// A broker in memory that takes the orders of provider.md §4.6.
 struct Fake {
     now: Cell<i64>,
@@ -69,12 +542,24 @@ struct Fake {
     wide: Cell<Option<Wide>>,
     /// The next new limits rest whatever the rate, and the next market orders are refused.
     rest_entries: Cell<u32>,
+    /// A market order that opens is filled into this many positions (each its own fill), the first of the size given by `split_first` (or an equal part).
+    split_into: Cell<usize>,
+    /// A stop or a close of more than the position holds is refused (`ERR-423`, as the broker is read to).
+    strict_sizes: Cell<bool>,
+    /// The record of an order says its fills (`x-fills`) only when it is false.
+    record_hides_fills: Cell<bool>,
+    /// Fills listed by `fills.list` that are left out (the list is behind): the last this many.
+    list_behind: Cell<usize>,
+    /// The first fill that `fills.list` gives says this quantity (a list that has not all of a position yet).
+    list_quantity: RefCell<Option<String>>,
     refuse_markets: Cell<u32>,
     /// The next cancels of the legs of a filled order are taken and not finished at once.
     slow_cancels: Cell<u32>,
     /// When the next cancel is taken, this folder is made (a place the mark is rewritten through, taken by a folder): the mark
     /// cannot be rewritten for what is sent after the cancel.
     block_after_cancel: RefCell<Option<std::path::PathBuf>>,
+    /// After the next `orders.place` the ledger's lines go through this many and then fail (a full disk).
+    fail_writes_after_place: Cell<Option<(u32, u32)>>,
 }
 
 impl Fake {
@@ -111,9 +596,15 @@ impl Fake {
             slip: Cell::new(Decimal::ZERO),
             wide: Cell::new(None),
             rest_entries: Cell::new(0),
+            split_into: Cell::new(1),
+            strict_sizes: Cell::new(false),
+            record_hides_fills: Cell::new(false),
+            list_behind: Cell::new(0),
+            list_quantity: RefCell::new(None),
             refuse_markets: Cell::new(0),
             slow_cancels: Cell::new(0),
             block_after_cancel: RefCell::new(None),
+            fail_writes_after_place: Cell::new(None),
         };
         fake.rate("USD_JPY", "150.000", "150.004", T0);
         fake
@@ -160,6 +651,16 @@ impl Fake {
     }
 
     fn place(&self, params: &Value) -> Called {
+        let called = self.place_of(params);
+        // A disk that fails after the broker took the order: the ledger's lines from here on go through as many as said (the
+        // first is the result of the order), and then fail.
+        if let Some(fails) = self.fail_writes_after_place.take() {
+            super::FAIL_WRITES.with(|f| f.set(fails));
+        }
+        called
+    }
+
+    fn place_of(&self, params: &Value) -> Called {
         let id = params["client_id"].clone();
         if let Some(known) = self.orders.borrow().iter().find(|o| o["client_id"] == id) {
             return Called::Ok(known.clone());
@@ -227,6 +728,38 @@ impl Fake {
                 record["reason"] = json!("PRICE_BOUND");
             } else {
                 let count = self.fills.borrow().len();
+                if open && self.split_into.get() > 1 {
+                    // One order, several positions: each part is a fill of its own, and a position of its own.
+                    let whole = dec(&params["quantity"]).unwrap();
+                    let parts = self.split_into.get();
+                    let part = (whole / Decimal::from(parts as u64)).floor();
+                    let mut left = whole;
+                    let mut made = Vec::new();
+                    for i in 0..parts {
+                        let size = if i + 1 == parts { left } else { part };
+                        left -= size;
+                        let position = format!("p{}", count + i);
+                        self.holds(&position, &pair, side, &text(size), &text(price));
+                        let fill = json!({
+                            "fill_id": format!("f{}", count + i), "client_id": id, "side": side,
+                            "instrument": {"market": "FX", "symbol": pair},
+                            "quantity": text(size), "price": text(price), "fee": "0",
+                            "at": "2026-11-27T00:00:01.25Z", "position_id": position,
+                            "position_effect": params["position_effect"], "realized_pnl": Value::Null,
+                        });
+                        self.fills.borrow_mut().push(fill.clone());
+                        made.push(fill);
+                    }
+                    record["state"] = json!("FILLED");
+                    record["filled_quantity"] = params["quantity"].clone();
+                    record["avg_price"] = json!(text(price));
+                    record["x-timing"] = json!({"round_trip_ms": 40, "lookup_ms": 15});
+                    if !self.record_hides_fills.get() {
+                        record["x-fills"] = json!(made);
+                    }
+                    self.orders.borrow_mut().push(record.clone());
+                    return Called::Ok(record);
+                }
                 let position = if open {
                     let position = format!("p{count}");
                     self.holds(
@@ -265,7 +798,9 @@ impl Fake {
                 record["filled_quantity"] = params["quantity"].clone();
                 record["avg_price"] = json!(text(price));
                 record["x-timing"] = json!({"round_trip_ms": 40, "lookup_ms": 15});
-                record["x-fills"] = json!([self.fills.borrow().last()]);
+                if !self.record_hides_fills.get() {
+                    record["x-fills"] = json!([self.fills.borrow().last()]);
+                }
             }
         } else {
             if self.rate_limit_guards.get() > 0 {
@@ -283,6 +818,17 @@ impl Fake {
                     Some(class) => Called::RefusedAs(code, class),
                     None => Called::Refused(code),
                 };
+            }
+            if self.strict_sizes.get() && !open {
+                let target = &params["close"]["positions"][0];
+                let held = self.positions.borrow();
+                let too_much = held
+                    .iter()
+                    .find(|p| p["position_id"] == target["id"])
+                    .is_some_and(|p| dec(&target["quantity"]) > dec(&p["quantity"]));
+                if too_much {
+                    return Called::Refused("BROKER_REJECTED".to_owned());
+                }
             }
             record["state"] = json!("PENDING");
         }
@@ -355,7 +901,14 @@ impl Venue for Fake {
                 Called::Ok(json!({"fills": self.fills_page2.borrow().clone().unwrap_or_default()}))
             }
             "fills.list" => {
-                let mut answer = json!({"fills": *self.fills.borrow()});
+                let mut shown = self.fills.borrow().clone();
+                shown.truncate(shown.len().saturating_sub(self.list_behind.get()));
+                if let (Some(quantity), Some(first)) =
+                    (self.list_quantity.borrow().clone(), shown.first_mut())
+                {
+                    first["quantity"] = json!(quantity);
+                }
+                let mut answer = json!({"fills": shown});
                 if self.fills_page2.borrow().is_some() {
                     answer["next_cursor"] = json!("c2");
                 }
@@ -6727,4 +7280,856 @@ mod behind_the_broker {
             &|_| {}
         ));
     }
+}
+
+/// A desk whose ledger has a plan that stopped (the order filled, its stop refused), as if it was pressed at `at`. It is pressed
+/// at the usual time and its lines are written again: the drafts are shared by the tests, and one made at another time would take
+/// the others' away.
+fn stopped_at(at: i64) -> Desk {
+    let made = Desk::new();
+    made.fake.refuse_guards.set(1);
+    *made.fake.refuse_code.borrow_mut() = Some("ORDER_NOT_ALLOWED".to_owned());
+    let (_, plan) = made.arm(buy(Some("20")));
+    let (_, pressed) = made.press(&plan);
+    assert_eq!(pressed["state"], "STOPPED", "{pressed}");
+    let desk = Desk::new();
+    let ledger = Ledger::new(desk.dir.path(), &desk.account.account_id);
+    for line in made.ledger() {
+        assert!(ledger.append(at, line).is_ok());
+    }
+    desk.later(at - desk.fake.now.get());
+    desk
+}
+
+/// How many plans and fills are in the answer the screen reads (it asks for no day).
+fn shown(desk: &Desk) -> (usize, usize) {
+    let seen = desk.orders();
+    let count = |key: &str| seen[key].as_array().unwrap().len();
+    (count("plans"), count("fills"))
+}
+
+/// Just before and after midnight in Japan, and before and at nine (midnight in UTC): what is pressed is shown at once, over the
+/// next end of a day of either clock, and up to a day after; and it is of its day in Japan when a day is asked for.
+#[test]
+fn what_is_pressed_around_the_ends_of_a_day_is_shown_for_a_day() {
+    for (at, day, not) in [
+        ("2026-11-26T14:59:00Z", "2026-11-26", "2026-11-27"), // 23:59
+        ("2026-11-26T15:00:00Z", "2026-11-27", "2026-11-26"), // 0:00
+        ("2026-11-26T15:01:00Z", "2026-11-27", "2026-11-26"), // 0:01
+        ("2026-11-26T18:00:00Z", "2026-11-27", "2026-11-26"), // 3:00
+        ("2026-11-26T23:59:00Z", "2026-11-27", "2026-11-26"), // 8:59
+        ("2026-11-27T00:00:00Z", "2026-11-27", "2026-11-26"), // 9:00
+        ("2026-11-27T00:01:00Z", "2026-11-27", "2026-11-26"), // 9:01
+    ] {
+        let desk = stopped_at(ms_of(&json!(at)).as_i64().unwrap());
+        assert_eq!(shown(&desk), (1, 1), "{at}");
+        assert_eq!(desk.orders()["plans"][0]["state"], "STOPPED", "{at}");
+        for (asked, count) in [(day, 1), (not, 0)] {
+            let seen = body(orders(
+                desk.dir.path(),
+                &desk.account,
+                &desk.fake,
+                Some(asked),
+                desk.fake.now.get(),
+            ))
+            .1;
+            assert_eq!(
+                seen["plans"].as_array().unwrap().len(),
+                count,
+                "{at} {asked}"
+            );
+            assert_eq!(
+                seen["fills"].as_array().unwrap().len(),
+                count,
+                "{at} {asked}"
+            );
+        }
+        // A minute later (over the midnight), nine hours later (over the other), and to the end of the 24 hours.
+        desk.later(60_000);
+        assert_eq!(shown(&desk), (1, 1), "{at}");
+        desk.later(9 * 3_600_000);
+        assert_eq!(shown(&desk), (1, 1), "{at}");
+        desk.later(LATELY_MS - 9 * 3_600_000 - 60_000);
+        assert_eq!(shown(&desk), (1, 1), "{at}");
+        desk.later(1);
+        // Past the 24 hours a plan that stopped with a position left with no stop stays (until the person has looked); its fill is
+        // of the day before.
+        assert_eq!(shown(&desk), (1, 0), "{at}");
+    }
+}
+
+/// A plan that is over leaves the answer after the 24 hours, and a plan that stopped with no stop on the position does not.
+#[test]
+fn a_plan_that_is_over_leaves_the_list_after_a_day_and_one_that_stopped_unguarded_does_not() {
+    // (The plans are counted: the fake provider's fills carry a time of their own, not the clock's.)
+    let desk = Desk::new();
+    let (_, plan) = desk.arm(buy(Some("20")));
+    assert_eq!(desk.press(&plan).1["state"], "DONE");
+    assert_eq!(shown(&desk).0, 1);
+    desk.later(LATELY_MS);
+    assert_eq!(shown(&desk).0, 1, "at the end of the 24 hours");
+    desk.later(1);
+    assert_eq!(shown(&desk).0, 0, "a moment after");
+    let unguarded = stopped_at(T0 - 3 * LATELY_MS);
+    unguarded.later(4 * LATELY_MS);
+    assert_eq!(shown(&unguarded).0, 1, "stopped three days ago");
+    // The person has looked: it leaves.
+    let id = unguarded.orders()["plans"][0]["plan_id"].clone();
+    let checked = held::checked(
+        unguarded.dir.path(),
+        &unguarded.account,
+        &json!({"plan_id": id, "human_confirmed": true}),
+    );
+    assert!(checked.is_ok());
+    assert_eq!(shown(&unguarded).0, 0);
+}
+
+/// What the provider is asked for, when the screen asks for no day, is the day of now in Japan (the provider reads `day` as a day in
+/// Japan), once a reading; and the day the screen asks for is passed as it is.
+#[test]
+fn the_provider_is_asked_for_the_orders_of_the_day_in_japan_once_a_reading() {
+    let desk = stopped_at(ms_of(&json!("2026-11-26T18:00:00Z")).as_i64().unwrap());
+    desk.orders();
+    let asked_of = |desk: &Desk| -> Vec<Value> {
+        desk.fake
+            .calls
+            .borrow()
+            .iter()
+            .filter(|(method, params)| method == "orders.list" && params["day"].is_string())
+            .map(|(_, params)| params["day"].clone())
+            .collect()
+    };
+    // 3:00 on the 27th in Japan is the evening of the 26th in UTC.
+    assert_eq!(asked_of(&desk), [json!("2026-11-27")]);
+    let _ = body(orders(
+        desk.dir.path(),
+        &desk.account,
+        &desk.fake,
+        Some("2026-11-26"),
+        desk.fake.now.get(),
+    ));
+    assert_eq!(asked_of(&desk), [json!("2026-11-27"), json!("2026-11-26")]);
+}
+
+/// A plan that is not over is shown however long ago it was pressed: a new limit that rests at the broker (it is taken off from
+/// that line of the screen), until it rests no more. One that is over, with only its stop resting, is not.
+#[test]
+fn a_new_order_that_rests_is_shown_until_it_rests_no_more() {
+    let desk = Desk::new();
+    desk.fake.rest_entries.set(1);
+    let (_, plan) = desk.arm(ifdoco("1"));
+    let (_, pressed) = desk.press(&plan);
+    assert_eq!(pressed["state"], "RUNNING", "{pressed}");
+    desk.later(10_000);
+    assert!(!desk.tick());
+    let (_, filled) = desk.arm(buy(Some("20")));
+    assert_eq!(desk.press(&filled).1["state"], "DONE");
+    assert_eq!(shown(&desk).0, 2);
+    desk.later(3 * LATELY_MS);
+    let seen = desk.orders();
+    assert_eq!(seen["plans"].as_array().unwrap().len(), 1);
+    assert_eq!(seen["plans"][0]["plan_id"], plan["plan_id"]);
+    assert_eq!(seen["plans"][0]["steps"][0]["left_resting"], true);
+    // Taken off at the broker: read at the next look, and not over an old day any more.
+    for order in desk.fake.orders.borrow_mut().iter_mut() {
+        if order["client_id"] == plan["steps"][0]["client_id"] {
+            order["state"] = json!("CANCELLED");
+        }
+    }
+    assert_eq!(shown(&desk).0, 0);
+}
+
+/// What an AI's tool of the screen does to send an order: the plan, its checks, the press in the person's place.
+fn ai_sends(desk: &Desk, action: &str) -> (u16, Value) {
+    // A plan is made at the clock of the tests (the drafts are shared by them, and one made at a later time takes the others' away).
+    let now = desk.fake.now.replace(T0);
+    let sent = ai_sends_now(desk, action);
+    desk.fake.now.set(now);
+    sent
+}
+
+fn ai_sends_now(desk: &Desk, action: &str) -> (u16, Value) {
+    let mut intent = buy(Some("20"));
+    intent["action"] = json!(action);
+    let (status, plan) = desk.arm(intent);
+    if status != 200 {
+        return (status, plan);
+    }
+    let failed: Vec<&Value> = plan["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["ok"] != true)
+        .collect();
+    assert!(failed.is_empty(), "{failed:?}");
+    desk.post(by_ai(&plan, desk.fake.now.get()))
+}
+
+fn ai_desk() -> Desk {
+    let mut desk = Desk::new();
+    desk.account.ai_trading = true;
+    desk.account.budget = Some("100000".to_owned());
+    desk
+}
+
+fn entries(desk: &Desk) -> usize {
+    desk.fake
+        .placed()
+        .iter()
+        .filter(|o| o["position_effect"] == "OPEN")
+        .count()
+}
+
+/// An order of an AI that filled and whose stop was refused: the plan is stopped. The same order sent again by an AI as a new plan
+/// is held (`FX_AI_HELD`, `UNPROTECTED`) until the person has looked; the person's own press is not held. The same plan sent again
+/// sends nothing.
+#[test]
+fn an_ai_that_sends_again_after_a_filled_order_stopped_is_held_until_the_person_has_looked() {
+    let desk = ai_desk();
+    desk.fake.refuse_guards.set(1);
+    *desk.fake.refuse_code.borrow_mut() = Some("ORDER_NOT_ALLOWED".to_owned());
+    let (status, first) = ai_sends(&desk, "open");
+    assert_eq!(status, 200, "{first}");
+    assert_eq!(first["state"], "STOPPED", "{first}");
+    assert_eq!(first["stopped"]["code"], "PROTECT_NOT_ATTACHED");
+    assert_eq!(first["steps"][0]["state"], "FILLED");
+    assert_eq!(entries(&desk), 1);
+    // The same plan again: what became of it, and nothing is sent.
+    let (status, known) = desk.post(by_ai(&first, desk.fake.now.get()));
+    assert_eq!((status, &known["state"]), (200, &json!("STOPPED")));
+    assert_eq!(entries(&desk), 1);
+    desk.later(5_000);
+    // A new plan of the same order (the tool sees the position and adds to it): held, and nothing is sent.
+    let (status, second) = ai_sends(&desk, "add");
+    assert_eq!(
+        (status, &second["error"]["code"]),
+        (409, &json!("FX_AI_HELD")),
+        "{second}"
+    );
+    assert_eq!(second["error"]["words_code"], "AI_HELD");
+    assert_eq!(second["error"]["words_values"]["why"], "UNPROTECTED");
+    assert_eq!(second["error"]["words_values"]["plan_id"], first["plan_id"]);
+    assert_eq!(entries(&desk), 1);
+    assert_eq!(desk.fake.positions.borrow().len(), 1);
+    // The screen lists the plan as one that holds, and the person's own press is not held.
+    let listed = desk.orders();
+    assert_eq!(listed["plans"][0]["holds_ai"], true, "{listed}");
+    let (_, own) = desk.arm(buy(Some("20")));
+    let (status, pressed) = desk.press(&own);
+    assert_eq!(status, 200, "{pressed}");
+    assert_eq!(entries(&desk), 2);
+}
+
+/// An order of an AI with no answer: while it is looked for, a new plan is refused (`FX_ORDER_REFUSED`, its check `busy`). Once it is given up
+/// (`ORDER_UNKNOWN`), a new plan of the same order goes.
+#[test]
+fn an_ai_that_sends_again_an_order_with_no_answer_is_refused_only_while_it_is_looked_for() {
+    let desk = ai_desk();
+    desk.fake.hide_record.set(true);
+    let (status, first) = ai_sends(&desk, "open");
+    assert_eq!(
+        (status, &first["state"]),
+        (200, &json!("RUNNING")),
+        "{first}"
+    );
+    assert_eq!(first["steps"][0]["state"], "UNKNOWN", "{first}");
+    desk.later(2_000);
+    let (status, busy) = ai_sends(&desk, "add");
+    assert_eq!(
+        (status, &busy["error"]["code"]),
+        (409, &json!("FX_ORDER_REFUSED")),
+        "{busy}"
+    );
+    assert_eq!(entries(&desk), 1);
+    desk.later(UNKNOWN_FOR_MS);
+    assert!(!desk.tick());
+    assert_eq!(
+        desk.orders()["plans"][0]["stopped"]["code"],
+        "ORDER_UNKNOWN"
+    );
+    // Given up is not settled: a new order of an AI is held until the person has looked (`FX_AI_HELD`), and nothing is sent.
+    let (status, second) = ai_sends(&desk, "add");
+    assert_eq!(
+        (status, &second["error"]["code"]),
+        (409, &json!("FX_AI_HELD")),
+        "{second}"
+    );
+    assert_eq!(second["error"]["words_values"]["why"], "UNKNOWN");
+    assert_eq!(entries(&desk), 1);
+}
+
+/// The person has looked: only that plan is let go of, a request with `by` or without `human_confirmed` is refused, and after a
+/// restart (the memory of it gone) the plan holds again.
+#[test]
+fn the_person_lets_go_of_one_held_plan_and_it_holds_again_after_a_restart() {
+    let desk = ai_desk();
+    desk.fake.hide_record.set(true);
+    ai_sends(&desk, "open");
+    desk.later(5_000);
+    assert!(desk.tick());
+    desk.later(UNKNOWN_FOR_MS);
+    assert!(!desk.tick());
+    let id = desk.orders()["plans"][0]["plan_id"].clone();
+    let checked = |body: Value| held::checked(desk.dir.path(), &desk.account, &body);
+    let code = |answer: Answer| match answer {
+        Ok(r) => (r.status, Value::Null),
+        Err(r) => (
+            r.status,
+            serde_json::from_slice::<Value>(&r.body).unwrap()["error"]["code"].clone(),
+        ),
+    };
+    // Not an AI's, and not without the person's word, and not a plan that holds nothing.
+    assert_eq!(
+        code(checked(json!({"plan_id": id, "by": "webmcp:some-ai.1"}))),
+        (403, json!("HUMAN_ONLY"))
+    );
+    assert_eq!(
+        code(checked(json!({"plan_id": id}))),
+        (400, json!("HUMAN_CONFIRMATION_REQUIRED"))
+    );
+    assert_eq!(
+        code(checked(
+            json!({"plan_id": "nothing", "human_confirmed": true})
+        )),
+        (404, json!("FX_HELD_PLAN_NOT_FOUND"))
+    );
+    assert_eq!(ai_sends(&desk, "add").0, 409);
+    assert_eq!(
+        code(checked(json!({"plan_id": id, "human_confirmed": true}))),
+        (200, Value::Null)
+    );
+    // Let go of: the plan is no longer listed as holding, and the AI's new order goes.
+    assert!(desk.orders()["plans"][0]["holds_ai"].is_null());
+    let (status, sent) = ai_sends(&desk, "add");
+    assert_eq!(status, 200, "{sent}");
+    assert_eq!(entries(&desk), 2);
+    // The Service started again: what was said is gone, the ledger is the same.
+    held::forget_checked();
+    assert_eq!(ai_sends(&desk, "add").0, 409);
+    assert_eq!(entries(&desk), 2);
+}
+
+/// What stops holding on its own: the position is not at the broker any more (read when an AI asks), a stop that rests on it or
+/// a close that filled (the ledger), and the record of the unknown order found as refused. A new order that filled in part, one sent
+/// without a stop, and a plan that stopped after its guards were put are not held at all.
+#[test]
+fn a_hold_is_let_go_when_the_broker_or_the_ledger_shows_nothing_is_left() {
+    // The position is gone at the broker.
+    let desk = ai_desk();
+    desk.fake.refuse_guards.set(1);
+    *desk.fake.refuse_code.borrow_mut() = Some("ORDER_NOT_ALLOWED".to_owned());
+    ai_sends(&desk, "open");
+    assert_eq!(ai_sends(&desk, "add").0, 409);
+    // An empty list is not "no position" (it is empty just after a connection too): the hold stays.
+    desk.fake.positions.borrow_mut().clear();
+    assert_eq!(ai_sends(&desk, "open").0, 409);
+    assert_eq!(desk.orders()["plans"][0]["holds_ai"], true);
+    // A list that is read and has other positions but not this one: gone.
+    desk.fake.holds("p77", "EUR_JPY", "BUY", "100", "160.000");
+    let (status, sent) = ai_sends(&desk, "open");
+    assert_eq!(status, 200, "{sent}");
+    assert!(desk.orders()["plans"][0]["holds_ai"].is_null());
+    // A stop put on the position by the person's own plan: the ledger shows it, and the broker is not asked.
+    let desk = ai_desk();
+    desk.fake.refuse_guards.set(1);
+    *desk.fake.refuse_code.borrow_mut() = Some("ORDER_NOT_ALLOWED".to_owned());
+    ai_sends(&desk, "open");
+    assert_eq!(ai_sends(&desk, "add").0, 409);
+    let position = desk.fake.positions.borrow()[0]["position_id"].clone();
+    let (_, guard) = desk.arm(
+        json!({"pair": "USD_JPY", "action": "protect", "position": position, "stop_pips": "20"}),
+    );
+    desk.press(&guard);
+    assert_eq!(ai_sends(&desk, "add").0, 200);
+    // Not held at all: a plan the ledger says nothing unprotected of.
+    let plan = |steps: Value, stopped: bool| PlanState {
+        plan: json!({"plan_id": "p1", "pair": "USD_JPY"}),
+        steps: steps.as_array().unwrap().clone(),
+        stopped: stopped.then(|| json!({"code": "PLAN_TIMED_OUT"})),
+    };
+    let open = |state: &str| json!({"n": 1, "kind": "MARKET", "position_effect": "OPEN", "state": state, "position": "p1"});
+    let guard = |state: &str| json!({"n": 2, "kind": "STOP", "position_effect": "CLOSE", "of": 1, "state": state, "position": "p1"});
+    let held = |steps: Value| {
+        let one = plan(steps, true);
+        held::why(std::slice::from_ref(&one), &one)
+    };
+    assert_eq!(
+        held(json!([open("FILLED"), guard("REJECTED")])),
+        Some("UNPROTECTED")
+    );
+    assert_eq!(
+        held(json!([open("FILLED"), guard("PLANNED")])),
+        Some("UNPROTECTED")
+    );
+    assert_eq!(held(json!([open("FILLED"), guard("PENDING")])), None);
+    // A new order that filled in part, with the stop asked for and not on, holds too; one sent without a stop does not.
+    assert_eq!(
+        held(json!([open("PARTIALLY_FILLED"), guard("PLANNED")])),
+        Some("UNPROTECTED")
+    );
+    assert_eq!(held(json!([open("PARTIALLY_FILLED")])), None);
+    assert_eq!(held(json!([open("FILLED")])), None);
+    assert_eq!(held(json!([open("REJECTED")])), None);
+    assert_eq!(
+        held(
+            json!([open("FILLED"), {"n": 2, "kind": "STOP", "position_effect": "CLOSE", "of": 1, "state": "SENT"}])
+        ),
+        Some("UNKNOWN")
+    );
+    assert_eq!(
+        held(json!([{"n": 1, "kind": "CANCEL", "state": "SENT"}])),
+        None
+    );
+    // A plan that did not stop (it goes on by itself) is not held.
+    let running = plan(json!([open("FILLED"), guard("PLANNED")]), false);
+    assert_eq!(held::why(std::slice::from_ref(&running), &running), None);
+}
+
+/// The plan that stopped is looked for whatever its day: one stopped at 3:00 in Japan (the evening before in UTC) holds an AI's new
+/// order the next day and the days after, and is listed with the mark then.
+#[test]
+fn a_plan_stopped_at_three_in_japan_holds_an_ais_new_order_on_the_days_after() {
+    // 2027-01-01 18:00 UTC = 2027-01-02 03:00 in Japan (the plan is pressed at the usual time and written again at that one).
+    let desk = stopped_at(1_798_826_400_000);
+    let ledger = Ledger::new(desk.dir.path(), "a9");
+    for hours in [0, 1, 7, 9, 30, 24 * 20] {
+        desk.later(hours * 3_600_000);
+        let (plans, _) = fold(&ledger.lines().ok().unwrap());
+        let Err(response) = held::not_held(&desk.account, &ledger, &desk.fake, &plans, "USD_JPY")
+        else {
+            panic!("{hours}: not held")
+        };
+        let (status, held) = body(Err(response));
+        assert_eq!(
+            (status, &held["error"]["code"]),
+            (409, &json!("FX_AI_HELD")),
+            "{hours} {held}"
+        );
+        // Listed with the mark though it is not of the last day.
+        let listed = desk.orders();
+        assert_eq!(listed["plans"][0]["holds_ai"], true, "{hours} {listed}");
+    }
+}
+
+/// The record of the order of an unknown result is found at the broker as refused: nothing is left, and the hold is let go of.
+#[test]
+fn an_order_found_refused_at_the_broker_lets_go_of_the_hold_and_one_found_filled_does_not() {
+    for (state, held) in [("REJECTED", false), ("FILLED", true)] {
+        let desk = ai_desk();
+        desk.fake.hide_record.set(true);
+        ai_sends(&desk, "open");
+        desk.later(5_000);
+        assert!(desk.tick(), "{state}");
+        desk.later(UNKNOWN_FOR_MS);
+        assert!(!desk.tick());
+        assert_eq!(ai_sends(&desk, "add").0, 409);
+        {
+            let mut orders = desk.fake.orders.borrow_mut();
+            orders[0]["x-hidden"] = Value::Null;
+            orders[0]["state"] = json!(state);
+            orders[0]["filled_quantity"] = json!(if held { "100" } else { "0" });
+        }
+        let (status, answer) = ai_sends(&desk, "open");
+        assert_eq!(status == 409, held, "{state} {answer}");
+    }
+}
+
+/// A ledger that cannot be read holds an AI's new order back (nothing is decided from it): the dry run and the press both refuse,
+/// and nothing is sent.
+#[test]
+fn an_ai_new_order_is_refused_while_the_ledger_cannot_be_read() {
+    let desk = ai_desk();
+    // The ledger has a month (an order was sent), and a plan is armed.
+    assert_eq!(ai_sends(&desk, "open").0, 200);
+    let (_, plan) = desk.arm(buy(Some("20")));
+    let mut intent = buy(Some("20"));
+    intent["dry_run"] = json!(true);
+    intent["by"] = json!("webmcp:some-ai.1");
+    let _aside = unread::unreadable(&Ledger::new(desk.dir.path(), "a9"));
+    let (status, answer) = desk.post(intent.clone());
+    assert!(status >= 400, "{answer}");
+    let (status, answer) = desk.post(by_ai(&plan, desk.fake.now.get()));
+    assert!(status >= 400, "{answer}");
+    assert_eq!(entries(&desk), 1);
+}
+
+/// The ways an AI can place a manual order at the Service, and what each says of itself: the one door (`POST /api/fx/orders`) takes a
+/// press that says it is the person's (`human_confirmed`) or an AI's of a tool of the screen (`by`), and refuses one that says neither;
+/// both at once is refused too. Nothing is sent by a press that does not say who it is from.
+#[test]
+fn a_press_that_says_neither_who_it_is_from_nor_both_is_refused() {
+    let desk = ai_desk();
+    let (_, plan) = desk.arm(buy(Some("20")));
+    let now = desk.fake.now.get();
+    let neither = json!({"plan_id": plan["plan_id"], "pressed_at": now - 20});
+    let both = json!({"plan_id": plan["plan_id"], "pressed_at": now - 20, "by": "webmcp:some-ai.1", "human_confirmed": true});
+    assert_eq!(desk.post(neither).0, 400);
+    assert_eq!(desk.post(both).0, 400);
+    assert_eq!(entries(&desk), 0);
+}
+
+/// A new order that filled, whose stop has no known result: when the stop is found refused at the broker it is not `UNKNOWN` any
+/// more, and the position it was to guard is `UNPROTECTED`: the hold stays (it was let go of for the one reason only).
+#[test]
+fn a_stop_found_refused_lets_go_of_the_unknown_and_not_of_the_position_left_bare() {
+    let desk = ai_desk();
+    desk.fake.drop_place_number.set(2);
+    assert_eq!(ai_sends(&desk, "open").0, 200);
+    for _ in 0..4 {
+        desk.later(PROTECT_GAP_MS);
+        desk.tick();
+    }
+    desk.later(UNKNOWN_FOR_MS);
+    desk.tick();
+    assert_eq!(
+        desk.orders()["plans"][0]["stopped"]["code"],
+        "ORDER_UNKNOWN"
+    );
+    let stop = desk.fake.placed()[1]["client_id"].clone();
+    assert_eq!(ai_sends(&desk, "add").0, 409);
+    // The broker has a record of the stop: refused, nothing filled.
+    desk.fake.orders.borrow_mut().push(json!({
+        "client_id": stop, "state": "REJECTED", "filled_quantity": "0",
+        "instrument": {"market": "FX", "symbol": "USD_JPY"},
+    }));
+    let (status, held) = ai_sends(&desk, "add");
+    assert_eq!(
+        (
+            status,
+            &held["error"]["code"],
+            &held["error"]["words_values"]["why"]
+        ),
+        (409, &json!("FX_AI_HELD"), &json!("UNPROTECTED")),
+        "{held}"
+    );
+    assert_eq!(entries(&desk), 1);
+}
+
+/// What the broker's record does not say is not read as nothing filled: no filled quantity, or one said to be not known.
+#[test]
+fn a_record_with_no_known_filled_quantity_does_not_let_go_of_the_hold() {
+    for record in [
+        json!({"state": "REJECTED"}),
+        json!({"state": "REJECTED", "filled_quantity": "0", "x-filled_quantity_unknown": true}),
+        json!({"state": "CANCELLED", "filled_quantity": "not a number"}),
+    ] {
+        let desk = ai_desk();
+        desk.fake.hide_record.set(true);
+        ai_sends(&desk, "open");
+        desk.later(5_000);
+        assert!(desk.tick());
+        desk.later(UNKNOWN_FOR_MS);
+        assert!(!desk.tick());
+        {
+            let mut orders = desk.fake.orders.borrow_mut();
+            orders[0]["x-hidden"] = Value::Null;
+            for (key, value) in record.as_object().unwrap() {
+                orders[0][key.as_str()] = value.clone();
+            }
+            if record["filled_quantity"].is_null() {
+                orders[0].as_object_mut().unwrap().remove("filled_quantity");
+            }
+        }
+        assert_eq!(ai_sends(&desk, "add").0, 409, "{record}");
+        assert_eq!(entries(&desk), 1);
+    }
+}
+
+/// What an AI sends that is not a new order is not held: a stop, a close.
+#[test]
+fn an_ai_stop_and_an_ai_close_are_not_held() {
+    let desk = ai_desk();
+    desk.fake.refuse_guards.set(1);
+    *desk.fake.refuse_code.borrow_mut() = Some("ORDER_NOT_ALLOWED".to_owned());
+    ai_sends(&desk, "open");
+    assert_eq!(ai_sends(&desk, "add").0, 409);
+    let position = desk.fake.positions.borrow()[0]["position_id"].clone();
+    let (status, plan) = desk.arm(
+        json!({"pair": "USD_JPY", "action": "protect", "position": position, "stop_pips": "20"}),
+    );
+    assert_eq!(status, 200, "{plan}");
+    let (status, sent) = desk.post(by_ai(&plan, desk.fake.now.get()));
+    assert_eq!(status, 200, "{sent}");
+}
+
+/// A new order that filled in part and stopped, with the stop asked for and not on, holds an AI's new order; and the broker's list
+/// of positions does not let go of it (what is left of the order may fill), only the person or the ledger does.
+#[test]
+fn a_new_order_that_filled_in_part_with_no_stop_holds_and_the_broker_does_not_let_it_go() {
+    let desk = ai_desk();
+    let ledger = Ledger::new(desk.dir.path(), &desk.account.account_id);
+    let plan = |state: &str| PlanState {
+        plan: json!({"plan_id": "p1", "pair": "USD_JPY"}),
+        steps: vec![
+            json!({"n": 1, "kind": "MARKET", "position_effect": "OPEN", "state": state, "position": "p1"}),
+            json!({"n": 2, "kind": "STOP", "position_effect": "CLOSE", "of": 1, "state": "PLANNED", "position": "p1"}),
+        ],
+        stopped: Some(json!({"code": "PLAN_TIMED_OUT"})),
+    };
+    // A list of positions that is read and has another one, and not this one.
+    desk.fake.positions.borrow_mut().clear();
+    desk.fake.holds("p77", "EUR_JPY", "BUY", "100", "160.000");
+    let partly = [plan("PARTIALLY_FILLED")];
+    assert_eq!(held::whys(&partly, &partly[0]), ["UNPROTECTED"]);
+    let Err(refused) = held::not_held(&desk.account, &ledger, &desk.fake, &partly, "USD_JPY")
+    else {
+        panic!("let go of")
+    };
+    assert_eq!(body(Err(refused)).0, 409);
+    // The same order filled all: the position is not on the list, and it is let go of.
+    let all = [plan("FILLED")];
+    assert!(held::not_held(&desk.account, &ledger, &desk.fake, &all, "USD_JPY").is_ok());
+}
+
+/// A new order that filled, whose position is not known (the provider's fills were not read, so the stop was never made), holds an
+/// AI's new order too, and no list of the broker's positions lets go of it.
+#[test]
+fn a_new_order_that_filled_with_no_known_position_and_no_stop_holds_whatever_the_broker_lists() {
+    let desk = ai_desk();
+    let ledger = Ledger::new(desk.dir.path(), &desk.account.account_id);
+    let plan = |guard: &str| PlanState {
+        plan: json!({"plan_id": "p1", "pair": "USD_JPY"}),
+        steps: vec![
+            json!({"n": 1, "kind": "MARKET", "position_effect": "OPEN", "state": "FILLED"}),
+            json!({"n": 2, "kind": "STOP", "position_effect": "CLOSE", "of": 1, "state": guard}),
+        ],
+        stopped: Some(json!({"code": "PLAN_TIMED_OUT"})),
+    };
+    desk.fake.positions.borrow_mut().clear();
+    desk.fake.holds("p77", "EUR_JPY", "BUY", "100", "160.000");
+    let bare = [plan("PLANNED")];
+    assert_eq!(held::whys(&bare, &bare[0]), ["UNPROTECTED"]);
+    let Err(refused) = held::not_held(&desk.account, &ledger, &desk.fake, &bare, "USD_JPY") else {
+        panic!("let go of")
+    };
+    assert_eq!(body(Err(refused)).0, 409);
+    // With a stop of its own on, nothing is held.
+    let stopped = [plan("PENDING")];
+    assert!(held::whys(&stopped, &stopped[0]).is_empty());
+}
+
+/// A new order the provider still reads as standing (it may have filled in part and read as none filled), whose plan stopped with its
+/// stop not put, holds an AI's new order: the position it may have opened has no stop. The broker's list does not let go of it.
+#[test]
+fn a_new_order_still_read_as_standing_when_its_plan_stopped_holds_an_ais_new_order() {
+    let desk = ai_desk();
+    let ledger = Ledger::new(desk.dir.path(), &desk.account.account_id);
+    let plan = |state: &str| PlanState {
+        plan: json!({"plan_id": "p1", "pair": "USD_JPY"}),
+        steps: vec![
+            json!({"n": 1, "kind": "MARKET", "position_effect": "OPEN", "state": state}),
+            json!({"n": 2, "kind": "STOP", "position_effect": "CLOSE", "of": 1, "state": "PLANNED"}),
+        ],
+        stopped: Some(json!({"code": "PLAN_TIMED_OUT"})),
+    };
+    desk.fake.positions.borrow_mut().clear();
+    desk.fake.holds("p77", "EUR_JPY", "BUY", "100", "160.000");
+    let standing = [plan("PENDING")];
+    assert_eq!(held::whys(&standing, &standing[0]), ["UNPROTECTED"]);
+    let Err(refused) = held::not_held(&desk.account, &ledger, &desk.fake, &standing, "USD_JPY")
+    else {
+        panic!("let go of")
+    };
+    assert_eq!(body(Err(refused)).0, 409);
+    // One that was refused or cancelled never had a position.
+    for state in ["REJECTED", "CANCELLED", "EXPIRED"] {
+        let gone = [plan(state)];
+        assert!(held::whys(&gone, &gone[0]).is_empty(), "{state}");
+    }
+}
+
+/// A stop taken off, then a close the broker refused: the position has no stop, and an AI's new order is held though the plan is
+/// over (not stopped); the person's word lets go of it.
+#[test]
+fn a_close_refused_after_the_stop_was_taken_off_holds_an_ais_new_order() {
+    let desk = ai_desk();
+    let plan = closing_all(&desk);
+    desk.fake.refuse_markets.set(1);
+    let (_, pressed) = desk.press(&plan);
+    assert_eq!(pressed["state"], "DONE", "{pressed}");
+    assert_eq!(pressed["steps"][1]["state"], "REJECTED", "{pressed}");
+    let (status, held) = ai_sends(&desk, "open");
+    assert_eq!(
+        (
+            status,
+            &held["error"]["code"],
+            &held["error"]["words_values"]["why"]
+        ),
+        (409, &json!("FX_AI_HELD"), &json!("UNPROTECTED")),
+        "{held}"
+    );
+    let seen = desk.orders();
+    let ours = seen["plans"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["plan_id"] == pressed["plan_id"])
+        .unwrap();
+    assert_eq!(ours["holds_ai"], true, "{ours}");
+    let checked = held::checked(
+        desk.dir.path(),
+        &desk.account,
+        &json!({"plan_id": pressed["plan_id"], "human_confirmed": true}),
+    );
+    assert!(checked.is_ok());
+    assert_eq!(ai_sends(&desk, "open").0, 200);
+}
+
+impl Desk {
+    /// The plans as the ledger has them (`ledger_only=1`).
+    fn in_ledger(&self) -> (u16, Value) {
+        body(orders_in_ledger(
+            self.dir.path(),
+            &self.account,
+            None,
+            self.fake.now.get(),
+        ))
+    }
+
+    fn month_file(&self) -> PathBuf {
+        Ledger::new(self.dir.path(), &self.account.account_id)
+            .dir
+            .join(format!("{}.ndjson", month_of(self.fake.now.get())))
+    }
+}
+
+/// The screen reads the plans again and again while one goes on: the provider is not asked, the work on the orders is not waited
+/// for (the stop the worker is to put on never waits for this read), nothing is written, and the plans are those of the whole list.
+#[test]
+fn the_plans_of_the_ledger_are_read_without_the_provider_or_the_work() {
+    // Filled, the position never read: on its way at first, and stopped after two minutes with nobody pressing.
+    let desk = Desk::new();
+    desk.fake.fills_fail.set(true);
+    desk.fake.hide_record.set(true);
+    let (_, plan) = desk.arm(buy(Some("20")));
+    desk.press(&plan);
+    let on_its_way = desk.in_ledger().1;
+    assert_eq!(on_its_way["plans"][0]["state"], "RUNNING", "{on_its_way}");
+    for _ in 0..8 {
+        desk.later(20_000);
+        desk.tick();
+    }
+    let calls = desk.fake.calls.borrow().len();
+    let file = std::fs::read(desk.month_file()).unwrap();
+    // Held here: a read that took it would not come back.
+    let work = lock(&WORK);
+    let (status, seen) = desk.in_ledger();
+    drop(work);
+    assert_eq!(status, 200, "{seen}");
+    assert_eq!(seen["ledger_only"], true);
+    assert_eq!(seen["plans"][0]["state"], "STOPPED", "{seen}");
+    assert_eq!(seen["plans"][0]["holds_ai"], true, "{seen}");
+    // What was not read is not said to be empty.
+    assert!(seen.get("fills").is_none() && seen.get("outside").is_none());
+    assert_eq!(desk.fake.calls.borrow().len(), calls);
+    assert_eq!(std::fs::read(desk.month_file()).unwrap(), file);
+    assert_eq!(seen["plans"], desk.orders()["plans"]);
+}
+
+/// A line half written while the plans are read is not there yet, and is not taken for one a stop cut off: what an order is decided
+/// by is as it was, and the next read has the line.
+#[test]
+fn a_line_half_written_is_only_not_there_yet() {
+    use std::io::Write;
+    for kept in [true, false] {
+        let desk = Desk::new();
+        let (_, plan) = desk.arm(buy(Some("20")));
+        desk.press(&plan);
+        let whole = std::fs::read(desk.month_file()).unwrap();
+        let last = whole[..whole.len() - 1]
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .unwrap()
+            + 1;
+        let ledger = Ledger::new(desk.dir.path(), &desk.account.account_id);
+        // The ledger as it was before its last line, read (and kept), or not read yet.
+        let _ = std::fs::remove_dir_all(desk.dir.path().join("ledger-made"));
+        std::fs::write(desk.month_file(), &whole[..last]).unwrap();
+        forgotten(&ledger.dir);
+        if kept {
+            assert!(ledger.lines().is_ok());
+        }
+        let before = ledger.glance().ok().unwrap().len();
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(desk.month_file())
+            .unwrap();
+        let half = last + (whole.len() - last) / 2;
+        file.write_all(&whole[last..half]).unwrap();
+        assert_eq!(desk.in_ledger().0, 200);
+        assert_eq!(ledger.glance().ok().unwrap().len(), before);
+        assert!(!ledger.has_cut(), "kept: {kept}");
+        file.write_all(&whole[half..]).unwrap();
+        assert_eq!(ledger.glance().ok().unwrap().len(), before + 1);
+        assert!(!ledger.has_cut(), "kept: {kept}");
+    }
+}
+
+/// A ledger with a damaged line, and one that is gone, are not answered as a list without it; what the worker has noted of the
+/// ledger stays as it was.
+#[test]
+fn a_ledger_that_cannot_be_read_is_not_an_empty_list() {
+    let desk = Desk::new();
+    let (_, plan) = desk.arm(buy(Some("20")));
+    desk.press(&plan);
+    let whole = std::fs::read_to_string(desk.month_file()).unwrap();
+    std::fs::write(desk.month_file(), whole.replacen("{", "#", 1)).unwrap();
+    let ledger = Ledger::new(desk.dir.path(), &desk.account.account_id);
+    let (status, seen) = desk.in_ledger();
+    assert_eq!(status, 503, "{seen}");
+    assert_eq!(seen["error"]["words_code"], "LEDGER_DAMAGED", "{seen}");
+    assert!(lock(&DAMAGED).get(&ledger.dir).is_none());
+    std::fs::remove_file(desk.month_file()).unwrap();
+    let (status, seen) = desk.in_ledger();
+    assert_eq!(
+        (status, &seen["error"]["code"]),
+        (503, &json!("FX_LEDGER_MISSING")),
+        "{seen}"
+    );
+}
+
+/// The order was given and the ledger can no longer be written: the whole list is refused (it writes), and the plan is still read.
+#[test]
+fn the_plan_is_read_while_the_ledger_cannot_be_written() {
+    let desk = Desk::new();
+    let (_, plan) = desk.arm(buy(Some("20")));
+    desk.fake.fail_writes_after_place.set(Some((0, 99)));
+    let (status, pressed) = desk.press(&plan);
+    assert_eq!(status, 500, "{pressed}");
+    assert!(desk.orders()["plans"].is_null());
+    let (status, seen) = desk.in_ledger();
+    FAIL_WRITES.with(|f| f.set((0, 0)));
+    assert_eq!(status, 200, "{seen}");
+    assert_eq!(seen["plans"][0]["plan_id"], plan["plan_id"], "{seen}");
+    assert_eq!(seen["plans"][0]["state"], "RUNNING", "{seen}");
+}
+
+/// A press answered as not sent whose stop cannot be written either: the screen is told it is stopped (nothing of it will be sent), not
+/// that it is on its way; and the same once the stop is written.
+#[test]
+fn a_plan_given_up_is_told_as_stopped_before_its_stop_is_written() {
+    let desk = Desk::new();
+    let (_, plan) = desk.arm(buy(Some("20")));
+    super::FAIL_WRITES.with(|f| f.set((1, 99)));
+    let (_, answer) = desk.press(&plan);
+    let (status, before) = desk.in_ledger();
+    super::FAIL_WRITES.with(|f| f.set((0, 0)));
+    assert_eq!(answer["error"]["words_code"], "ORDER_NOT_SENT", "{answer}");
+    assert_eq!(status, 200, "{before}");
+    assert!(
+        desk.ledger().iter().all(|line| line["kind"] != "note"),
+        "nothing but the plan is written"
+    );
+    desk.later(5_000);
+    desk.tick();
+    assert!(desk.ledger().iter().any(|line| line["kind"] == "note"));
+    let after = desk.in_ledger().1;
+    for seen in [&before, &after] {
+        let plan = &seen["plans"][0];
+        assert_eq!(plan["state"], "STOPPED", "{seen}");
+        assert_eq!(plan["stopped"]["code"], "PLAN_NOT_SENT", "{seen}");
+        assert_eq!(plan["stopped"]["message"], GIVEN_UP_WORDS, "{seen}");
+        assert_eq!(plan["words_code"], "ORDER_NOT_SENT", "{seen}");
+    }
+    assert!(desk.fake.placed().is_empty());
 }

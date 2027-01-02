@@ -1094,3 +1094,19 @@ it("keeps which account the positions are of, and says the last read of them fai
   render(<Probe />);
   await waitFor(() => expect(screen.getByTestId("of").textContent).toMatch(/^a3\|undefined\|true\|-$/));
 });
+
+it("does not ask for another size than the one typed: 200.00000000000001 is refused as typed, not asked as 200", async () => {
+  const calls = serve({});
+  render(<Desk />);
+  const table = await screen.findByRole("table", { name: "建玉" });
+  fireEvent.click(within(within(table).getAllByRole("row")[1]).getByRole("button", { name: "買い増し" }));
+  const input = await screen.findByLabelText(/^数量（通貨）/) as HTMLInputElement;
+  fireEvent.change(input, { target: { value: "200.00000000000001" } });
+  expect(input.value).toBe("200.00000000000001");
+  expect(await screen.findByText(/200\.00000000000001 は受け付けられません/)).toBeInTheDocument();
+  // (A plan is asked 0.4 s after the last change.)
+  await new Promise(r => setTimeout(r, 700));
+  expect(calls.some(c => c.body?.dry_run && c.body?.size === "200")).toBe(false);
+  fireEvent.change(input, { target: { value: "200" } });
+  await waitFor(() => expect(calls.some(c => c.body?.dry_run && c.body?.size === "200")).toBe(true), { timeout: 2500 });
+});

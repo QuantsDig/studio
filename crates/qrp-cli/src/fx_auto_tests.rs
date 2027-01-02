@@ -9,6 +9,101 @@ use super::*;
 
 const BAR: i64 = 900_000;
 
+#[test]
+fn an_entry_handed_over_whose_result_the_ledger_could_not_take_says_so() {
+    let _one = super::super::auto::one_worker();
+    let m = Marked::new();
+    m.bind(Some(&mark()));
+    m.record.set(Some((true, T0)));
+    m.desk.fake.fail_writes_after_place.set(Some((0, 99)));
+    let answer = called(
+        m.desk.dir.path(),
+        &m.desk.account,
+        &m.desk.fake,
+        &mark(),
+        &signal(true, T0),
+        &|_, _| m.record.get(),
+        &|line| m.log.borrow_mut().push(line),
+    );
+    crate::fx_orders::FAIL_WRITES.with(|f| f.set((0, 0)));
+    let Err(response) = answer else {
+        panic!("the call did not fail")
+    };
+    let body: Value = serde_json::from_slice(&response.body).unwrap();
+    assert_eq!(body["error"]["code"], "FX_ORDER_SENT_UNRECORDED", "{body}");
+    assert_eq!(body["error"]["words_code"], "SENT_NOT_WRITTEN", "{body}");
+    assert_eq!(m.desk.fake.placed().len(), 1);
+}
+
+/// How many new orders the broker has been handed.
+fn new_orders(m: &Marked) -> usize {
+    m.desk
+        .fake
+        .placed()
+        .iter()
+        .filter(|order| order["position_effect"] == "OPEN")
+        .count()
+}
+
+#[test]
+fn an_entry_whose_result_the_ledger_could_not_take_is_not_sent_again() {
+    let _one = super::super::auto::one_worker();
+    // The lines of the ledger that go through after the broker took the entry (none, the result only, and so on); then every line
+    // fails, until the disk is there again or for good.
+    for through in 0..=3u32 {
+        for recovers in [true, false] {
+            let m = Marked::new();
+            m.bind(Some(&mark()));
+            m.record.set(Some((true, T0)));
+            m.desk.fake.fail_writes_after_place.set(Some((through, 99)));
+            let signal = signal(true, T0);
+            let call = |signal: &Signal| {
+                called(
+                    m.desk.dir.path(),
+                    &m.desk.account,
+                    &m.desk.fake,
+                    &mark(),
+                    signal,
+                    &|_, _| m.record.get(),
+                    &|line| m.log.borrow_mut().push(line),
+                )
+            };
+            let label = format!("through={through} recovers={recovers}");
+            // The first call fails while the ledger cannot take a line that follows the order; after the entry it writes three lines
+            // (the result of the order, its fill, and the times noted on the step), so a ledger that takes three has nothing left to
+            // fail at.
+            let first = call(&signal);
+            assert_eq!(first.is_err(), through < 3, "{label}");
+            assert_eq!(new_orders(&m), 1, "{label}");
+            if recovers {
+                crate::fx_orders::FAIL_WRITES.with(|f| f.set((0, 0)));
+            }
+            for look in 0..6 {
+                m.desk.later(30_000);
+                let _ = tick(
+                    m.desk.dir.path(),
+                    &m.desk.account,
+                    &m.desk.fake,
+                    &|_, _| m.record.get(),
+                    &|line| m.log.borrow_mut().push(line),
+                );
+                if look == 1 {
+                    // The worker and a restart look at the same signal again.
+                    let _ = call(&signal);
+                }
+            }
+            // The next bar's signal, with the ledger written or not.
+            m.desk.later(60_000);
+            let _ = call(&super::super::auto::Signal {
+                decided: T0 + BAR,
+                ..signal.clone()
+            });
+            assert_eq!(new_orders(&m), 1, "after the looks: {label}");
+            crate::fx_orders::FAIL_WRITES.with(|f| f.set((0, 0)));
+        }
+    }
+}
+
 fn mark() -> Auto {
     Auto {
         account: "a9".to_owned(),
@@ -4976,4 +5071,66 @@ mod damaged {
             "only the cut line"
         );
     }
+}
+
+/// How many plans and signals the screen's reading of the automatic orders has, for a day in Japan or (none) as the screen asks.
+fn auto_read(m: &Marked, day: Option<&str>) -> (usize, usize) {
+    let answer = super::super::auto::read(
+        m.desk.dir.path(),
+        &m.desk.account,
+        day,
+        m.desk.fake.now.get(),
+    );
+    let body: Value = serde_json::from_slice(&answer.unwrap_or_else(|r| r).body).unwrap();
+    let count = |key: &str| body[key].as_array().map_or(0, Vec::len);
+    (count("plans"), count("signals"))
+}
+
+/// A call made just before and after midnight in Japan, and before and at nine (midnight in UTC): it is of its day in Japan when
+/// a day is asked for, it is shown with no day asked for, and it leaves that reading a day later when it is settled.
+#[test]
+fn what_is_called_around_the_ends_of_a_day_is_of_its_day_in_japan() {
+    let _one = super::super::auto::one_worker();
+    for (at, day, not) in [
+        ("2026-11-26T14:59:00Z", "2026-11-26", "2026-11-27"), // 23:59
+        ("2026-11-26T15:00:00Z", "2026-11-27", "2026-11-26"), // 0:00
+        ("2026-11-26T15:01:00Z", "2026-11-27", "2026-11-26"), // 0:01
+        ("2026-11-26T23:59:00Z", "2026-11-27", "2026-11-26"), // 8:59
+        ("2026-11-27T00:00:00Z", "2026-11-27", "2026-11-26"), // 9:00
+        ("2026-11-27T00:01:00Z", "2026-11-27", "2026-11-26"), // 9:01
+    ] {
+        let m = Marked::new();
+        let at = ms_of(&json!(at)).as_i64().unwrap();
+        m.desk.later(at - m.desk.fake.now.get());
+        m.call(&mark(), &signal(true, at));
+        assert_eq!(auto_read(&m, Some(day)), (1, 1), "{at} {day}");
+        assert_eq!(auto_read(&m, Some(not)), (0, 0), "{at} {not}");
+        assert_eq!(auto_read(&m, None), (1, 1), "{at}");
+        // The elapsed time is what is counted: a minute over midnight, nine hours over the other, to the end of the 24 hours.
+        m.desk.later(60_000);
+        assert_eq!(auto_read(&m, None).1, 1, "{at}");
+        m.desk.later(9 * 3_600_000);
+        assert_eq!(auto_read(&m, None).1, 1, "{at}");
+        m.desk.later(24 * 3_600_000 - 9 * 3_600_000 - 60_000);
+        assert_eq!(auto_read(&m, None).1, 1, "{at} at the end of the 24 hours");
+        m.desk.later(1);
+        assert_eq!(auto_read(&m, None).1, 0, "{at} a moment after");
+    }
+}
+
+/// What has not been settled has no time limit: an entry that stands is on the screen's reading whatever its day, and a day asked
+/// for shows only that day's.
+#[test]
+fn an_entry_that_stands_is_read_whatever_its_day() {
+    let _one = super::super::auto::one_worker();
+    let m = filled_and_unlisted();
+    m.desk.later(10 * 24 * 3_600_000);
+    assert_eq!(standing(&m).len(), 1);
+    assert_eq!(auto_read(&m, None).0, 1, "the plan that stands");
+    assert_eq!(
+        auto_read(&m, Some("2026-11-18")).0,
+        1,
+        "the day it was called"
+    );
+    assert_eq!(auto_read(&m, Some("2026-11-28")).0, 0, "another day");
 }

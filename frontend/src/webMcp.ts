@@ -7,7 +7,7 @@
 // the person let AIs send for (the accounts screen), the same orders a press sends, through the same checks, with `by`.
 import { ApiError, fxOrdersApi, strategyApi, type FxOrderAsk, type FxOrderPlan, type FxPositions, type StrategyVersion } from "./api";
 import { fxSeat, watchFxTrading } from "./fxAiSeat";
-import { pressOf } from "./FxOrderTicket";
+import { pressOf, noAnswer, pressOutcome, refusedBeforeSending } from "./FxOrderTicket";
 import { docsHref } from "./handbookWeb";
 import { SCREEN_HELP, helpHref } from "./ScreenHelp";
 import { definitionOf, readGlossary } from "./Term";
@@ -87,6 +87,38 @@ export function argsProblem(args: Record<string, ScreenActionArg> | undefined, i
   }
   return undefined;
 }
+
+/**
+ * Why `input` does not fit the schema of a tool that sends orders, or nothing when it fits. A value of another type, one not among the choices, or a name that
+ * is not there is refused, never read as left out (a stop-loss given as "10" would be an order with no stop-loss) and never turned into another. null is left out, as before.
+ */
+export function inputProblem(schema: Record<string, unknown>, input: unknown): string | undefined {
+  if (!input || typeof input !== "object" || Array.isArray(input)) return "引数は名前と値の組で渡してください";
+  const given = input as Record<string, unknown>, known = schema.properties as Record<string, { type: string; enum?: string[]; maxLength?: number; pattern?: string; minimum?: number; exclusiveMinimum?: number }>;
+  const shown = (v: unknown) => JSON.stringify(v)?.slice(0, 60) ?? String(v);
+  for (const name of Object.keys(given)) if (!Object.hasOwn(known, name)) return `${name} という引数はありません。使える名前: ${Object.keys(known).join("・")}`;
+  for (const name of (schema.required as string[] | undefined) ?? []) if (given[name] === undefined || given[name] === null) return `${name} が要ります`;
+  for (const [name, a] of Object.entries(known)) {
+    const v = given[name];
+    if (v === undefined || v === null) continue;
+    if (a.type === "string") {
+      if (typeof v !== "string") return `${name} は文字列で渡してください(渡された値: ${shown(v)})`;
+      if (a.enum && !a.enum.includes(v)) return `${name} は ${a.enum.join("・")} のどれかです(渡された値: ${shown(v)})`;
+      if (v === "" || a.maxLength !== undefined && v.length > a.maxLength || a.pattern && !new RegExp(a.pattern).test(v)) return `${name} の形が違います(渡された値: ${shown(v)})`;
+    } else {
+      if (typeof v !== "number" || !Number.isFinite(v)) return `${name} は数で渡してください(文字列は数に読み替えません。渡された値: ${shown(v)})`;
+      if (a.type === "integer" && !Number.isSafeInteger(v)) return `${name} は整数です(渡された値: ${shown(v)})`;
+      if (a.minimum !== undefined && v < a.minimum) return `${name} は ${a.minimum} 以上です(渡された値: ${shown(v)})`;
+      if (a.exclusiveMinimum !== undefined && v <= a.exclusiveMinimum) return `${name} は ${a.exclusiveMinimum} より大きい数です(渡された値: ${shown(v)})`;
+    }
+  }
+  return undefined;
+}
+/** A tool that sends orders: nothing is read or asked of the Service for an input that does not fit its schema. */
+const checkedTool = (tool: Tool): Tool => ({ ...tool, execute: async input => {
+  const problem = inputProblem(tool.inputSchema, input);
+  return problem ? refuse(`送っていません: ${problem}`) : tool.execute(input);
+} });
 
 const PREFIX = "quantsdig_";
 const here = () => `${location.pathname}${location.search}`.slice(0, 300);
@@ -395,35 +427,49 @@ function accountOf(input: Record<string, unknown>): { id: string } | { error: st
 async function planAndSend(ask: FxOrderAsk, agent: unknown, what: string): Promise<ToolResult> {
   if (typeof agent !== "string" || !AGENT_NAME.test(agent)) return refuse("agent(自分の名前、英数字と - _ . の1〜40文字)が要ります");
   let plan: FxOrderPlan;
-  try { plan = await fxOrdersApi.plan(ask); }
-  catch (e) { return refuse(`送っていません: ${problemOf(e)}`); }
+  const by = `webmcp:${agent}`;
+  // A new order held back until the person has checked a stopped one (`FX_AI_HELD`): the person is told too, as only they can let it go.
+  const held = (e: unknown) => { if (e instanceof ApiError && e.code === "FX_AI_HELD") tell({ text: `ブラウザの AI（${agent}）: ${what}は送っていません。止まったまま確かめていない注文があります。チャートの下の赤い枠の「確かめた」を見てください。` }); };
+  try { plan = await fxOrdersApi.planBy(ask, by); }
+  catch (e) { held(e); fxSeat()?.refresh(); return refuse(`送っていません: ${problemOf(e)}`); }
   const failed = plan.checks.filter(c => !c.ok);
   if (failed.length > 0) return refuse(`送っていません(検査で止まった): ${JSON.stringify({ failed, steps: plan.steps.map(x => x.text) })}`);
   if (plan.dry_run_only) return refuse("送っていません: 実口座の入口が開いていません(予行だけ)");
   try {
-    const run = await fxOrdersApi.sendBy(plan.plan_id, `webmcp:${agent}`, Date.now());
+    const run = await fxOrdersApi.sendBy(plan.plan_id, by, Date.now());
     fxSeat()?.refresh();
-    // Taken by the Service is not placed (2026-12-18 on a fake GMO: a step REJECTED answered sent): a step the company
-    // refused, or a run stopped, is said as not placed; a step not known is said as not known (never to be sent again).
-    const refused = run.steps.filter(x => x.state === "REJECTED");
-    const unknown = run.steps.filter(x => x.state === "UNKNOWN");
-    if (unknown.length > 0) {
+    // Taken by the Service is not placed (2026-12-18 on a fake GMO: a step REJECTED answered sent): what came of the order itself is
+    // said by its steps. One that went out is never said as not placed (an AI would send it again), and one not known is said as not known.
+    const x = pressOutcome(run), why = [run.stopped?.message ?? run.stopped?.code, run.notice, ...run.steps.filter(s => s.state === "REJECTED").map(s => s.reason ?? "REJECTED")].filter(Boolean).join("・");
+    const guards = { "": "", off: "損切り・利確の注文は取り消されていて、付け直していません。", offSome: "損切り・利確の注文の一部は取り消されていて、付け直していません。", offUnknown: "損切り・利確の注文が残っているかは分かりません。" }[ask.action === "cancel" ? "" : x.guards];
+    const after = { "": "", unput: "損切り・利確は付いていません。", unputUnknown: "損切り・利確が付いたかは分かりません。" }[x.after];
+    // A plan still going on whose other step (a cancel before the order, the stop-loss after it) was refused or has no known answer.
+    const going = run.state !== "STOPPED" && x.order === "sent" && run.steps.some(s => s.state === "UNKNOWN" || s.state === "REJECTED");
+    if (x.order === "unknown" || going && !x.orderOut || x.order === "none" && run.state !== "STOPPED" && run.steps.some(s => s.state === "UNKNOWN")) {
       tell({ text: `ブラウザの AI（${agent}）: ${what}を送りましたが、通ったか分かりません。` });
-      return refuse(`通ったか分かりません。quantsdig_fx_positions で確かめ、同じ注文を送り直さないこと: ${JSON.stringify(run)}`);
+      return refuse(`通ったか分かりません。${guards}quantsdig_fx_positions で確かめ、同じ注文を送り直さないこと: ${JSON.stringify(run)}`);
     }
-    if (refused.length > 0 || run.state === "STOPPED") {
-      tell({ text: `ブラウザの AI（${agent}）: ${what}は通りませんでした。` });
-      return refuse(`通っていません(${[run.stopped?.message, ...refused.map(x => x.reason ?? "REJECTED")].filter(Boolean).join("・")}): ${JSON.stringify(run)}`);
+    if (x.order === "part" || going) {
+      tell({ text: `ブラウザの AI（${agent}）: ${what}を送りましたが、${going ? "まだ終わっていません" : "途中で止まりました"}。${after}` });
+      return refuse(`${ask.action === "close" ? "決済" : "新規の注文"}は${x.filled ? "約定しました" : "送りました"}が、${going ? "その後の注文が済んでいません" : "その後で止まりました"}${why ? `(${why})` : ""}。${after}同じ注文を送り直さないこと。quantsdig_fx_positions で建玉を確かめること: ${JSON.stringify(run)}`);
+    }
+    if (run.state === "STOPPED" || x.order === "refused" || run.steps.some(s => s.state === "REJECTED")) {
+      // A cancel of one order: cancelled, and stopped after it (how much was filled is not known); or not cancelled.
+      const cancelled = ask.action === "cancel" && run.steps.some(s => s.state === "CANCELLED");
+      tell({ text: `ブラウザの AI（${agent}）: ${what}は${cancelled ? "済みましたが、途中で止まりました" : "通りませんでした"}。${guards}` });
+      return refuse(`${cancelled ? "注文は取り消されましたが、途中で止まりました" : x.order === "notSent" ? (ask.action === "close" ? "決済は送っていません" : "送っていません") : "通っていません"}(${why})。${guards}${JSON.stringify(run)}`);
     }
     tell({ text: `ブラウザの AI（${agent}）: ${what}を送りました。` });
     return answer({ sent: true, steps: plan.steps.map(x => x.text), estimates: plan.estimates, run });
   } catch (e) {
     fxSeat()?.refresh();
-    // A refusal of the Service with its code (400s: AI_TRADING_OFF, AI_BUDGET_REQUIRED, an expired plan…) is made before anything
-    // goes to the company: said in the Service's own words. Anything else (no answer, a 500) may have gone: not known.
-    // FX_ACCOUNT_UNAVAILABLE may come from a later step after an earlier one went (2026-12-18): not known, as a 500.
-    if (e instanceof ApiError && e.status >= 400 && e.status < 500 && e.code && e.code !== "FX_ACCOUNT_UNAVAILABLE") return refuse(`送っていません(${e.code}): ${e.message}`);
-    return refuse(`送れたか分かりません。quantsdig_fx_positions で確かめ、同じ注文を送り直さないこと: ${problemOf(e)}`);
+    // Only a refusal that is made before anything goes to the company is said as not sent, in the Service's own words. Anything else (no answer, an
+    // error of the Service, FX_ACCOUNT_UNAVAILABLE of a later step after an earlier one went, 2026-12-18) may have gone: not known.
+    held(e);
+    if (refusedBeforeSending(e)) return refuse(`送っていません(${(e as ApiError).code}): ${problemOf(e)}`);
+    // Something was given to the company before the error: the Service says what is known of it.
+    if (e instanceof ApiError && e.code === "FX_ORDER_SENT_UNRECORDED") return refuse(`${problemOf(e)} 同じ注文を送り直さないこと。quantsdig_fx_positions で確かめること`);
+    return refuse(`送れたか分かりません。quantsdig_fx_positions で確かめ、同じ注文を送り直さないこと: ${noAnswer(e) ? "Service から返事がありません" : problemOf(e)}`);
   }
 }
 
@@ -438,7 +484,7 @@ export function fxTradingTools(): Tool[] {
   return [
     {
       name: `${PREFIX}fx_positions`,
-      description: "為替の口座(AI の売買を許した口座)の建玉・残高・決まり(数量の単位 limits.size_unit など。AI が1回に送れる上限は fx_order の説明)と、今日の注文。読むだけ。account を省くと許した口座すべて。値は本物の口座の数字。各建玉の protect は QuantsDig の記録にある損切り・利確だけです。origin が outside(QuantsDig の記録に無い建玉)で protect が null・covered が false でも、取引先に損切りがあるかは分かりません(stop_known: false)。そのとき closing_orders_at_broker は、取引先で待っている注文のうち、この建玉の決済の注文かもしれない物の数です(QuantsDig の記録に無い注文で、別の建玉の注文も入り得ます。0=読んで見当たらない、null=読めていません)。",
+      description: "為替の口座(AI の売買を許した口座)の建玉・残高・決まり(数量の単位 limits.size_unit など。AI が1回に送れる上限は fx_order の説明)と、直近24時間の注文(片付いていない注文は、それより前の物も)。読むだけ。account を省くと許した口座すべて。値は本物の口座の数字。各建玉の protect は QuantsDig の記録にある損切り・利確だけです。origin が outside(QuantsDig の記録に無い建玉)で protect が null・covered が false でも、取引先に損切りがあるかは分かりません(stop_known: false)。そのとき closing_orders_at_broker は、取引先で待っている注文のうち、この建玉の決済の注文かもしれない物の数です(QuantsDig の記録に無い注文で、別の建玉の注文も入り得ます。0=読んで見当たらない、null=読めていません)。",
       inputSchema: { type: "object", additionalProperties: false, properties: { account: accountArg } },
       execute: async input => {
         const seat = fxSeat();
@@ -446,17 +492,16 @@ export function fxTradingTools(): Tool[] {
         const named = typeof input?.account === "string" ? input.account : undefined;
         const which = named ? seat.accounts.filter(a => a.id === named) : seat.accounts;
         if (which.length === 0) return refuse(`口座 ${named} は AI の売買を許していません`);
-        const day = new Intl.DateTimeFormat("sv-SE", { timeZone: "Asia/Tokyo" }).format(new Date());
         const out = await Promise.all(which.map(async a => {
-          const [positions, orders] = await Promise.all([fxOrdersApi.positions(a.id).catch(problemOf), fxOrdersApi.list(a.id, day).catch(problemOf)]);
+          const [positions, orders] = await Promise.all([fxOrdersApi.positions(a.id).catch(problemOf), fxOrdersApi.list(a.id).catch(problemOf)]);
           return { account: a.id, name: a.name, positions: withStopKnown(positions), orders };
         }));
         return answer({ accounts: out });
       },
     },
-    {
+    checkedTool({
       name: `${PREFIX}fx_order`,
-      description: "為替の新規・買い増し・売り増しの注文を本物の口座へ送る(人が画面で「買い」「売り」を押すのと同じ検査と手順)。反対向きの建玉がある時は送らない(閉じるのは quantsdig_fx_close)。entry: MARKET=成行(bound_pips まで滑りを許す)、LIMIT=今の値から limit_pips 有利な指値(損切りが要る)。stop_pips・take_pips は約定からの幅。人が画面で送る注文と違い、AI が送る注文には上限が2つある: 1回は100通貨まで、損切り(stop_pips)がない時は送った後の実効レバレッジが口座の時価の2倍まで(計算できない時も)。超える注文は、構えの段では通って見えても、送る時に断られる(403 FX_AI_LIMIT)。数量を減らすか損切りを付ける。",
+      description: "為替の新規・買い増し・売り増しの注文を本物の口座へ送る(人が画面で「買い」「売り」を押すのと同じ検査と手順)。反対向きの建玉がある時は送らない(閉じるのは quantsdig_fx_close)。entry: MARKET=成行(bound_pips まで滑りを許す)、LIMIT=今の値から limit_pips 有利な指値(損切りが要る)。stop_pips・take_pips は約定からの幅。人が画面で送る注文と違い、AI が送る注文には上限が2つある: 1回は100通貨まで、損切り(stop_pips)がない時は送った後の実効レバレッジが口座の時価の2倍まで(計算できない時も)。超える注文は、構えの段では通って見えても、送る時に断られる(403 FX_AI_LIMIT)。数量を減らすか損切りを付ける。同じ通貨ペアに、結果が分からないまま止まった注文、約定したのに損切りが付かないまま止まった注文、損切りを外した後で決済が通らなかった注文のどれかがあり、本人がまだ確かめていない間は断られる(409 FX_AI_HELD。quantsdig_fx_positions の注文では holds_ai: true)。解けるのは本人だけなので、送り直さず、本人に確かめてもらう。決済は断られない。",
       inputSchema: { type: "object", additionalProperties: false, required: ["pair", "side", "size", "agent"], properties: {
         account: accountArg, agent: agentArg,
         pair: { type: "string", maxLength: 20, description: "通貨ペア(例: USD_JPY)" },
@@ -471,16 +516,18 @@ export function fxTradingTools(): Tool[] {
       execute: async input => {
         const acc = accountOf(input ?? {});
         if ("error" in acc) return refuse(acc.error);
-        const pair = String(input.pair ?? ""), side = input.side === "BUY" || input.side === "SELL" ? input.side : undefined;
-        const size = Number(input.size);
-        if (!side || !/^[A-Z]{3}_[A-Z]{3}$/.test(pair) || !Number.isInteger(size) || size < 1) return refuse("pair(例: USD_JPY)・side(BUY か SELL)・size(1 以上の整数)を確かめてください");
+        // (Of the types of the schema: checkedTool.)
+        const pair = input.pair as string, side = input.side as "BUY" | "SELL", size = input.size as number, limit = input.entry === "LIMIT";
+        if (!/^[A-Z]{3}_[A-Z]{3}$/.test(pair)) return refuse("送っていません: pair の形が違います(例: USD_JPY)");
+        const num = (v: unknown) => typeof v === "number" ? String(v) : null;
+        if (limit && num(input.limit_pips) === null) return refuse("送っていません: LIMIT には limit_pips が要ります");
+        // A width that the way in does not use is not dropped in silence: with limit_pips alone a market order would go.
+        if (!limit && num(input.limit_pips) !== null) return refuse("送っていません: limit_pips は entry が LIMIT の時だけ使います。指値なら entry: \"LIMIT\" を付け、成行なら limit_pips を外してください");
+        if (limit && num(input.bound_pips) !== null) return refuse("送っていません: bound_pips は成行の時だけ使います。LIMIT では外してください");
         let positions: FxPositions;
         try { positions = await fxOrdersApi.positions(acc.id); } catch (e) { return refuse(`送っていません: 建玉を読めません(${problemOf(e)})`); }
         const does = pressOf(pair, side, positions);
         if (does.action === "close") return refuse(`送っていません: ${pair} に反対向きの建玉(${does.other.position})があり、この口座は両建てをしません。閉じるなら quantsdig_fx_close`);
-        const num = (v: unknown) => typeof v === "number" && Number.isFinite(v) ? String(v) : null;
-        const limit = input.entry === "LIMIT";
-        if (limit && num(input.limit_pips) === null) return refuse("LIMIT には limit_pips が要ります");
         const ask: FxOrderAsk = {
           account: acc.id, pair, action: does.action, side, size: String(size),
           ...(limit ? { entry: "IFDOCO" as const, limit_pips: num(input.limit_pips) } : { bound_pips: num(input.bound_pips) ?? "3" }),
@@ -488,8 +535,8 @@ export function fxTradingTools(): Tool[] {
         };
         return planAndSend(ask, input.agent, `${pair} ${side === "BUY" ? "買い" : "売り"} ${size}`);
       },
-    },
-    {
+    }),
+    checkedTool({
       name: `${PREFIX}fx_close`,
       description: "為替の建玉を成行で閉じる注文を本物の口座へ送る(人が画面で決済を押すのと同じ)。position は fx_positions の positions[].position。size を省くと全部。建玉より大きい数量は縮めず、送らずに断る。",
       inputSchema: { type: "object", additionalProperties: false, required: ["position", "agent"], properties: {
@@ -502,15 +549,15 @@ export function fxTradingTools(): Tool[] {
         let positions: FxPositions;
         try { positions = await fxOrdersApi.positions(acc.id); } catch (e) { return refuse(`送っていません: 建玉を読めません(${problemOf(e)})`); }
         const p = positions.positions.find(x => x.position === input.position);
-        if (!p) return refuse(`送っていません: 建玉 ${String(input.position)} がありません(閉じ済みか、別の口座)`);
+        if (!p) return refuse(`送っていません: 建玉 ${input.position as string} がありません(閉じ済みか、別の口座)`);
         if (p.origin === "auto") return refuse("送っていません: 自動の印の Strategy が建てた建玉は閉じません(人の画面と同じ)");
         // A size larger than the position is not shortened to it: nothing is sent, and the position's own size is said.
         if (typeof input.size === "number" && input.size > Number(p.size)) return refuse(`送っていません: 渡された数量 ${input.size} が、建玉 ${p.position} の数量 ${p.size} より大きいです。数量を ${p.size} 以下にするか、size を省いて全部を閉じてください`);
         const size = typeof input.size === "number" ? input.size : Number(p.size);
         return planAndSend({ account: acc.id, pair: p.pair, action: "close", position: p.position, size: String(size), order_type: "MARKET", price: null }, input.agent, `${p.pair} の建玉 ${size} の決済`);
       },
-    },
-    {
+    }),
+    checkedTool({
       name: `${PREFIX}fx_cancel`,
       description: "為替の、会社にかかったままの注文(指値など)を取り消す。client_id は fx_positions の orders の steps[].client_id。",
       inputSchema: { type: "object", additionalProperties: false, required: ["client_id", "pair", "agent"], properties: {
@@ -520,11 +567,10 @@ export function fxTradingTools(): Tool[] {
       execute: async input => {
         const acc = accountOf(input ?? {});
         if ("error" in acc) return refuse(acc.error);
-        const clientId = String(input.client_id ?? ""), pair = String(input.pair ?? "");
-        if (!clientId || !pair) return refuse("client_id と pair が要ります");
+        const clientId = input.client_id as string, pair = input.pair as string;
         return planAndSend({ account: acc.id, pair, action: "cancel", client_ids: [clientId] }, input.agent, `${pair} の注文の取り消し`);
       },
-    },
+    }),
   ];
 }
 

@@ -970,3 +970,30 @@
 - 測定: 【事実】2026-12-31 に `crates/qrp-cli/src/crypto_view.rs` の `live_tests`・`tick_bars.rs` の試験・画面の `crypto-gap.test.tsx`・`crypto-push-boundary.test.tsx`（合成の取引だけ）で、分の境目・日をまたぐ時・取引の無い分・開き直し・最後の足の置き換えを確かめた。実機での差の大きさは未測定。
 - 出典: qql.md 2.9h・handbook 09-chart。
 - 参照する警告: なし。
+
+### R69 AI の新規の注文を止める守りは、押下の `by`（申告）で AI を見分け、本人の「確かめた」はメモリだけに持つ
+- 種別: 規約／状態: 現行（2027-01-02）／対象: Live（為替の手動注文。`POST /api/fx/orders` の `by` つきの新規、`fx_orders_held.rs`）
+- エンジンの扱い: 手動の台帳に、結果が分からないまま止まった計画、または損切りを頼んだのに付いていない建玉が残りうる計画（約定した〔一部だけ、も含む〕新規の損切りが付かず止まった、損切り・利確を外した後で決済が断られた・結果不明・期限切れ・送られなかった）がある通貨ペアでは、`by` つきの新規の押下・構えを `FX_AI_HELD`（409）で断り、何も送らない。本人の押下・AI の決済・損切り・取り消しは断らない。解けるのは、台帳か取引先の読みで何も残っていないと分かった時と、本人の `POST /api/fx/orders/checked`（その計画だけ）。台帳には何も書かない。
+- 現実: AI かどうかは押下の `by`（呼んだ側の申告）だけで見分ける。`by` を付けずに `human_confirmed` で押す呼び出し（端末の中の別のプログラム、AI が画面の外から作る要求）は本人の押下と区別できず、守りに掛からない。「確かめた」はメモリだけなので、Service を止めて起動し直すと、見ていない計画の守りが戻り、もう一度確かめる必要がある。「結果が分からない」は、取引先の記録が見つからない時、見つかって約定していた時、約定数が読めない時には台帳でも取引先でも解けず、本人の「確かめた」が要る（起動し直すたびに要る）。取引先の建玉の一覧が空なだけでは、建玉が無いとは見なさない（接続の直後と区別できないため）。一部だけ約定した新規、取引先が「まだ有効」と読む新規（一部約定しても約定0と読むことがある）、建玉の番号が分からない新規は、建玉の一覧では解かない（本人の「確かめた」か、台帳で損切りが付いた時だけ解ける）。
+- 偏りの向き: 【推測】守りは二重の注文を避ける側に倒す。取引先に何も残っていなくても、取引先の読みが通らない間は AI の新規が止まる。`by` を付けない呼び出しは止まらない。
+- 測定: 【事実】2027-01-02 に `crates/qrp-cli/src/fx_orders_tests.rs` の `an_ai_that_sends_again_after_a_filled_order_stopped_is_held_until_the_person_has_looked`・`the_person_lets_go_of_one_held_plan_and_it_holds_again_after_a_restart`・`a_hold_is_let_go_when_the_broker_or_the_ledger_shows_nothing_is_left`・`a_plan_stopped_at_three_in_japan_holds_an_ais_new_order_on_the_days_after`・`a_new_order_that_filled_in_part_with_no_stop_holds_and_the_broker_does_not_let_it_go`・`a_close_refused_after_the_stop_was_taken_off_holds_an_ais_new_order`・`an_ai_new_order_is_refused_while_the_ledger_cannot_be_read` などが、合成の取引先と一時フォルダの台帳だけで確かめた。AI の入口は、画面の道具（`by` を付ける）だけで、MCP サーバーに為替の注文の道具は無い（`mcp.rs` の試験）。実際の AI の道具が全部 `by` を付ける事は、画面側の試験による。
+- 出典: live.md §4（手動注文）、R66。
+- 参照する警告: なし。
+
+### R70 手動の注文で、計画の行は書けたのに送る行が書けず「送っていません」と答えた計画は、それ以降は送らない。やめた事は起動し直すと忘れる
+- 種別: 規約／状態: 現行（2027-01-02）／対象: Live（為替の手動注文。`POST /api/fx/orders` の押下、`fx_orders.rs`）
+- エンジンの扱い: 押した時に、計画の行は書けたが、取引先へ渡す前の `SENT` の行が書けなかった時、答えは 500 `FX_LEDGER_NOT_WRITTEN`（`words_code: ORDER_NOT_SENT`、何も渡していない）になる。この計画は、見回りが後から送らない（メモリに「やめた」と覚え、書ける時に段を `SKIPPED` にして止まり `PLAN_NOT_SENT` を書く）。同じ計画の押し直しも送らず、構え直して押せば1件だけ送る。渡した後の失敗（`FX_ORDER_SENT_UNRECORDED`）と、ずっと書けない時の答えは変わらない。
+- 現実: 「やめた」はメモリだけに持つ（保存の形は変えない）。Service を止めて起動し直すと忘れ、計画の行だけが残る記録は、2分以内なら最初の見回りが1回目として送り、過ぎれば `PLAN_TIMED_OUT` で止まり何も送らない。つまり起動し直しの直前に「送っていません」と答えた計画は、起動し直しのすぐ後に送られうる。止まりの行が書けない間は、計画は実行中のままに見えるが、何も送らない。全自動は、同じ形でも答えが見回りの中へ返るだけで、人に「送っていません」と言い切る答えは無く、期限の中の次の見回りが送るのは意図した続きである。
+- 偏りの向き: 【推測】二重の注文を避け、送らない側に倒す。押し直した本人が2回目を求めていたなら、起動し直しの後に最大1件多く出うる（2分以内のみ）。
+- 測定: 【事実】2027-01-02 に `crates/qrp-cli/src/fx_orders_tests.rs` の `a_plan_answered_as_not_sent_is_not_sent_later_and_pressing_again_sends_once`・`a_plan_answered_as_not_sent_sends_nothing_while_its_stop_cannot_be_written`・`a_restart_forgets_a_plan_given_up_and_the_two_minutes_bound_what_it_does` で、見回り・押し直し・起動し直しの注文の数を確かめた。
+- 出典: live.md §4（手動注文）、R69。
+- 参照する警告: なし。
+
+### R71 為替の手動の新規が複数の建玉に分かれて約定した時、損切り・利確は最初の建玉にだけ、その数量で付く。残りの建玉には付かない
+- 種別: 規約／状態: 現行（2027-01-02）／対象: Live（為替の手動注文。成行の新規と、約定したら付ける損切り・利確、`fx_orders.rs`）
+- エンジンの扱い: 新規の約定の一覧（注文の記録の約定、なければ取引先の約定の一覧）から、同じ建玉の約定は1つにまとめて数える。建玉が2つ以上、または数量の合計が約定数に足りない時は、足りない間は10秒まで待って読み直し、それでも足りなければ読めた分で進む。建玉が2つ以上読めた時: 決済の注文は最初の建玉に、その建玉の数量で1本だけ出し（損切りと利確の両方があっても1本の `OCO`）、並びは止まり `PROTECT_PARTIAL` で、残りの建玉には損切りが付いていないと言う。建玉が1つだけ読めて合計が足りない時: 今までどおり約定数の全量で出し（本当に1つの建玉に全量が入っていて、一覧が遅れているだけなら、全量が守られる）、並びは済みにせず `PROTECT_PARTIAL` で止めて「約定の一部をまだ確かめられていません」と言い、確かめるまで AI の新規を止める（本当に分かれていて取引先が超過を受けた時に、黙って終わらせないため）。取引先が全量を断れば、今の `PROTECT_NOT_ATTACHED` の道。建玉が1つも読めない間は、前の版どおり待つ。AI の新規は、その通貨ペアでは `FX_AI_HELD`（`UNPROTECTED`）で断る。同じ建玉の約定が何行でも、合計が約定数に合えば今までどおり全量で出す。
+- 現実: 【未確認】取引先が1つの注文を別々の建玉に分けるか（公式の文書に記述が見つからない）。分ける時に、建玉の数量を超える損切りを断るかは文言からの推測。残りの建玉に損切りを付けるのは人の手で、この版は付けない。約定の一覧が10秒を過ぎても足りない時は、確かめるまで AI の新規を止める（足りない分は名前の分からない建玉として数える）。全自動は、損切りが新規の指値の中（取引先が付ける）にあるので、この形ではなく、分かれた時に最初の建玉だけを決済の対象にする点は別にある。
+- 偏りの向き: 【推測】守りは付く損切りを減らさない側に倒す。約定の一覧の遅れで足りないと読んだ時は、待ってから付けるので、前の版より損切りが付くのが最大10秒遅れる（待っている間、損切りは無い。前の版は約定が見えた時にすぐ付けていた）。
+- 測定: 【事実】2027-01-02 に `crates/qrp-cli/src/fx_orders_tests.rs` の `a_new_order_filled_into_two_positions_puts_its_stop_on_the_first_and_holds_an_ais_new_order`・`a_new_order_filled_into_two_positions_whose_stop_is_refused_holds_both`・`a_new_order_filled_into_two_positions_puts_one_order_for_the_stop_and_the_take`・`a_list_of_fills_that_is_behind_is_waited_for_and_then_the_stop_goes_on_what_is_read`・`a_whole_fill_is_not_taken_for_a_split_one_when_the_list_of_fills_is_behind`・`one_position_with_a_list_of_fills_that_stays_behind_has_its_whole_stop_and_a_plan_that_says_so`・`a_split_order_of_which_one_position_is_read_asks_for_the_whole_and_is_told_either_way` で、合成の取引先が建玉を分けた時の注文の数量・並びの止まり・AI の守りを確かめた。
+- 出典: live.md §4（手動注文）、R69。
+- 参照する警告: なし。

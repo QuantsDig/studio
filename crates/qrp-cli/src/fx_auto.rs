@@ -2330,8 +2330,17 @@ pub(crate) fn read(
 ) -> Answer {
     let lines = ledger(data_root, &account.account_id).lines()?;
     let book = Book::of(&lines);
-    let day = day.map_or_else(|| day_of(now), str::to_owned);
-    let on_day = |line: &Value| line["at"].as_i64().is_some_and(|at| day_of(at) == day);
+    // A day asked for is a day in Japan (it changes at 0:00 there). No day asked for: the last 24 hours, and what is not settled
+    // whatever its day (`at_hand` below).
+    let day_asked = day.map(str::to_owned);
+    let day = day_asked.clone().unwrap_or_else(|| day_in_japan(now));
+    let on_day = |line: &Value| {
+        line["at"].as_i64().is_some_and(|at| match &day_asked {
+            Some(day) => day_in_japan(at) == *day,
+            None => at >= now - LATELY_MS,
+        })
+    };
+    let manual_dir = Ledger::new(data_root, &account.account_id).dir.clone();
     let standing: Vec<Value> = book
         .role("entry")
         .filter_map(|p| {
@@ -2377,6 +2386,15 @@ pub(crate) fn read(
             })
         })
         .collect();
+    // Not settled, so that it is here whatever its day: one that is running, one that stands (an entry held, entering, or of an
+    // unknown result), and one that stopped with an order of no known result or a new order filled with no stop, or a close refused
+    // with the stop not put again, until the person has said they looked (`POST /api/fx/orders/checked`).
+    let at_hand = |plan: &PlanState| {
+        day_asked.is_none()
+            && (plan.state() == "RUNNING"
+                || standing.iter().any(|s| s["plan_id"] == plan.id())
+                || held::lingers(&book.plans, plan) && !held::is_checked(&manual_dir, plan))
+    };
     let kinds = |kind: &str| -> Vec<&Value> {
         lines
             .iter()
@@ -2388,7 +2406,7 @@ pub(crate) fn read(
         &json!({
             "account": account.account_id, "day": day, "standing": standing,
             "signals": kinds("signal"), "skips": kinds("skip"), "adopts": kinds("adopt"),
-            "plans": book.plans.iter().filter(|p| on_day(&p.plan)).map(|p| {
+            "plans": book.plans.iter().filter(|p| on_day(&p.plan) || at_hand(p)).map(|p| {
                 let mut plan = p.json();
                 plan["auto"] = p.plan["auto"].clone();
                 plan["at_send"] = p.plan["at_send"].clone();

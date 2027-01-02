@@ -73,7 +73,7 @@ for (const [code, message, jaText, enText] of REFUSALS) {
   });
 }
 
-it("says a press that went out as sent, and any other refusal as could-not-be-sent, in English", async () => {
+it("says a press that went out as sent, a refusal before sending as could-not-be-sent, and any other error as not known, in English", async () => {
   const seen = () => document.body.textContent;
   serve({});
   setLang("en");
@@ -81,10 +81,16 @@ it("says a press that went out as sent, and any other refusal as could-not-be-se
   await pressTwice("Open Buy", "Confirm: Open Buy");
   expect(await screen.findByText("Sent (Buy).")).toBeTruthy();
   cleanup();
-  serve({ send: () => [500, { error: { code: "INTERNAL", message: "boom" } }] });
+  serve({ send: () => [403, { error: { code: "AI_BUDGET_REQUIRED", message: "boom" } }] });
   render(<Desk />);
   await pressTwice("Open Buy", "Confirm: Open Buy");
   await waitFor(() => expect(seen()).toContain("Could not be sent: boom"));
+  cleanup();
+  serve({ send: () => [500, { error: { code: "INTERNAL", message: "boom" } }] });
+  render(<Desk />);
+  await pressTwice("Open Buy", "Confirm: Open Buy");
+  await waitFor(() => expect(seen()).toContain("It is not known whether it was sent."));
+  expect(seen()).not.toContain("Could not be sent");
 });
 
 const stoppedPlan = (over: object = {}) => ({ plan_id: "pS", at: Date.now(), pair: "USD_JPY", action: "close", state: "STOPPED", stopped: { code: "FX_LEDGER_UNREADABLE", message: LEDGER_UNREAD_WORDS }, words_code: "LEDGER_UNREAD", steps: [], ...over });

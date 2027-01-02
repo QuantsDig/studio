@@ -79,4 +79,10 @@ export const enLedger: Partial<Record<MessageKey, string>> = {
   "fxl.checked.incomplete": "The fills of the last day were not all read (at most 100 for a symbol, and there are more). There may be other fills that are not shown here.",
   "fxl.checked.changed": "What the broker holds changed after it was shown. Compare it again.",
   "fxl.checked.done": "Recorded as checked. It holds until QuantsDig is stopped or started again, and is not saved. The stopped order was not sent. Place the order again (automatic trading: from the next signal).",
+  "fxl.held.line": "Until you have checked this order, new orders from an AI for this pair are not sent.",
+  "fxl.held.title": "Checked this order",
+  "fxl.held.lead": "First, on the broker's screen, check whether this order arrived, whether it filled, and whether the position has a stop-loss. If needed, put on a stop-loss or close the position before you press.",
+  "fxl.held.effect": "After it, this one order counts as checked. If no other order is left to check, new orders from an AI for this pair are no longer held back (only for an account that lets AIs trade).",
+  "fxl.held.nothing": "Nothing is sent to the broker. The position and its stop-loss do not change.",
+  "fxl.held.lasts": "That you checked is not saved. Once QuantsDig is started again, you need to check again.",
 };

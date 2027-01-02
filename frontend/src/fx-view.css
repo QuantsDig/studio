@@ -133,6 +133,7 @@
 .fx-order-check dt { color: var(--muted); }
 .fx-order-check dd { margin: 0; }
 .fx-order-stopped { margin: .5rem 0; padding: .4rem .6rem; border: 1px solid var(--loss); border-radius: var(--radius-sm); background: color-mix(in srgb, var(--loss) 10%, transparent); font-size: .9rem; }
+.fx-held { margin-top: .35rem; }
 .fx-order-desk { margin: .5rem 0; }
 .fx-order-desk > summary { cursor: pointer; }
 .fx-order-account { display: inline-flex; gap: .4rem; align-items: center; margin: .35rem 0; }

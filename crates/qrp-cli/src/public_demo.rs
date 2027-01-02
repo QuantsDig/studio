@@ -339,6 +339,7 @@ mod tests {
             ("GET", "fx/ledger"),
             ("POST", "fx/ledger/restart"),
             ("POST", "fx/ledger/checked"),
+            ("POST", "fx/orders/checked"),
             ("GET", "fx/positions"),
             ("POST", "fx/positions"),
             ("GET", "fx/book"),

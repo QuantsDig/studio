@@ -10,6 +10,7 @@ export const enOrder: Partial<Record<MessageKey, string>> = {
   "fxo.in.pips": "{value} is not accepted. Pips go in steps of {step}, and must be above 0.",
   "fxo.in.pips0": "{value} is not accepted. Pips go in steps of {step}, and must be 0 or more.",
   "fxo.in.whole": "{value} is not accepted. A whole number from {min} to {max}.",
+  "fxo.in.digits": "{value} is not accepted. It has too many digits to be kept as typed (up to {max}).",
   "fxo.in.mult": "{value} is not accepted. A number above 0.",
   "fxo.f.size": "Size",
   "fxo.f.boundPips": "Market range",

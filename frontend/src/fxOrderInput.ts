@@ -42,28 +42,35 @@ export const SPECS: Record<NumKey, Spec> = {
 
 const onStep = (n: number, step: number) => Math.abs(n / step - Math.round(n / step)) < 1e-9;
 const NUMBER = /^[+-]?(\d+\.?\d*|\.\d+)$/;
+/** The digits of a number as it was typed, without the zeros that say nothing ("0200.50" is 200 and 5). Read off the text: made a number first, 200.00000000000001 is 200, and another size than the one typed would be sent. */
+const digitsOf = (raw: string) => { const [whole, part = ""] = raw.replace(/^[+-]/, "").split("."); return { whole: whole.replace(/^0+/, ""), part: part.replace(/0+$/, "") }; };
+/** How many digits a number holds as typed, whatever they are. */
+const DIGITS = 15;
+const PIPS_DIGITS = String(PIPS_STEP).split(".")[1].length;
 
 /** Why `text` is not accepted for a field of this kind, in words (undefined: accepted). `held` is the position's size for a close. */
 export function problemOf(kind: Kind, text: string, o: { min?: number; max?: number; held?: number; rule?: SizeRule; needUnit?: boolean } = {}): string | undefined {
   const raw = text.trim();
   if (raw === "") return t("fxo.in.empty");
   if (!NUMBER.test(raw)) return t("fxo.in.nan", { value: text });
-  const n = Number(raw);
+  const n = Number(raw), typed = digitsOf(raw);
+  const tooLong = typed.whole.length + typed.part.length > DIGITS ? t("fxo.in.digits", { value: text, max: DIGITS }) : undefined;
   switch (kind) {
     case "size": {
       const unit = o.rule?.unit;
-      if (!Number.isInteger(n) || n < 1) return t("fxo.in.sizeWhole", { value: text });
+      if (typed.part !== "" || n < 1) return t("fxo.in.sizeWhole", { value: text });
+      if (tooLong) return tooLong;
       // A size is sent only in a unit the connection has said: with none read, no guess is made (1 would let 150 through to be refused),
       // and only the whole position (the size of the close is the position's own) goes.
       if (unit === undefined && o.needUnit && n !== o.held) return t("fxo.in.sizeNoUnit");
-      if (unit !== undefined && !onStep(n, unit) && n !== o.held) return t("fxo.in.sizeUnit", { value: text, unit });
+      if (unit !== undefined && !(Number.isInteger(unit) ? n % unit === 0 : onStep(n, unit)) && n !== o.held) return t("fxo.in.sizeUnit", { value: text, unit });
       if (o.held !== undefined) return n <= o.held ? undefined : t("fxo.in.sizeHeld", { value: text, held: o.held });
       return undefined;
     }
-    case "pips": return n > 0 && onStep(n, PIPS_STEP) ? undefined : t("fxo.in.pips", { value: text, step: PIPS_STEP });
-    case "pips0": return n >= 0 && onStep(n, PIPS_STEP) ? undefined : t("fxo.in.pips0", { value: text, step: PIPS_STEP });
-    case "whole": return Number.isInteger(n) && n >= (o.min ?? 1) && n <= (o.max ?? Infinity) ? undefined : t("fxo.in.whole", { value: text, min: o.min ?? 1, max: o.max ?? "" });
-    case "mult": return n > 0 ? undefined : t("fxo.in.mult", { value: text });
+    case "pips": return n > 0 && typed.part.length <= PIPS_DIGITS ? tooLong : t("fxo.in.pips", { value: text, step: PIPS_STEP });
+    case "pips0": return n >= 0 && typed.part.length <= PIPS_DIGITS ? tooLong : t("fxo.in.pips0", { value: text, step: PIPS_STEP });
+    case "whole": return typed.part === "" && n >= (o.min ?? 1) && n <= (o.max ?? Infinity) ? undefined : t("fxo.in.whole", { value: text, min: o.min ?? 1, max: o.max ?? "" });
+    case "mult": return n > 0 ? tooLong : t("fxo.in.mult", { value: text });
   }
 }
 
