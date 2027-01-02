@@ -104,6 +104,63 @@ fn an_entry_whose_result_the_ledger_could_not_take_is_not_sent_again() {
     }
 }
 
+/// An automatic entry of which only the signal and the plan were written (the line that says it is sent could not be): nothing was
+/// handed over, and the answer to the call says so. Unlike an order pressed by hand (whose "not sent" answer reaches a person who may
+/// press again), this call is answered to the program that asked, and the entry of a valid signal is the same one whatever looks: the
+/// key of the signal is the same, so the look that comes after a restart within two minutes sends it once, a call of the same signal
+/// again sends nothing more, and after two minutes it is not sent at all.
+#[test]
+fn an_entry_with_only_its_signal_and_plan_written_is_sent_once_by_a_look_after_a_restart_and_not_after_two_minutes()
+ {
+    let _one = super::super::auto::one_worker();
+    for (after_ms, sent) in [
+        (5_000, 1),
+        (PLAN_MOST_MS - 1_000, 1),
+        (PLAN_MOST_MS + 1_000, 0),
+    ] {
+        let m = Marked::new();
+        m.bind(Some(&mark()));
+        m.record.set(Some((true, T0)));
+        let signal = signal(true, T0);
+        let call = || {
+            called(
+                m.desk.dir.path(),
+                &m.desk.account,
+                &m.desk.fake,
+                &mark(),
+                &signal,
+                &|_, _| m.record.get(),
+                &|line| m.log.borrow_mut().push(line),
+            )
+        };
+        // The signal and the plan go through; the line that says the entry is sent does not.
+        crate::fx_orders::FAIL_WRITES.with(|f| f.set((2, 99)));
+        assert!(call().is_err(), "after {after_ms}");
+        crate::fx_orders::FAIL_WRITES.with(|f| f.set((0, 0)));
+        assert_eq!(
+            new_orders(&m),
+            0,
+            "nothing was handed over: after {after_ms}"
+        );
+        assert_eq!(m.lines("signal").len(), 1);
+        assert_eq!(m.lines("plan").len(), 1);
+        // The Service is started again and looks.
+        super::super::auto::restarted();
+        m.desk.later(after_ms);
+        let _ = tick(
+            m.desk.dir.path(),
+            &m.desk.account,
+            &m.desk.fake,
+            &|_, _| m.record.get(),
+            &|line| m.log.borrow_mut().push(line),
+        );
+        assert_eq!(new_orders(&m), sent, "after {after_ms}");
+        // The same signal again (the worker and the caller look): never a second one.
+        let _ = call();
+        assert_eq!(new_orders(&m), sent, "called again after {after_ms}");
+    }
+}
+
 fn mark() -> Auto {
     Auto {
         account: "a9".to_owned(),
@@ -845,12 +902,98 @@ fn an_exit_that_does_not_close_is_said_and_tried_again_after_a_while() {
     // Not at once (the broker is not asked every second).
     m.desk.later(1_000);
     assert!(m.look());
-    assert_eq!(m.lines("plan").len(), 2);
+    // The entry, the exit that was refused, and the stop that was taken off for it, put again (once).
+    let plans = m.lines("plan");
+    assert_eq!(plans.len(), 3, "{plans:?}");
+    assert_eq!(plans[2]["action"], "protect", "{plans:?}");
+    assert_eq!(plans[2]["at_send"]["why"], "CLOSE_REFUSED", "{plans:?}");
+    assert_eq!(
+        plans[2]["at_send"]["plan"], plans[1]["plan_id"],
+        "{plans:?}"
+    );
+    assert_eq!(plans[2]["auto"]["role"], "protect", "{plans:?}");
     m.desk.later(10_000);
     m.look();
     assert!(m.desk.fake.positions.borrow().is_empty());
     assert_eq!(m.events("fx_auto_exit_failed"), 1);
     assert!(!m.look());
+    // The exit sent again took that stop off before it closed; nothing was put again for it (it was not refused).
+    let protects = m
+        .lines("plan")
+        .into_iter()
+        .filter(|p| p["action"] == "protect")
+        .count();
+    assert_eq!(protects, 1);
+}
+
+/// The stop taken off for an exit that the broker refused is put again once, whatever restarts: the ledger says it was done.
+#[test]
+fn the_stop_taken_off_for_a_refused_exit_is_put_again_once_across_a_restart() {
+    let _one = super::super::auto::one_worker();
+    let m = Marked::new();
+    m.call(&mark(), &signal(true, T0));
+    m.desk.fake.refuse_markets.set(1);
+    m.desk.later(BAR);
+    m.call(&mark(), &signal(false, T0 + BAR));
+    let puts = |m: &Marked| {
+        m.lines("plan")
+            .into_iter()
+            .filter(|p| p["at_send"]["why"] == "CLOSE_REFUSED")
+            .count()
+    };
+    assert_eq!(puts(&m), 1);
+    let sent = m.desk.fake.placed().len();
+    for _ in 0..3 {
+        m.restart();
+        m.desk.later(1_000);
+        m.look();
+        assert_eq!(puts(&m), 1, "put again once for the close that was refused");
+    }
+    assert_eq!(
+        m.desk.fake.placed().len(),
+        sent,
+        "nothing more is sent before the exit is tried again"
+    );
+    // The exit is tried again after a while and goes through; it takes the stop off, and nothing is put for it.
+    m.desk.later(30_000);
+    m.look();
+    assert!(m.desk.fake.positions.borrow().is_empty());
+    assert_eq!(puts(&m), 1);
+}
+
+/// A stop the rate has passed is not put again for a refused exit (it would be taken at once): the exit plan is stopped with the
+/// words, and the exit is tried again after a while as before.
+#[test]
+fn a_stop_the_rate_has_passed_is_not_put_again_for_a_refused_exit() {
+    let _one = super::super::auto::one_worker();
+    let m = Marked::new();
+    m.call(&mark(), &signal(true, T0));
+    m.desk.fake.refuse_markets.set(1);
+    m.desk.later(BAR);
+    m.desk
+        .fake
+        .rate("USD_JPY", "100.000", "100.004", m.desk.fake.now.get());
+    m.call(&mark(), &signal(false, T0 + BAR));
+    assert!(
+        m.lines("plan")
+            .iter()
+            .all(|p| p["at_send"]["why"] != "CLOSE_REFUSED"),
+        "nothing was put"
+    );
+    assert!(
+        m.stops()
+            .iter()
+            .any(|s| s["code"] == "CLOSE_REFUSED_STOP_PAST"),
+        "{:?}",
+        m.stops()
+    );
+    assert_eq!(m.desk.fake.positions.borrow().len(), 1);
+    m.desk.later(30_000);
+    m.look();
+    assert!(
+        m.desk.fake.positions.borrow().is_empty(),
+        "the exit goes the next time"
+    );
 }
 
 #[test]
@@ -2353,6 +2496,15 @@ fn an_entry_is_not_let_go_while_the_positions_cannot_be_read() {
 /// `reaches`: the exit was taken and filled at the broker (its record cannot be read for now); else it never
 /// reached the broker.
 fn exit_with_no_answer(reaches: bool) -> Marked {
+    exit_with_no_answer_then(reaches, true, &|_| {})
+}
+
+/// [`exit_with_no_answer`], with something done to the broker just before the first look at the plan that stopped.
+fn exit_with_no_answer_then(
+    reaches: bool,
+    strict: bool,
+    before_the_look: &dyn Fn(&Marked),
+) -> Marked {
     let m = Marked::new();
     m.call(&mark(), &signal(true, T0));
     assert_eq!(m.desk.fake.positions.borrow().len(), 1);
@@ -2370,11 +2522,43 @@ fn exit_with_no_answer(reaches: bool) -> Marked {
         // position.
         *m.desk.fake.stale_positions.borrow_mut() = Some(held);
     }
+    before_the_look(&m);
     m.desk.later(16_000);
     m.look();
-    assert_eq!(m.events("fx_plan_stopped"), 1);
+    assert!(!strict || m.events("fx_plan_stopped") == 1);
     assert_eq!(closes_sent(&m), 1);
     m
+}
+
+/// A close that is not known, while the position holds another quantity than the close was for (half of it is gone, and the rest of the
+/// close may still fill): no stop for what is read is put (it would stay on a position that is gone), and the screen says none rests.
+#[test]
+fn no_stop_is_put_again_on_a_quantity_the_close_was_not_for() {
+    let _one = super::super::auto::one_worker();
+    let m = Marked::new();
+    m.call(&mark(), &signal(true, T0));
+    m.desk.later(BAR);
+    m.desk.fake.drop_order.set(true);
+    m.call(&mark(), &signal(false, T0 + BAR));
+    m.desk.fake.positions.borrow_mut()[0]["quantity"] = json!("50");
+    let stops = |m: &Marked| {
+        m.desk
+            .fake
+            .placed()
+            .iter()
+            .filter(|o| o["order_type"]["kind"] == "STOP")
+            .count()
+    };
+    let before = stops(&m);
+    for _ in 0..3 {
+        m.desk.later(31_000);
+        m.look();
+    }
+    assert_eq!(stops(&m), before, "no stop for 50 is put");
+    let row = standing(&m)[0]["exit_unsettled"].clone();
+    assert_eq!(row["kind"], "CLOSE_UNKNOWN", "{row}");
+    assert_eq!(row["stop"], "MISSING", "{row}");
+    assert!(m.events("fx_auto_stop_not_put_size_differs") >= 1);
 }
 
 /// The first look after the close is not known says so, and the stop that was taken off for it is put again.
@@ -2554,7 +2738,14 @@ fn a_position_closed_by_hand_while_a_close_is_not_known_ends_the_wait() {
         m.look();
     }
     assert_eq!(closes_sent(&m), 1);
-    assert!(standing(&m).is_empty(), "no entry stands any more");
+    // Nothing stands any more but the stop put meanwhile, which may rest with no position: shown, told, not cancelled.
+    let rows = standing(&m);
+    assert!(
+        rows.iter()
+            .all(|r| r["stands"] == "OVER" && r["exit_unsettled"]["kind"] == "STOP_LEFT"),
+        "{rows:?}"
+    );
+    assert_eq!(m.events("fx_auto_stop_left"), 1);
     assert_eq!(m.lines("gone").len(), 1);
     let stops = stop_orders(&m).len();
     for _ in 0..3 {
@@ -2763,91 +2954,205 @@ fn a_part_is_not_sent_while_a_close_or_an_entry_of_the_binding_has_no_known_resu
     assert!(part_orders(&m).is_empty());
 }
 
-/// The part's answer is lost: the stop and take-profit that were taken off for it are put again for what the plan
-/// meant to leave, once, and the part is never sent again.
-#[test]
-fn a_part_with_no_answer_has_the_stop_put_again_for_what_would_be_left_once() {
-    let _one = super::super::auto::one_worker();
+/// The stops put for a part of a lot whose result is not known, by what the list of positions says: the quantity the rules meant to
+/// leave, or the quantity before the part (and then the person is told that the rest may have none), and none for any other.
+/// (`part`: the fraction of the lot closed; the lot is 100.)
+fn a_part_not_known(part: f64, listed: Option<&str>, reached: bool) -> Marked {
     let m = one_lot();
-    m.desk.fake.drop_order.set(true);
-    m.lot(&mark(), &parted(T0 + BAR, 0.5, "SCALE_OUT"));
+    if reached {
+        m.desk.fake.hide_record.set(true);
+    } else {
+        m.desk.fake.drop_order.set(true);
+    }
+    m.lot(&mark(), &parted(T0 + BAR, part, "SCALE_OUT"));
     assert_eq!(part_orders(&m).len(), 1);
+    if let Some(listed) = listed {
+        m.desk.fake.positions.borrow_mut()[0]["quantity"] = json!(listed);
+    }
+    m
+}
+
+fn stops_after(m: &Marked, before: usize) -> Vec<Value> {
+    m.desk.fake.placed()[before..]
+        .iter()
+        .filter(|o| o["position_effect"] == "CLOSE" && o["order_type"]["kind"] != "MARKET")
+        .cloned()
+        .collect()
+}
+
+fn looks(m: &Marked) {
+    m.desk.later(16_000);
+    m.look();
+    for _ in 0..10 {
+        m.desk.later(31_000);
+        m.look();
+    }
+}
+
+/// The part's answer is lost and the list shows the lot as it was before the part (the part did not reach the broker, or the list
+/// is behind): a stop is put once for what the plan meant to leave, the part is never sent again, and the person is told that the
+/// rest may have none.
+#[test]
+fn a_part_with_no_answer_and_the_lot_as_it_was_has_the_stop_put_for_what_was_meant_to_be_left_once()
+{
+    let _one = super::super::auto::one_worker();
+    let m = a_part_not_known(0.5, None, false);
     assert_eq!(
         m.desk.fake.positions.borrow()[0]["quantity"],
         "100",
         "the part did not reach the broker"
     );
     let before = m.desk.fake.placed().len();
-    m.desk.later(16_000);
-    m.look();
-    for _ in 0..10 {
-        m.desk.later(31_000);
-        m.look();
-    }
-    let placed = m.desk.fake.placed();
-    let after = &placed[before..];
+    looks(&m);
+    let after = stops_after(&m, before);
     assert_eq!(after.len(), 1, "{after:#?}");
-    assert_eq!(after[0]["position_effect"], "CLOSE");
-    assert_eq!(
-        after[0]["order_type"]["kind"], "OCO",
-        "stop and take are both put"
-    );
-    assert_eq!(
-        after[0]["quantity"], "50",
-        "what the plan meant to leave, not the whole lot"
-    );
+    assert_eq!(after[0]["order_type"]["kind"], "OCO", "stop and take");
+    assert_eq!(after[0]["quantity"], "50", "what the plan meant to leave");
     assert_eq!(after[0]["order_type"]["stop_price"], "149.707");
     assert_eq!(after[0]["close"]["positions"][0]["id"], "p0");
     assert_eq!(part_orders(&m).len(), 1, "the part is not sent again");
-    assert_eq!(m.events("fx_auto_part_unsettled"), 1, "told at once");
+    assert_eq!(m.events("fx_auto_part_unsettled"), 1, "told once");
     let row = standing(&m)[0]["exit_unsettled"].clone();
     assert_eq!(row["kind"], "PART_UNKNOWN", "{row}");
     assert_eq!(row["stop"], "RESTING");
+    assert_eq!(row["stop_short"], true, "the rest of the lot may have none");
+    assert_eq!(row["stop_size"], "50");
+    // A start again forgets what was kept in memory: the field is read off the two sizes of the row, and what is told is the same.
+    super::super::auto::restarted();
+    m.desk.later(31_000);
+    m.look();
+    let row = standing(&m)[0]["exit_unsettled"].clone();
+    assert_eq!(row["stop_short"], true, "{row}");
+    let told: Vec<Value> = m
+        .log
+        .borrow()
+        .iter()
+        .filter(|l| l["event"] == "fx_auto_part_unsettled")
+        .cloned()
+        .collect();
+    assert_eq!(told.len(), 2, "told once, and once after a start again");
+    assert!(
+        told.iter().all(|l| l["stop"] == "RESTING_SHORT"),
+        "{told:?}"
+    );
+    // The list comes to show what is left: the stop is then for the whole of it.
+    m.desk.fake.positions.borrow_mut()[0]["quantity"] = json!("50");
+    m.desk.later(31_000);
+    m.look();
+    let row = standing(&m)[0]["exit_unsettled"].clone();
+    assert_eq!(row["stop_short"], false, "{row}");
 }
 
-/// The part was taken after all (found filled): the position is what is left, and it is the stop for that.
+/// A part of 30 out of 100 whose result is not known: 70 is what is meant to be left. List at 70: a stop of 70. List at 100: a
+/// stop of 70, and the 30 are said to have none. List at any other quantity: no stop.
 #[test]
-fn a_part_found_filled_has_the_stop_put_for_what_is_left() {
+fn a_part_of_thirty_out_of_a_hundred_is_given_a_stop_of_seventy_or_none() {
     let _one = super::super::auto::one_worker();
-    let m = one_lot();
-    m.desk.fake.lose_answer.set(true);
-    m.lot(&mark(), &parted(T0 + BAR, 0.5, "SCALE_OUT"));
-    m.desk.fake.list_fails.set(true);
-    assert_eq!(
-        m.desk.fake.positions.borrow()[0]["quantity"],
-        "50",
-        "the part was taken"
-    );
-    let before = m.desk.fake.placed().len();
-    m.desk.later(16_000);
-    m.look();
-    // The record cannot be read: the stop is put for what the plan meant to leave (50), the part's own size.
-    for _ in 0..10 {
-        m.desk.later(31_000);
-        m.look();
+    for (listed, reached, stops, short) in [
+        (None, true, Some("70"), false),
+        (None, false, Some("70"), true),
+        (Some("60"), false, None, false),
+        (Some("80"), true, None, false),
+        (Some("30"), false, None, false),
+    ] {
+        let m = a_part_not_known(0.3, listed, reached);
+        let before = m.desk.fake.placed().len();
+        looks(&m);
+        let put = stops_after(&m, before);
+        let what = format!("listed {listed:?} reached {reached}: {put:#?}");
+        assert_eq!(put.len(), usize::from(stops.is_some()), "{what}");
+        let row = standing(&m)[0]["exit_unsettled"].clone();
+        assert_eq!(row["kind"], "PART_UNKNOWN", "{what}: {row}");
+        if let Some(size) = stops {
+            assert_eq!(put[0]["quantity"], size, "{what}");
+            assert_eq!(row["stop"], "RESTING", "{what}");
+            assert_eq!(row["stop_short"], short, "{what}");
+        } else {
+            assert_eq!(row["stop"], "MISSING", "{what}: {row}");
+            assert_eq!(row["stop_not_put"], "SIZE_DIFFERS", "{what}");
+        }
+        assert_eq!(
+            part_orders(&m).len(),
+            1,
+            "{what}: the part is not sent again"
+        );
+        assert_eq!(m.events("fx_auto_part_unsettled"), 1, "{what}: told once");
+        assert_eq!(
+            m.desk.fake.placed().len() - before,
+            put.len(),
+            "{what}: no new order"
+        );
     }
-    let stops = |m: &Marked| -> Vec<Value> {
-        m.desk.fake.placed()[before..]
-            .iter()
-            .filter(|o| o["position_effect"] == "CLOSE" && o["order_type"]["kind"] != "MARKET")
-            .cloned()
-            .collect()
-    };
-    assert_eq!(stops(&m).len(), 1, "{:#?}", stops(&m));
+}
+
+/// The part reached the broker and its answer is lost, the list shows what is left: a stop for that, once. The part found filled
+/// later changes nothing more.
+#[test]
+fn a_part_reached_and_not_known_has_the_stop_put_for_what_is_left_and_nothing_more_when_it_is_known()
+ {
+    let _one = super::super::auto::one_worker();
+    let m = a_part_not_known(0.5, None, true);
+    assert_eq!(m.desk.fake.positions.borrow()[0]["quantity"], "50");
+    let before = m.desk.fake.placed().len();
+    looks(&m);
+    let put = stops_after(&m, before);
+    assert_eq!(put.len(), 1, "{put:#?}");
     assert_eq!(
-        stops(&m)[0]["quantity"],
-        "50",
+        put[0]["quantity"], "50",
         "never more than the position holds"
     );
-    // The record can be read, and shows the part filled: nothing more is put.
-    m.desk.fake.list_fails.set(false);
+    let row = standing(&m)[0]["exit_unsettled"].clone();
+    assert_eq!(row["stop_short"], false, "{row}");
+    // The record comes to be read as filled: nothing more is put.
+    m.desk.fake.orders.borrow_mut().iter_mut().for_each(|o| {
+        o.as_object_mut().unwrap().remove("x-hidden");
+    });
     for _ in 0..3 {
         m.desk.later(31_000);
         m.look();
     }
-    assert_eq!(stops(&m).len(), 1);
+    assert_eq!(stops_after(&m, before).len(), 1);
     assert!(standing(&m)[0]["exit_unsettled"].is_null(), "known now");
     assert_eq!(part_orders(&m).len(), 1);
+}
+
+/// The quantity the rules meant to leave is not read: none is made up from the list, and nothing is put.
+#[test]
+fn the_size_of_the_stop_for_a_part_is_never_made_up_from_the_list() {
+    let d = |n: i64| Some(Decimal::from(n));
+    let part_stop_size = super::super::auto::part_stop_size;
+    assert_eq!(
+        part_stop_size(None, d(30), Decimal::from(70), false),
+        Err("SIZE_UNKNOWN")
+    );
+    assert_eq!(
+        part_stop_size(None, d(30), Decimal::from(70), true),
+        Err("SIZE_UNKNOWN")
+    );
+    assert_eq!(
+        part_stop_size(d(70), d(30), Decimal::from(70), false),
+        Ok((Decimal::from(70), false))
+    );
+    assert_eq!(
+        part_stop_size(d(70), d(30), Decimal::from(100), false),
+        Ok((Decimal::from(70), true))
+    );
+    assert_eq!(
+        part_stop_size(d(70), d(30), Decimal::from(100), true),
+        Ok((Decimal::from(100), false))
+    );
+    assert_eq!(
+        part_stop_size(d(70), None, Decimal::from(100), false),
+        Err("SIZE_DIFFERS")
+    );
+    assert_eq!(
+        part_stop_size(d(70), d(30), Decimal::from(60), false),
+        Err("SIZE_DIFFERS")
+    );
+    assert_eq!(
+        part_stop_size(d(70), d(30), Decimal::from(30), true),
+        Err("SIZE_DIFFERS")
+    );
 }
 
 #[test]
@@ -2859,13 +3164,11 @@ fn a_stop_not_verified_is_one_put_for_this_close_not_an_older_plans() {
     assert_ne!(row["stop"], "UNVERIFIED", "{row}");
 }
 
-/// The stop put again for a part not known is refused by the broker: it is tried once for that part, not at every look.
+/// The stop put for a part not known is refused by the broker: it is tried once for that part, not at every look.
 #[test]
 fn a_stop_put_again_for_a_part_that_the_broker_refuses_is_not_put_again_at_every_look() {
     let _one = super::super::auto::one_worker();
-    let m = one_lot();
-    m.desk.fake.drop_order.set(true);
-    m.lot(&mark(), &parted(T0 + BAR, 0.5, "SCALE_OUT"));
+    let m = a_part_not_known(0.5, None, false);
     let before = m.desk.fake.placed().len();
     m.desk.fake.refuse_guards.set(50);
     *m.desk.fake.refuse_class.borrow_mut() = Some("VALUE".to_owned());
@@ -2875,11 +3178,11 @@ fn a_stop_put_again_for_a_part_that_the_broker_refuses_is_not_put_again_at_every
         m.desk.later(31_000);
         m.look();
     }
-    let tried = m.desk.fake.placed()[before..]
-        .iter()
-        .filter(|o| o["position_effect"] == "CLOSE" && o["order_type"]["kind"] != "MARKET")
-        .count();
-    assert_eq!(tried, 1, "one try for the part not known");
+    assert_eq!(
+        stops_after(&m, before).len(),
+        1,
+        "one try for the part not known"
+    );
     assert_eq!(part_orders(&m).len(), 1);
 }
 
@@ -3049,13 +3352,19 @@ fn the_field_of_a_part_not_known_says_the_size_of_the_stop_and_the_person_is_tol
         row["position_size"], "100",
         "the part did not reach the broker"
     );
+    assert_eq!(row["stop"], "RESTING");
     assert!(row["position_checked_at"].is_i64(), "{row}");
     // Told as a part (not as a close), once.
     assert_eq!(m.events("fx_auto_part_unsettled"), 1);
     assert_eq!(m.events("fx_auto_exit_unsettled"), 0);
-    let (subject, text) = told_of(&json!({"event": "fx_auto_part_unsettled"})).unwrap();
+    let (subject, text) =
+        told_of(&json!({"event": "fx_auto_part_unsettled", "stop": "RESTING_SHORT"})).unwrap();
     assert!(subject.contains("一部決済"), "{subject}");
-    assert!(text.contains("残るはずの数量だけ付け直します"), "{text}");
+    assert!(text.contains("結果を確かめられていません"), "{text}");
+    assert!(
+        text.contains("損切りが付いていないかもしれません"),
+        "{text}"
+    );
     assert!(
         !text.chars().any(|c| c.is_ascii_digit()),
         "no number goes out"
@@ -5133,4 +5442,445 @@ fn an_entry_that_stands_is_read_whatever_its_day() {
         "the day it was called"
     );
     assert_eq!(auto_read(&m, Some("2026-11-28")).0, 0, "another day");
+}
+
+/// The close reached the broker and filled, and the list of positions is late (it still shows the position). What the stop put again
+/// for a close that is not known does depends on what the broker says of the close itself and of the orders of the position:
+/// - its record is read (filled, standing, filled in part): the close is known, and no stop is put for a position that is being
+///   closed or is closed (the screen says none rests, and why);
+/// - its record is not there but the orders can be read and none closes the position: the close is not known, and the stop that was
+///   taken off is put again once, for the size the close was for, by the position's number;
+/// - the orders cannot be read (and so the record cannot): nothing is put, for whether another order rests on the position is not
+///   known; the screen says the state of the stop is not known.
+#[test]
+fn a_stop_is_put_for_a_close_of_no_known_record_and_not_for_one_the_broker_shows() {
+    let _one = super::super::auto::one_worker();
+    // (the broker's record of the close, the list of orders, stops put, the screen's `stop`)
+    // (the close reached the broker, its record is read, stops put, the screen's `stop`)
+    for (reaches, record_readable, stops_put, state) in [
+        (true, true, 0, "MISSING"),
+        (false, false, 1, "RESTING"),
+        (true, false, 0, "UNKNOWN"),
+    ] {
+        // Reached and filled, with the list of positions late (it still shows the position): its orders cannot be read at the first
+        // look, so that nothing is put; when the record is readable it is read after it and shows the close filled. Not reached:
+        // the record is not there, and the orders are read.
+        let m = exit_with_no_answer_then(reaches, false, &|_| {});
+        if record_readable {
+            m.desk.fake.list_fails.set(false);
+        }
+        for _ in 0..3 {
+            m.desk.later(31_000);
+            m.look();
+        }
+        let label = format!("reached {reaches}, record {record_readable}");
+        assert_eq!(stop_orders(&m).len(), stops_put, "{label}");
+        assert_eq!(closes_sent(&m), 1, "{label}");
+        if let Some(row) = standing(&m).first() {
+            assert_eq!(row["exit_unsettled"]["stop"], state, "{label}: {row}");
+        }
+    }
+}
+
+/// (QV's conditions 1 and 2 of a stop put for a close that is not known) The broker refuses the stop put again, whatever the reason:
+/// no other order is sent in its place (no new entry, no stop of another size, no second stop), the looks go on, and a second look
+/// and a Service started again do not send a second stop.
+#[test]
+fn a_stop_put_for_a_close_not_known_that_the_broker_refuses_is_not_replaced_or_sent_twice() {
+    let _one = super::super::auto::one_worker();
+    for (code, class) in [
+        ("ERR-189", None),
+        ("ERR-200", None),
+        ("ERR-423", None),
+        ("ORDER_NOT_ALLOWED", None),
+        ("BROKER_REJECTED", None),
+        ("SOMETHING_ELSE", Some("REFUSED")),
+    ] {
+        let m = exit_with_no_answer_then(false, true, &|m| {
+            m.desk.fake.refuse_guards.set(9);
+            *m.desk.fake.refuse_code.borrow_mut() = Some(code.to_owned());
+            if let Some(class) = class {
+                *m.desk.fake.refuse_class.borrow_mut() = Some(class.to_owned());
+            }
+        });
+        let after_first = m.desk.fake.placed().len();
+        let stops_first = stop_orders(&m).len();
+        assert!(stops_first <= 1, "{code}: {stops_first}");
+        for round in 0..6 {
+            if round == 3 {
+                super::super::auto::restarted();
+            }
+            m.desk.later(31_000);
+            m.look();
+        }
+        assert_eq!(
+            m.desk.fake.placed().len(),
+            after_first,
+            "{code}: nothing more is sent"
+        );
+        assert_eq!(new_orders(&m), 1, "{code}: no new entry");
+        assert_eq!(closes_sent(&m), 1, "{code}: no second close");
+        assert!(
+            m.desk.fake.positions.borrow().len() == 1,
+            "{code}: the position is still there"
+        );
+    }
+}
+
+/// (Route 2) The close did not reach the broker and the broker's orders cannot be read: whether a stop rests is not known, so none is
+/// sent (`UNKNOWN`, never `MISSING`); the person is told once; when the orders are read again one stop is put, once, for the position.
+/// A position that is another than the entry's (the side) gets none.
+#[test]
+fn no_stop_is_put_for_a_close_not_known_while_whether_one_rests_is_not_known() {
+    let _one = super::super::auto::one_worker();
+    let m = exit_with_no_answer_then(false, false, &|m| m.desk.fake.list_fails.set(true));
+    for round in 0..8 {
+        if round == 4 {
+            super::super::auto::restarted();
+        }
+        m.desk.later(31_000);
+        m.look();
+    }
+    assert_eq!(stop_orders(&m).len(), 0);
+    assert_eq!(new_orders(&m), 1);
+    assert_eq!(closes_sent(&m), 1);
+    let row = standing(&m)[0]["exit_unsettled"].clone();
+    assert_eq!(row["stop"], "UNKNOWN", "{row}");
+    assert_eq!(row["stop_not_put"], "PROTECTION_UNKNOWN", "{row}");
+    assert_eq!(
+        m.events("fx_auto_exit_unsettled"),
+        2,
+        "once, and once after a start again"
+    );
+    assert!(
+        m.log
+            .borrow()
+            .iter()
+            .filter(|l| l["event"] == "fx_auto_exit_unsettled")
+            .all(|l| l["stop"] == "UNKNOWN")
+    );
+    // The orders can be read again: one stop, once.
+    m.desk.fake.list_fails.set(false);
+    for _ in 0..6 {
+        m.desk.later(31_000);
+        m.look();
+    }
+    assert_eq!(stop_orders(&m).len(), 1);
+    assert_eq!(standing(&m)[0]["exit_unsettled"]["stop"], "RESTING");
+    assert_eq!(closes_sent(&m), 1);
+    // The position is the other side (not the entry's): none.
+    let m = exit_with_no_answer_then(false, false, &|m| {
+        m.desk.fake.positions.borrow_mut()[0]["side"] = json!("SELL");
+    });
+    for _ in 0..4 {
+        m.desk.later(31_000);
+        m.look();
+    }
+    assert_eq!(stop_orders(&m).len(), 0);
+    let row = standing(&m)[0]["exit_unsettled"].clone();
+    assert_eq!(row["stop"], "UNKNOWN", "{row}");
+    assert_eq!(row["stop_not_put"], "POSITION_DIFFERS", "{row}");
+}
+
+/// The stop put for a close (or a part) that is not known is not put when the last rate read (of any age) is past its value, and is put
+/// when it is not or when there is no rate to read: a value equal to the rate counts as past (bid for a long position). Both places
+/// ask the same.
+#[test]
+fn a_stop_for_a_close_not_known_goes_unless_the_last_rate_read_is_past_its_value() {
+    let _one = super::super::auto::one_worker();
+    // (the rate left: bid, its age in ms; None: no rate) and whether the stop (149.707) is put.
+    type Rate<'a> = Option<(&'a str, i64)>;
+    let cases: [(Rate, bool, &str); 6] = [
+        (None, true, "no rate"),
+        (
+            Some(("149.700", 3_600_000)),
+            false,
+            "an old rate past the value",
+        ),
+        (
+            Some(("150.000", 3_600_000)),
+            true,
+            "an old rate not past it",
+        ),
+        (Some(("149.707", 0)), false, "a new rate equal to the value"),
+        (Some(("149.708", 0)), true, "a new rate just above it"),
+        (Some(("149.706", 0)), false, "a new rate just past it"),
+    ];
+    for (rate, put, what) in cases {
+        let set = |m: &Marked| {
+            m.desk.fake.no_quote.set(rate.is_none());
+            if let Some((bid, age)) = rate {
+                let at = m.desk.fake.now.get() - age;
+                let ask = format!("{:.3}", bid.parse::<f64>().unwrap() + 0.004);
+                m.desk.fake.rate("USD_JPY", bid, &ask, at);
+            }
+        };
+        // A close (the whole).
+        let m = exit_with_no_answer_then(false, false, &set);
+        for _ in 0..3 {
+            m.desk.later(31_000);
+            m.look();
+        }
+        assert_eq!(stop_orders(&m).len(), usize::from(put), "close, {what}");
+        let row = standing(&m)[0]["exit_unsettled"].clone();
+        assert_eq!(
+            row["stop"],
+            if put { "RESTING" } else { "NOT_PLACEABLE" },
+            "close, {what}: {row}"
+        );
+        // A part.
+        let m = a_part_not_known(0.5, None, false);
+        set(&m);
+        let before = m.desk.fake.placed().len();
+        looks(&m);
+        assert_eq!(
+            stops_after(&m, before).len(),
+            usize::from(put),
+            "part, {what}"
+        );
+        let row = standing(&m)[0]["exit_unsettled"].clone();
+        assert_eq!(
+            row["stop"],
+            if put { "RESTING" } else { "NOT_PLACEABLE" },
+            "part, {what}: {row}"
+        );
+    }
+}
+
+/// The same for a short position: its stop is above the entry and the rate read is the ask (past when the value is at or below it).
+#[test]
+fn a_stop_for_a_short_close_not_known_goes_unless_the_last_ask_read_is_past_its_value() {
+    let _one = super::super::auto::one_worker();
+    let short = |entry: bool, decided: i64| Signal {
+        side: "short".to_owned(),
+        ..signal(entry, decided)
+    };
+    for (ask_delta, put, what) in [
+        ("-0.001", true, "the ask under the value"),
+        ("0.000", false, "the ask equal to the value"),
+        ("0.001", false, "the ask past the value"),
+        ("none", true, "no rate"),
+    ] {
+        let m = Marked::new();
+        m.call(&mark(), &short(true, T0));
+        m.desk.later(BAR);
+        m.desk.fake.drop_order.set(true);
+        m.call(&mark(), &short(false, T0 + BAR));
+        let value =
+            dec(&m.lines("plan")[0]["steps"][0]["stop_price"]).expect("the stop of the entry");
+        if ask_delta == "none" {
+            m.desk.fake.no_quote.set(true);
+        } else {
+            let ask = value + Decimal::from_str(ask_delta).unwrap();
+            let bid = ask - Decimal::from_str("0.004").unwrap();
+            m.desk.fake.rate(
+                "USD_JPY",
+                &text(bid),
+                &text(ask),
+                m.desk.fake.now.get() - 3_600_000,
+            );
+        }
+        for _ in 0..4 {
+            m.desk.later(31_000);
+            m.look();
+        }
+        let stops = m
+            .desk
+            .fake
+            .placed()
+            .iter()
+            .filter(|o| o["position_effect"] == "CLOSE" && o["order_type"]["kind"] == "STOP")
+            .count();
+        assert_eq!(stops, usize::from(put), "{what}");
+    }
+}
+
+/// A stop put for a close that is not known, whose acceptance is not confirmed (the answer is lost and the broker's record is not to be
+/// read): the screen says it was sent, not that it rests (`UNVERIFIED`), and what is told never says the broker accepted it; a second
+/// one is not sent.
+#[test]
+fn a_stop_whose_acceptance_is_not_confirmed_is_not_said_to_be_on() {
+    let _one = super::super::auto::one_worker();
+    let m = exit_with_no_answer_then(false, true, &|m| m.desk.fake.hide_record.set(true));
+    assert_eq!(stop_orders(&m).len(), 1, "sent once");
+    for round in 0..6 {
+        if round == 3 {
+            super::super::auto::restarted();
+        }
+        m.desk.later(31_000);
+        m.look();
+    }
+    assert_eq!(stop_orders(&m).len(), 1, "never a second one");
+    let row = standing(&m)[0]["exit_unsettled"].clone();
+    assert_eq!(row["stop"], "UNVERIFIED", "{row}");
+    let told: Vec<Value> = m
+        .log
+        .borrow()
+        .iter()
+        .filter(|l| l["event"] == "fx_auto_exit_unsettled")
+        .cloned()
+        .collect();
+    assert!(!told.is_empty());
+    for line in &told {
+        assert_eq!(line["stop"], "UNVERIFIED", "{line}");
+        let (_, text) = told_of(line).unwrap();
+        assert!(
+            !text.contains("受け付けました") && text.contains("確かめられていません"),
+            "{text}"
+        );
+    }
+}
+
+/// The client id of the first step of the plan of a role ("exit", "part", "protect") of the ledger.
+fn client_of(m: &Marked, role: &str) -> Value {
+    m.lines("plan")
+        .iter()
+        .find(|p| p["auto"]["role"] == role)
+        .and_then(|p| {
+            p["steps"]
+                .as_array()?
+                .iter()
+                .find(|s| s["kind"] == "MARKET" || s["kind"] == "OCO")
+                .map(|s| s["client_id"].clone())
+        })
+        .unwrap_or_else(|| panic!("no plan of {role}"))
+}
+
+/// The broker comes to show an order of this name as it ended.
+fn shown(m: &Marked, client_id: &Value, state: &str, filled: &str) {
+    m.desk.fake.orders.borrow_mut().push(json!({
+        "client_id": client_id, "order_id": format!("late-{state}"), "state": state,
+        "filled_quantity": filled, "instrument": {"market": "FX", "symbol": "USD_JPY"},
+    }));
+}
+
+/// (Route 3) A close that was not known and had a stop put for it is found filled later: the stop may rest with no position. Nothing
+/// more is sent (no cancel, no second stop, no new order); the person is told once, the screen keeps the row; a stop the broker
+/// shows ended is no more told.
+#[test]
+fn a_close_found_filled_later_leaves_a_stop_that_is_told_and_shown_and_not_cancelled() {
+    let _one = super::super::auto::one_worker();
+    let m = exit_with_no_answer_then(false, true, &|_| {});
+    assert_eq!(stop_orders(&m).len(), 1);
+    assert_eq!(standing(&m)[0]["exit_unsettled"]["stop"], "RESTING");
+    let sent = m.desk.fake.placed().len();
+    let cancels = m.methods("orders.cancel");
+    // The close was taken after all: the position is gone and the record is there.
+    shown(&m, &client_of(&m, "exit"), "FILLED", "100");
+    m.desk.fake.positions.borrow_mut().clear();
+    for _ in 0..4 {
+        m.desk.later(31_000);
+        m.look();
+    }
+    assert_eq!(m.desk.fake.placed().len(), sent, "nothing more is sent");
+    assert_eq!(
+        m.methods("orders.cancel"),
+        cancels,
+        "the stop is not cancelled"
+    );
+    assert_eq!(m.events("fx_auto_stop_left"), 1, "told once");
+    let row = standing(&m)[0].clone();
+    assert_eq!(row["stands"], "OVER", "{row}");
+    assert_eq!(row["exit_unsettled"]["kind"], "STOP_LEFT", "{row}");
+    assert_eq!(row["exit_unsettled"]["stop"], "RESTING");
+    assert_eq!(row["exit_unsettled"]["stop_size"], "100");
+    assert!(row["exit_unsettled"]["position"].is_string());
+    let (subject, text) = told_of(&json!({"event": "fx_auto_stop_left"})).unwrap();
+    assert!(
+        subject.contains("損切り")
+            && text.contains("取り消しません")
+            && text.contains("建玉が無い事を確かめてから")
+            && text.contains("取り消さないでください")
+    );
+    assert!(
+        !text.chars().any(|c| c.is_ascii_digit()),
+        "no number goes out"
+    );
+    // The broker shows the stop ended (taken off by itself): the row goes.
+    let stop_id = stop_orders(&m)[0]["client_id"].clone();
+    for order in m.desk.fake.orders.borrow_mut().iter_mut() {
+        if order["client_id"] == stop_id {
+            order["state"] = json!("CANCELLED");
+        }
+    }
+    for _ in 0..3 {
+        m.desk.later(31_000);
+        m.look();
+    }
+    assert!(
+        standing(&m)
+            .iter()
+            .all(|r| r["exit_unsettled"]["kind"] != "STOP_LEFT"),
+        "{:?}",
+        standing(&m)
+    );
+    assert_eq!(m.events("fx_auto_stop_left"), 1);
+}
+
+/// (Route 3, part) A part that was not known and had a stop put for it (for what the rules meant to leave, with the list still at the
+/// quantity before the part) is found refused later: the stop covers less than the position. Nothing is put over it (not the whole,
+/// not the difference); the person is told once and the screen shows the two sizes.
+#[test]
+fn a_part_found_refused_later_leaves_a_short_stop_that_is_told_and_nothing_is_put_over_it() {
+    let _one = super::super::auto::one_worker();
+    let m = a_part_not_known(0.3, None, false);
+    let before = m.desk.fake.placed().len();
+    looks(&m);
+    assert_eq!(stops_after(&m, before).len(), 1);
+    assert_eq!(stops_after(&m, before)[0]["quantity"], "70");
+    assert_eq!(m.events("fx_auto_stop_short"), 0, "not known yet");
+    let sent = m.desk.fake.placed().len();
+    shown(&m, &client_of(&m, "part"), "REJECTED", "0");
+    for _ in 0..6 {
+        m.desk.later(31_000);
+        m.look();
+    }
+    assert_eq!(
+        m.desk.fake.placed().len(),
+        sent,
+        "no 100, no 30 over the 70"
+    );
+    assert_eq!(m.events("fx_auto_stop_short"), 1, "told once");
+    let row = standing(&m)[0]["exit_unsettled"].clone();
+    assert_eq!(row["kind"], "STOP_SHORT", "{row}");
+    assert_eq!(row["stop_size"], "70");
+    assert_eq!(row["position_size"], "100");
+    super::super::auto::restarted();
+    m.desk.later(31_000);
+    m.look();
+    assert_eq!(
+        m.desk.fake.placed().len(),
+        sent,
+        "a start again sends nothing"
+    );
+    // Found filled instead: the stop is for what is left, nothing to tell.
+    let m = a_part_not_known(0.3, None, false);
+    looks(&m);
+    shown(&m, &client_of(&m, "part"), "FILLED", "30");
+    m.desk.fake.positions.borrow_mut()[0]["quantity"] = json!("70");
+    for _ in 0..4 {
+        m.desk.later(31_000);
+        m.look();
+    }
+    assert_eq!(m.events("fx_auto_stop_short"), 0);
+    assert!(standing(&m)[0]["exit_unsettled"].is_null());
+}
+
+/// A stop put for a close that is not known, whose answer is lost: the plan of it is in the ledger before anything is sent, so no
+/// second one goes at any later look or after a Service started again.
+#[test]
+fn a_stop_put_for_a_close_not_known_whose_answer_is_lost_is_not_sent_twice() {
+    let _one = super::super::auto::one_worker();
+    let m = exit_with_no_answer_then(false, true, &|m| m.desk.fake.lose_answer.set(true));
+    let stops = stop_orders(&m).len();
+    assert_eq!(stops, 1, "put once");
+    for round in 0..8 {
+        if round % 3 == 2 {
+            super::super::auto::restarted();
+        }
+        m.desk.later(31_000);
+        m.look();
+    }
+    assert_eq!(stop_orders(&m).len(), 1, "never a second one");
+    assert_eq!(new_orders(&m), 1);
 }

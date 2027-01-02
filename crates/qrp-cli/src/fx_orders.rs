@@ -360,6 +360,23 @@ impl Ledger {
 
     /// Adds a line and makes it durable, with the lines written behind it in the same file.
     fn append(&self, now: i64, line: Value) -> Result<(), Response> {
+        let done = self.append_inner(now, line);
+        self.note_write(now, done.is_ok());
+        done
+    }
+
+    /// What the last line written says of whether this ledger can be written: the time of the first that could not be, until one is.
+    /// Memory only.
+    fn note_write(&self, now: i64, written: bool) {
+        let mut since = lock(&NOT_WRITTEN_SINCE);
+        if written {
+            since.remove(&self.dir);
+        } else {
+            since.entry(self.dir.clone()).or_insert(now);
+        }
+    }
+
+    fn append_inner(&self, now: i64, line: Value) -> Result<(), Response> {
         let (path, file) = self.written(now, line)?;
         file.sync_data().map_err(not_written)?;
         // Syncing a file makes all of it durable: the lines behind in the same file are.
@@ -377,6 +394,14 @@ impl Ledger {
     /// whoever reads the ledger; it is `SENT` that must be durable before the order is sent,
     /// and its sync covers these.
     fn append_behind(&self, now: i64, line: Value) -> Result<(), Response> {
+        let done = self.append_behind_inner(now, line);
+        if done.is_err() {
+            self.note_write(now, false);
+        }
+        done
+    }
+
+    fn append_behind_inner(&self, now: i64, line: Value) -> Result<(), Response> {
         let (path, file) = self.written(now, line)?;
         let before = self.behind.borrow_mut().replace((path.clone(), file));
         match before {
@@ -1439,6 +1464,8 @@ pub(crate) fn forgotten(dir: &Path) {
     keep.known.remove(dir);
     keep.marks.remove(dir);
     keep.cut.remove(dir);
+    let head = format!("{}|", dir.display());
+    lock(&CANCEL_HANDED).retain(|key| !key.starts_with(&head));
 }
 
 /// Nothing of the ledger of `dir` is kept in memory, and it is not known to have been there: as a Service started again would
@@ -1800,7 +1827,7 @@ impl PlanState {
         });
         if refused
             && self.state() == "DONE"
-            && let Some(words) = protect_not_put(plans, self)
+            && let Some(words) = notice_of(plans, self)
         {
             plan["notice"] = json!(words);
             if words == PROTECT_UNREAD_WORDS {
@@ -2462,6 +2489,83 @@ static PRESSED: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
 /// as soon as the ledger takes it. Memory only (a restart forgets it; see [`give_up`]).
 static NOT_SENT: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
+/// For each ledger (by its folder): since when a line could not be written to it (the time of the first that failed), until one is
+/// written. Memory only: a restart forgets it. It is shown beside the ledger's state, and what the ledger says of a stop is not
+/// taken for the whole of it while it is there.
+static NOT_WRITTEN_SINCE: Mutex<BTreeMap<PathBuf, i64>> = Mutex::new(BTreeMap::new());
+
+/// The cancels (by ledger folder and the client_id of the order they cancel) that were about to be handed to the broker while the
+/// step that says so is still `PLANNED` in the ledger: the call may have been taken and its result not written (the ledger could not
+/// take the line). Until the ledger has a line for it, the order is not known to rest ([`cancels_of`]). Memory only: a restart
+/// forgets it (the plan is then stopped as one that no line says was sent, and the step says so).
+static CANCEL_HANDED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+fn cancel_key(dir: &Path, client_id: &Value) -> String {
+    format!(
+        "{}|{}",
+        dir.display(),
+        client_id.as_str().unwrap_or_default()
+    )
+}
+
+/// What the ledgers say of a cancel of a resting order of a position.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Cancelled {
+    /// No cancel was handed over for it: the ledger's word on it stands.
+    No,
+    /// The answer to the cancel was that it is gone (the order's own line may be behind: its record could not be read).
+    Gone,
+    /// A cancel was handed over (or may have been) and its result is not a known one: the order may be gone, whatever its own line
+    /// says. The step is sent or not known, refused or ended without a word on the order, or is one a restart found with no line that
+    /// says it was sent, or is still planned and was about to be handed over in this process.
+    Maybe,
+}
+
+/// What the ledgers (`sets`: the plans and the ledger they are in) say of the cancels of the order `client_id`. A cancel still
+/// `PLANNED` is doubted when it was about to be handed over in this process ([`CANCEL_HANDED`]), and when its plan is one that no line
+/// says was sent and this process did not write (found after a restart, [`found_unstarted`]): the process that wrote it may have
+/// handed the cancel over before it stopped, and the plan is not stopped (its steps are not `SKIPPED`) while the ledger cannot be
+/// written. A plan that is going on in this process, with a cancel it has not come to, is not doubted.
+fn cancels_of(sets: &[(&[PlanState], &Ledger)], client_id: &Value) -> Cancelled {
+    let mut found = Cancelled::No;
+    for (plans, ledger) in sets {
+        for (plan, step) in plans
+            .iter()
+            .flat_map(|plan| plan.steps.iter().map(move |step| (plan, step)))
+        {
+            if step["kind"] != "CANCEL" || step["cancel"] != *client_id {
+                continue;
+            }
+            let said = match step["state"].as_str().unwrap_or("PLANNED") {
+                "CANCELLED" => Cancelled::Gone,
+                "SENT" | "UNKNOWN" | "REJECTED" => Cancelled::Maybe,
+                "SKIPPED" if step["reason"] == "NOT_SENT_RESTARTED" => Cancelled::Maybe,
+                "PLANNED"
+                    if lock(&CANCEL_HANDED).contains(&cancel_key(&ledger.dir, client_id))
+                        || found_unstarted(ledger, plan) =>
+                {
+                    Cancelled::Maybe
+                }
+                _ => Cancelled::No,
+            };
+            if said == Cancelled::Maybe {
+                return said;
+            }
+            if said == Cancelled::Gone {
+                found = said;
+            }
+        }
+    }
+    found
+}
+
+/// When the list of fills was last read for a new order's stop that waits for its fills to be confirmed (`plan/step`, ms). Memory
+/// only: a restart reads once more.
+static FILLS_READ_AT: Mutex<BTreeMap<String, i64>> = Mutex::new(BTreeMap::new());
+
+/// How often the list of fills is read while a stop waits for its fills to be confirmed (the list of positions is read at every look).
+const FILLS_EVERY_MS: i64 = 10_000;
+
 /// The words of the stop of a plan given up.
 const GIVEN_UP_WORDS: &str = "この注文は、記録に書けなかったか、読めなかったので、取引先へは何も渡していません。もう一度構えてから押してください";
 
@@ -2474,6 +2578,12 @@ fn not_sent_key(ledger: &Ledger, plan: &PlanState) -> String {
 fn forget_not_sent(ledger: &Ledger) {
     let prefix = format!("{}|", ledger.dir.display());
     lock(&NOT_SENT).retain(|key| !key.starts_with(&prefix));
+    // A Service that started again did not write the plans of the ledger.
+    if let Ok(lines) = ledger.lines() {
+        for plan in fold(&lines).0 {
+            lock(&KEEP).fresh.remove(plan.id());
+        }
+    }
 }
 
 /// A press that is answered as not sent (nothing was handed over to the provider) leaves the plan's line in the ledger: the plan is
@@ -3259,6 +3369,82 @@ fn set(
 ///
 /// `plans` are the plans of the ledger, or `None` when the ledger cannot be read: whether another stop still rests on the
 /// position is then not known, and the words say so (not that none was put, and not that one rests).
+/// What is said of the stop of a plan whose close was refused: what was done to put it again when a plan was made for that
+/// ([`put_back`]), else [`protect_not_put`].
+fn notice_of(plans: Option<&[PlanState]>, plan: &PlanState) -> Option<String> {
+    let base = protect_not_put(plans, plan);
+    let Some(plans) = plans else {
+        return base.map(str::to_owned);
+    };
+    let Some(put) = put_back_of(plans, plan).first().copied() else {
+        return base.map(str::to_owned);
+    };
+    let dropped = put.plan["at_send"]["take_dropped"]
+        .as_str()
+        .map(|price| {
+            format!("利確の値 {price} は、QuantsDig が最後に受け取ったレート（古いことがあります）が越えていたので、付け直していません。")
+        })
+        .unwrap_or_default();
+    let states: Vec<&str> = put
+        .steps
+        .iter()
+        .filter_map(|s| s["state"].as_str())
+        .collect();
+    // Not sent because the stop that was taken off still rests at the broker: said as what it is (not "put again", not "no stop").
+    if put
+        .stopped
+        .as_ref()
+        .is_some_and(|s| s["code"] == "CLOSE_REFUSED_GUARD_REMAINS")
+    {
+        return Some(format!(
+            "決済が断られました。取引先に前の損切り・利確が残っている見込みなので、付け直していません。取引先の画面で建玉と注文を確かめてください。{dropped}"
+        ));
+    }
+    if put.stopped.is_none()
+        && put.steps.iter().all(|s| {
+            s["state"] == "PLANNED"
+                && s["sent_at"].is_null()
+                && s["attempts"].as_u64().unwrap_or(0) == 0
+        })
+    {
+        return Some(format!(
+            "決済が断られました。取引先に前の損切り・利確が残っている見込みなので、消えるのを待っています。付け直しの注文はまだ送っていません。{dropped}"
+        ));
+    }
+    // What a plan of the ledger cancelled is not resting any more.
+    let cancelled = |id: &Value| {
+        plans
+            .iter()
+            .flat_map(|p| &p.steps)
+            .any(|s| s["kind"] == "CANCEL" && s["state"] == "CANCELLED" && s["cancel"] == *id)
+    };
+    let resting = put.steps.iter().any(|s| {
+        matches!(s["state"].as_str(), Some("PENDING" | "PARTIALLY_FILLED"))
+            && !cancelled(&s["client_id"])
+    });
+    if resting {
+        return Some(format!(
+            "決済が断られたので、外した損切り・利確を付け直しました。{dropped}"
+        ));
+    }
+    if states.contains(&"FILLED") {
+        return None;
+    }
+    // Not resting: the words of the stop not put again stand for as long as a position may be left (another stop, or a later
+    // close, take them away), told as what was done.
+    base?;
+    let words = if put.stopped.is_some()
+        || states
+            .iter()
+            .any(|s| matches!(*s, "REJECTED" | "CANCELLED" | "EXPIRED"))
+    {
+        "決済が断られたので、外した損切り・利確を付け直そうとしましたが、置けませんでした。建玉が残っていれば、損切りのない状態です。"
+    } else {
+        "決済が断られたので、外した損切り・利確を付け直しました。ただ、置けたか分かりません。建玉に損切りがあるか、証券会社の画面で確かめてください。"
+    };
+    Some(format!("{words}{dropped}"))
+}
+
 /// What is said of the stop when the ledger could not be read ([`protect_not_put`]); the plan's JSON carries `words_code`
 /// [`LEDGER_UNREAD_WORDS_CODE`] beside it, for a screen that says it in another language (read off the words, so nothing is
 /// stored for it).
@@ -3290,7 +3476,12 @@ fn protect_not_put(plans: Option<&[PlanState]>, plan: &PlanState) -> Option<&'st
     let close_done = plan.steps.iter().any(|s| {
         s["kind"] == "MARKET" && s["position_effect"] == "CLOSE" && s["state"] == "FILLED"
     });
-    if close_done && !waits("AFTER") {
+    // A stop for the rest that was not sent because the position held another quantity leaves the position without one.
+    let size_changed = plan
+        .steps
+        .iter()
+        .any(|s| s["when"] == "AFTER" && s["reason"] == "SIZE_CHANGED");
+    if close_done && !waits("AFTER") && !size_changed {
         return None;
     }
     let Some(plans) = plans else {
@@ -3426,15 +3617,28 @@ fn stop_with(
     message: &str,
     more: Value,
 ) -> Result<(), Response> {
+    stop_as(ledger, plan, now, code, message, more, true)
+}
+
+/// [`stop_with`]; `with_notice` false: the words say by themselves what is known of the stop, and nothing is added to them.
+fn stop_as(
+    ledger: &Ledger,
+    plan: &mut PlanState,
+    now: i64,
+    code: &str,
+    message: &str,
+    more: Value,
+    with_notice: bool,
+) -> Result<(), Response> {
     let mut message = message.to_owned();
     // The sentence of the stop is told with the ledger as it can be read: unread, it says so (the note is written all the same).
     let plans = ledger.lines().map(|lines| fold(&lines).0);
-    if let Some(more) = protect_not_put(plans.as_ref().ok().map(Vec::as_slice), plan) {
+    if with_notice && let Some(more) = notice_of(plans.as_ref().ok().map(Vec::as_slice), plan) {
         // Some words end without a full stop: the sentence added is not run on to them.
         if !message.ends_with(['。', '！', '？']) {
             message.push('。');
         }
-        message.push_str(more);
+        message.push_str(&more);
     }
     let mut stopped = json!({"code": code, "message": message});
     for (key, value) in more.as_object().into_iter().flatten() {
@@ -3851,9 +4055,273 @@ fn not_beside_a_stranger(
     )
 }
 
-/// A new order that filled into more than one position (or of which not all is read), once its stop is put on the first (for one position read and not all of the fills, on the whole of it): the plan
-/// is stopped and says that the other positions have none (`PROTECT_PARTIAL`). Not over with no word, and the hold of an AI's new
-/// orders sees the positions that have no stop ([`opened_positions`]) whether or not this line can be written.
+/// Whether the step is a new order that was cancelled or expired with something filled (a record that says none of what was
+/// filled is not read as cancelled at all: the step stays unknown and is looked up again).
+pub(crate) fn part_filled_open(step: &Value) -> bool {
+    matches!(step["state"].as_str(), Some("CANCELLED" | "EXPIRED"))
+        && step["position_effect"] == "OPEN"
+        && dec(&step["filled"]).is_some_and(|filled| filled > Decimal::ZERO)
+}
+
+/// A new order that was cancelled or expired after part of it was filled, with a stop asked for: no stop is put (the part that was
+/// filled is not the order's quantity, and the stop is not changed to fit it), the steps that are left are skipped, and the plan says
+/// how much was filled and that the position has no stop. An AI's new orders are held ([`held::unprotected`]).
+fn stop_part_filled_open(
+    ledger: &Ledger,
+    plan: &mut PlanState,
+    now: i64,
+    of: &Value,
+) -> Result<(), Response> {
+    let unsent: Vec<u64> = plan
+        .steps
+        .iter()
+        .filter(|s| !settled(s))
+        .filter_map(|s| s["n"].as_u64())
+        .collect();
+    for n in unsent {
+        set(
+            ledger,
+            plan,
+            n,
+            now,
+            json!({"state": "SKIPPED", "reason": "NEW_ORDER_PART_FILLED"}),
+        )?;
+    }
+    let filled = dec(&of["filled"]).map(text);
+    let told = match &filled {
+        Some(filled) => {
+            format!("{filled} だけ約定し、残りは取り消されました（または期限が切れました）")
+        }
+        None => {
+            "約定した数量が分からないまま、取り消されました（または期限が切れました）".to_owned()
+        }
+    };
+    let message = format!(
+        "新規の注文は{told}。注文の数量と違う数量で損切り・利確を付けることはしないので、損切り・利確は付けていません。建玉には損切りが付いていません。取引先の画面で建玉を確かめてください。"
+    );
+    stop_as(
+        ledger,
+        plan,
+        now,
+        "PROTECT_PART_FILLED",
+        &message,
+        json!({"words_code": "PROTECT_PART_FILLED", "words_values": {"filled": filled}}),
+        false,
+    )
+}
+
+/// The words of a plan stopped because the position holds another quantity than the rest the plan said. When the stop that was taken off
+/// is thought to still rest (its cancel was answered as done, or the orders could not be read) the position is not said to be bare:
+/// a person who believed it would put a second stop on. The phrase of the old stop that rests is the one of [`part_closed_words`].
+/// `rests` is what the broker's orders said of the position (`guard_rests_at_broker`): `None` when the position or the orders could not
+/// be read. The words then do not say either that the position has no stop or that one rests: they say that it is not known. The same
+/// goes where the quantity left could not be read. The answer is `Some(true)` (one rests), `Some(false)` (none), `None` (not known).
+fn size_changed_state(left: Option<Decimal>, rests: Option<bool>) -> Option<bool> {
+    match (rests, left) {
+        (Some(true), _) => Some(true),
+        (Some(false), Some(_)) => Some(false),
+        _ => None,
+    }
+}
+
+fn size_changed_words(planned: Decimal, left: Option<Decimal>, old_rests: Option<bool>) -> String {
+    let left_told = left.map_or("読めませんでした".to_owned(), text);
+    if old_rests.is_none() {
+        format!(
+            "決済のあとの建玉の数量が、決めていた残りの数量（{}）と違い（{}）、損切り・利確は付けていません。注文の数量は変えません。建玉に損切りが付いているかは分かりません。取引先の画面で建玉と注文を確かめてください。",
+            text(planned),
+            left_told
+        )
+    } else if old_rests == Some(true) {
+        format!(
+            "決済のあとの建玉の数量が、決めていた残りの数量（{}）と違い（{}）、損切り・利確は付けていません（注文の数量は変えません）。取引先に、前の損切り・利確が残っている見込みです（取り消したと答えたのに消えていないか、読めませんでした）。その数量は建玉の残りと合わない事があるので、取引先の画面で建玉と注文を確かめてください。",
+            text(planned),
+            left_told
+        )
+    } else {
+        format!(
+            "決済のあとの建玉の数量が、決めていた残りの数量（{}）と違い（{}）、損切り・利確は付けていません。注文の数量は変えません。建玉に損切りが付いていません。取引先の画面で建玉と注文を確かめてください。",
+            text(planned),
+            left_told
+        )
+    }
+}
+
+/// The stop for what is left of a position after a part was closed, whose size is not what the plan said (the position holds another
+/// quantity when the stop is to be sent): it is not sent, at the position's size or at any other, the steps that are left are skipped,
+/// and the plan says which sizes there were.
+fn stop_after_size(
+    ledger: &Ledger,
+    plan: &mut PlanState,
+    now: i64,
+    n: u64,
+    planned: Decimal,
+    left: Option<Decimal>,
+    rests: Option<bool>,
+) -> Result<(), Response> {
+    let old_rests = size_changed_state(left, rests);
+    set(
+        ledger,
+        plan,
+        n,
+        now,
+        json!({"state": "SKIPPED", "reason": "SIZE_CHANGED"}),
+    )?;
+    let message = size_changed_words(planned, left, old_rests);
+    stop_as(
+        ledger,
+        plan,
+        now,
+        "PROTECT_SIZE_CHANGED",
+        &message,
+        json!({"words_code": "PROTECT_SIZE_CHANGED", "words_values": {"planned": text(planned), "left": left.map(text), "old_rests": old_rests}}),
+        false,
+    )
+}
+
+/// Whether an order that closes the position of `step` rests at the broker (whoever made it: the stop that was taken off and is said to
+/// be gone counts). `None`: the position or the orders cannot be read (the stop goes as it did: the broker refuses what is too much).
+/// An unread list is not "none rest" here either: it is `Some(true)` so that the stop is not sent blind, and the plan stops at its
+/// time.
+fn guard_rests_at_broker(
+    venue: &dyn Venue,
+    account: &BoundAccount,
+    step: &Value,
+    own: &BTreeSet<String>,
+) -> Option<bool> {
+    let id = step["position"].as_str()?;
+    let here = positions(venue, account)
+        .ok()?
+        .into_iter()
+        .find(|p| p.id == id)?;
+    let Some(rows) = open_orders(venue, account) else {
+        return Some(true);
+    };
+    let found = strangers_in(&rows, &here, own);
+    Some(found != Strangers::default())
+}
+
+/// The orders of the plan that were handed over and close the position (its own stop and take-profit): they are not the old stop that may
+/// still rest, and are left out when the broker is asked what rests.
+fn own_guards(plan: &PlanState) -> BTreeSet<String> {
+    plan.steps
+        .iter()
+        .filter(|s| s["kind"] != "CANCEL" && s["state"].as_str().unwrap_or("PLANNED") != "PLANNED")
+        .filter_map(|s| s["client_id"].as_str().map(str::to_owned))
+        .collect()
+}
+
+/// The stop put again after a refused close, with another stop of the position still resting at the broker when the time was over: it is
+/// not sent (two would close the position twice), the step is skipped, and the plan says so. `close_done`: the close was done in
+/// part (the stop is for what is left of the position) and the stop that was taken off still rests.
+fn stop_guard_remains(
+    ledger: &Ledger,
+    plan: &mut PlanState,
+    now: i64,
+    close_done: bool,
+) -> Result<(), Response> {
+    let unsent: Vec<u64> = plan
+        .steps
+        .iter()
+        .filter(|s| !settled(s))
+        .filter_map(|s| s["n"].as_u64())
+        .collect();
+    for n in unsent {
+        set(
+            ledger,
+            plan,
+            n,
+            now,
+            json!({"state": "SKIPPED", "reason": "GUARD_REMAINS"}),
+        )?;
+    }
+    if close_done {
+        return stop_as(
+            ledger,
+            plan,
+            now,
+            "CLOSE_DONE_GUARD_REMAINS",
+            "一部の決済は済みましたが、取引先に、この建玉の前の損切り・利確が残っている見込みなので（取り消したと答えたのに消えていないか、読めませんでした）、残りの数量の損切りは付けていません。2つ付くと決済が2回になるためです。取引先の画面で建玉と注文を確かめてください。",
+            json!({"words_code": "CLOSE_DONE_GUARD_REMAINS", "words_values": {}}),
+            false,
+        );
+    }
+    stop_as(
+        ledger,
+        plan,
+        now,
+        "CLOSE_REFUSED_GUARD_REMAINS",
+        "決済が断られました。取引先に、この建玉の決済の注文がまだ残っている見込みなので（外した損切りが消えていないか、読めませんでした）、損切りは付け直していません。前の損切りが残っている見込みです。取引先の画面で確かめてください。",
+        json!({"words_code": "CLOSE_REFUSED_GUARD_REMAINS", "words_values": {}}),
+        false,
+    )
+}
+
+/// "建玉 p0（50）・p1（50）" of the positions a new order's fills say it opened (a quantity not read is left out).
+fn positions_told(opened: &[Opened]) -> String {
+    opened
+        .iter()
+        .map(|o| match o.size {
+            Some(size) => format!("{}（{}）", o.position, text(size)),
+            None => o.position.clone(),
+        })
+        .collect::<Vec<_>>()
+        .join("・")
+}
+
+/// The stop of a new order whose fills could not be confirmed in the plan's two minutes (one position read, its quantity not what the
+/// order filled): nothing is put (a stop for a quantity that may be more or less than the position holds is refused, or guards part of
+/// it with the screen saying all), the steps that are left are skipped, and the plan says it. An AI's new orders are held
+/// ([`opened_positions`]).
+fn stop_unconfirmed(
+    ledger: &Ledger,
+    plan: &mut PlanState,
+    now: i64,
+    opened: &[Opened],
+    total: Option<Decimal>,
+) -> Result<(), Response> {
+    let unsent: Vec<u64> = plan
+        .steps
+        .iter()
+        .filter(|s| !settled(s))
+        .filter_map(|s| s["n"].as_u64())
+        .collect();
+    for n in unsent {
+        set(
+            ledger,
+            plan,
+            n,
+            now,
+            json!({"state": "SKIPPED", "reason": "FILLS_UNCONFIRMED"}),
+        )?;
+    }
+    let told = if opened.is_empty() {
+        "読めませんでした".to_owned()
+    } else {
+        positions_told(opened)
+    };
+    let message = format!(
+        "新規の注文の約定が、決めた時間の中で確かめられなかったので、損切り・利確は付けていません。読めた建玉: {told}{}。建玉には損切りが付いていません。取引先の画面で建玉と注文を確かめてください。",
+        match total {
+            Some(total) => format!("（注文の約定は合計 {}）", text(total)),
+            None => String::new(),
+        }
+    );
+    stop_as(
+        ledger,
+        plan,
+        now,
+        "PROTECT_PARTIAL",
+        &message,
+        json!({"words_code": "PROTECT_UNCONFIRMED", "words_values": {"positions": told, "filled": total.map(text)}}),
+        false,
+    )
+}
+
+/// A new order that filled into more than one position, whose stop was asked for: no stop is put on any of them (the steps are
+/// skipped, [`advance_plan`]), and the plan is stopped and says which positions and quantities are without one (`PROTECT_PARTIAL`).
+/// Not over with no word, and the hold of an AI's new orders sees the positions that have no stop ([`opened_positions`]) whether or
+/// not this line can be written.
 fn partial_stop(ledger: &Ledger, plan: &mut PlanState, now: i64) {
     if plan.stopped.is_some() || !plan.steps.iter().all(settled) {
         return;
@@ -3866,8 +4334,8 @@ fn partial_stop(ledger: &Ledger, plan: &mut PlanState, now: i64) {
         let asked = plan.steps.iter().any(|g| {
             g["of"] == step["n"] && g["position_effect"] == "CLOSE" && g["when"] == "AFTER_FILL"
         });
-        let (positions, whole) = opened_positions(step);
-        if !asked || positions.len() <= 1 && whole {
+        let (opened, _) = opened_in(&step["fills"], step);
+        if !asked || opened.len() <= 1 {
             continue;
         }
         let put: Vec<&str> = plan
@@ -3883,18 +4351,33 @@ fn partial_stop(ledger: &Ledger, plan: &mut PlanState, now: i64) {
             })
             .filter_map(|g| g["position"].as_str())
             .collect();
-        let message = if positions.len() == 1 && !put.is_empty() {
-            // One position read, and the fills do not add up to what the order filled: the stop was put for the whole quantity.
-            "新規の注文の約定の一部をまだ確かめられていません。損切り・利確は読めた建玉に全量で付けましたが、建玉と損切りを取引先の画面で確かめてください".to_owned()
-        } else if put.is_empty() {
-            "新規の注文が複数の建玉に分かれて約定した（または約定の一部が読めていない）ので、損切り・利確はどの建玉にも付けていません。取引先の画面で建玉と注文を確かめてください".to_owned()
+        let told = positions_told(&opened);
+        let (code, message) = if put.is_empty() {
+            (
+                "PROTECT_SPLIT",
+                format!(
+                    "新規の注文が複数の建玉に分かれて約定したので、損切り・利確はどの建玉にも付けていません。建玉 {told} には損切りが付いていません。もう一度押さず、取引先の画面で建玉と注文を確かめてください。"
+                ),
+            )
         } else {
-            format!(
-                "新規の注文が複数の建玉に分かれて約定した（または約定の一部が読めていない）ので、損切り・利確は建玉 {} にだけ、その建玉の数量で付けました。残りの建玉には付いていません。取引先の画面で建玉と注文を確かめてください",
-                put.join("・")
+            // A stop that was put before (an order that was not read as split then): it is told as it stands.
+            (
+                "PROTECT_SPLIT_SOME",
+                format!(
+                    "新規の注文が複数の建玉に分かれて約定しました（建玉 {told}）。損切り・利確は建玉 {} にだけ付いています。残りの建玉には付いていません。取引先の画面で建玉と注文を確かめてください。",
+                    put.join("・")
+                ),
             )
         };
-        let _ = stop(ledger, plan, now, "PROTECT_PARTIAL", &message);
+        let _ = stop_as(
+            ledger,
+            plan,
+            now,
+            "PROTECT_PARTIAL",
+            &message,
+            json!({"words_code": code, "words_values": {"positions": told}}),
+            false,
+        );
         return;
     }
 }
@@ -3969,6 +4452,22 @@ fn advance_steps(
         write_given_up(ledger, plan, now);
         return Ok(());
     }
+    advance_plan(account, ledger, venue, plan, now, log)?;
+    // A close that the broker answered as not done, after the stop was taken off for it: the stop is put again (once).
+    if plan.stopped.is_none() {
+        put_back(account, ledger, venue, plan, now, log)?;
+    }
+    Ok(())
+}
+
+fn advance_plan(
+    account: &BoundAccount,
+    ledger: &Ledger,
+    venue: &dyn Venue,
+    plan: &mut PlanState,
+    now: i64,
+    log: &dyn Fn(Value),
+) -> Result<(), Response> {
     let pair = plan.plan["pair"].as_str().unwrap_or_default().to_owned();
     let pressed = plan.plan["pressed_at"].as_i64().unwrap_or(now);
     not_beside_a_stranger(account, ledger, venue, plan, now)?;
@@ -3996,7 +4495,49 @@ fn advance_steps(
                 "押してから2分たっても終わらなかったので止めました。これ以上は送りません。建玉と注文を確かめてください",
             )
         };
+        // The stop put again after a refused close: the order that was taken off may still rest at the broker (its cancel was answered as
+        // done, and the list has not caught up, or the answer was wrong). A second stop on the position is then one too many, so it is
+        // not sent while one rests: the broker is read again at each look, until the plan's own two minutes are over.
+        // The same for the stop that follows a close done in part: the stop of what is left of the position goes on only when the stop
+        // that was taken off for the close is gone (it may rest still: its cancel was answered as done). Waited for, at one more read
+        // of the broker at each look, until the plan's two minutes are over.
+        let after_a_close_done = step["when"] == "AFTER"
+            && plan
+                .steps
+                .iter()
+                .any(|s| s["n"] == step["of"] && s["state"] == "FILLED");
+        if state == "PLANNED"
+            && (plan.plan["at_send"]["why"] == CLOSE_REFUSED || after_a_close_done)
+            && matches!(step["kind"].as_str(), Some("STOP" | "LIMIT" | "OCO"))
+            && step["sent_at"].is_null()
+            && let Some(rests) = guard_rests_at_broker(venue, account, &step, &own_guards(plan))
+            && rests
+        {
+            if late {
+                return stop_guard_remains(ledger, plan, now, after_a_close_done);
+            }
+            return Ok(());
+        }
         if late && state == "PLANNED" {
+            // A stop that waited for its fills to be confirmed for the two minutes and was not: it says what was read, and that no
+            // stop was put.
+            if step["reason"] == "FILLS_UNCONFIRMED" && step["when"] == "AFTER" {
+                let left = positions(venue, account).ok().and_then(|held| {
+                    held.into_iter()
+                        .find(|p| step["position"] == p.id.as_str())
+                        .map(|p| p.size)
+                });
+                let planned = dec(&step["size"]).unwrap_or(Decimal::ZERO);
+                let rests = guard_rests_at_broker(venue, account, &step, &own_guards(plan));
+                return stop_after_size(ledger, plan, now, n, planned, left, rests);
+            }
+            if step["reason"] == "FILLS_UNCONFIRMED"
+                && let Some(of) = plan.steps.iter().find(|s| s["n"] == step["of"]).cloned()
+            {
+                let (opened, _) = opened_in(&of["fills"], &of);
+                let total = dec(&of["filled"]).or_else(|| dec(&of["size"]));
+                return stop_unconfirmed(ledger, plan, now, &opened, total);
+            }
             return timed_out(ledger, plan);
         }
         if state != "PLANNED" {
@@ -4125,12 +4666,22 @@ fn advance_steps(
                 None => {
                     if matches!(state.as_str(), "SENT" | "UNKNOWN") && now - since > UNKNOWN_FOR_MS
                     {
+                        // The stop put on a position of the person's own (after its new order filled, or for what a close left):
+                        // its result is not known, so the position may have none.
+                        let protect = plan.plan["auto"].is_null()
+                            && matches!(step["kind"].as_str(), Some("STOP" | "LIMIT" | "OCO"))
+                            && step["position_effect"] == "CLOSE"
+                            && matches!(step["when"].as_str(), Some("AFTER_FILL" | "AFTER"));
                         return stop(
                             ledger,
                             plan,
                             now,
                             "ORDER_UNKNOWN",
-                            "送った注文の結果が分かりません。送り直しはしません。証券会社の画面で注文と建玉を確かめてください",
+                            if protect {
+                                "送った注文の結果が分かりません。送り直しはしません。証券会社の画面で注文と建玉を確かめてください。建玉に損切りが付いていないかもしれません。"
+                            } else {
+                                "送った注文の結果が分かりません。送り直しはしません。証券会社の画面で注文と建玉を確かめてください"
+                            },
                         );
                     }
                     if late {
@@ -4154,7 +4705,7 @@ fn advance_steps(
                 now,
                 json!({"state": "SENT", "sent_at": now}),
             )?;
-            return advance(account, ledger, venue, plan, now, log);
+            return advance_plan(account, ledger, venue, plan, now, log);
         }
         // Not sent yet. What it waits for:
         let mut changed = json!({});
@@ -4170,18 +4721,46 @@ fn advance_steps(
             }
             if step["when"] == "AFTER_FILL" {
                 if of["state"] != "FILLED" {
+                    // A new order that was cancelled or expired after part of it was filled: a position exists and no stop goes on it
+                    // (the stop is not put for the part, and never for the order's whole quantity). Nothing filled: as it was.
+                    if part_filled_open(&of) {
+                        return stop_part_filled_open(ledger, plan, now, &of);
+                    }
                     set(ledger, plan, n, now, json!({"state": "SKIPPED"}))?;
                     continue;
                 }
                 // The position the fill opened, and the prices from the fill's own.
-                let Some((opened, whole)) = opened_by(venue, account, &of) else {
+                // While the fills are waited for to be confirmed, the list of fills (which costs the broker many reads) is read once in
+                // [`FILLS_EVERY_MS`]; the looks between read only the list of positions (below), and what the last read of the fills
+                // left on the order's step.
+                let read_key = format!("{}/{n}", plan.id());
+                let recently = step["reason"] == "FILLS_UNCONFIRMED"
+                    && lock(&FILLS_READ_AT)
+                        .get(&read_key)
+                        .is_some_and(|at| now - at < FILLS_EVERY_MS);
+                let found = if recently {
+                    Some(opened_in(&of["fills"], &of)).filter(|o| !o.0.is_empty())
+                } else {
+                    {
+                        let mut read = lock(&FILLS_READ_AT);
+                        read.retain(|_, at| now - *at < 10 * PLAN_MOST_MS);
+                        read.insert(read_key.clone(), now);
+                    }
+                    opened_by(venue, account, &of)
+                };
+                let Some((opened, _)) = found else {
+                    // Nothing of the fills is read yet: the step says it waits to be confirmed (the plan is stopped at the two minutes).
+                    if step["reason"] != "FILLS_UNCONFIRMED" {
+                        set(
+                            ledger,
+                            plan,
+                            n,
+                            now,
+                            json!({"state": "PLANNED", "reason": "FILLS_UNCONFIRMED"}),
+                        )?;
+                    }
                     return Ok(());
                 };
-                // Fills that do not add up to what the order filled (the list of fills may be behind) are waited for a while, and
-                // then gone on with as they are read.
-                if !whole && now - pressed < FILLS_WAIT_MS {
-                    return Ok(());
-                }
                 let Some(first) = opened.first() else {
                     return Ok(());
                 };
@@ -4189,18 +4768,25 @@ fn advance_steps(
                 let Some(price) = dec(&of["avg_price"]).or(first.price) else {
                     return Ok(());
                 };
-                // The order opened more than one position, or not all of what it filled is read: the stop goes on the first one,
-                // for that one's quantity (a stop for more than the position holds is refused), and the plan says it stops there
-                // ([`partial_stop`]). What is read is written on the order's step (the field its record has), so that the hold of
-                // an AI's new orders sees every position.
-                if opened.len() > 1 || !whole {
-                    // Only when more than one position is read is the stop for the first one's quantity. One position that is read,
-                    // with the fills not adding up (the list may be behind, the whole being in that one): the whole quantity, as before.
-                    if opened.len() > 1
-                        && let Some(size) = first.size
-                    {
-                        changed["size"] = json!(text(size));
-                    }
+                // The stop goes on only where the quantity it guards is confirmed: all of what the order filled is in one position (the
+                // fills say it, or the broker's list of positions does). The order's own quantity is never changed to fit what is
+                // read, and nothing is put on part of the fills.
+                let total = dec(&of["filled"]).or_else(|| dec(&of["size"]));
+                let sure = opened.len() == 1
+                    && total.is_some()
+                    && first.size == total
+                    && dec(&step["size"]).is_none_or(|size| Some(size) == total);
+                let confirmed = sure
+                    || opened.len() == 1
+                        && total.is_some()
+                        && dec(&step["size"]).is_none_or(|size| Some(size) == total)
+                        && positions(venue, account).ok().is_some_and(|list| {
+                            list.iter()
+                                .any(|p| p.id == first.position && Some(p.size) == total)
+                        });
+                if !sure {
+                    // What is read of the fills is written on the order's step (the field its record has), so that the hold of an AI's new
+                    // orders sees every position.
                     let read: Vec<Value> = opened.iter().flat_map(|o| o.fills.clone()).collect();
                     if of["fills"].as_array() != Some(&read) {
                         set(
@@ -4211,6 +4797,35 @@ fn advance_steps(
                             json!({"fills": read}),
                         )?;
                     }
+                }
+                if opened.len() > 1 {
+                    // Split over more than one position: no stop goes on any of them (one for the first one's quantity would leave the
+                    // rest bare while the screen says it is guarded). The plan stops and says which are bare ([`partial_stop`]).
+                    set(
+                        ledger,
+                        plan,
+                        n,
+                        now,
+                        json!({"state": "SKIPPED", "reason": "SPLIT_FILLS_NO_STOP"}),
+                    )?;
+                    continue;
+                }
+                if !confirmed {
+                    // Not confirmed yet (the list of fills may be behind): read again until the plan's two minutes are over. What is
+                    // shown meanwhile is the step's reason.
+                    if now - pressed < PLAN_MOST_MS {
+                        if step["reason"] != "FILLS_UNCONFIRMED" {
+                            set(
+                                ledger,
+                                plan,
+                                n,
+                                now,
+                                json!({"state": "PLANNED", "reason": "FILLS_UNCONFIRMED"}),
+                            )?;
+                        }
+                        return Ok(());
+                    }
+                    return stop_unconfirmed(ledger, plan, now, &opened, total);
                 }
                 let pip = pip_of(&pair);
                 let long = of["side"] == "BUY";
@@ -4237,7 +4852,48 @@ fn advance_steps(
                     set(ledger, plan, n, now, json!({"state": "SKIPPED"}))?;
                     continue;
                 }
-                changed["size"] = json!(text(left));
+                // The stop goes on what the plan said it would (the size the person was shown, or the rules' own). A position that holds
+                // another quantity now (the close was filled in part, or not at all, or the position changed in between) gets no
+                // stop of another size: never cut down, never grown.
+                if let Some(planned) = dec(&step["size"])
+                    && planned != left
+                {
+                    let closed_nothing = of["state"] != "FILLED"
+                        && dec(&of["filled"]).is_none_or(|filled| filled.is_zero());
+                    if closed_nothing {
+                        // The close did not go through: the stop that was taken off is put back as it was, at its own size, after the
+                        // broker is read ([`put_back`]), not at a size made up here.
+                        set(
+                            ledger,
+                            plan,
+                            n,
+                            now,
+                            json!({"state": "SKIPPED", "reason": "CLOSE_NOT_DONE"}),
+                        )?;
+                        continue;
+                    }
+                    // The list of positions may be behind: it still says what the position was before the close (the rest the
+                    // person was shown plus what the close filled). That is waited for, as the fills of a new order are, until the
+                    // plan's two minutes are over (the step says it waits, and nothing is sent).
+                    let before_the_close = dec(&of["filled"]).map(|filled| planned + filled);
+                    if of["state"] == "FILLED"
+                        && before_the_close == Some(left)
+                        && now - pressed < PLAN_MOST_MS
+                    {
+                        if step["reason"] != "FILLS_UNCONFIRMED" {
+                            set(
+                                ledger,
+                                plan,
+                                n,
+                                now,
+                                json!({"state": "PLANNED", "reason": "FILLS_UNCONFIRMED"}),
+                            )?;
+                        }
+                        return Ok(());
+                    }
+                    let rests = guard_rests_at_broker(venue, account, &step, &own_guards(plan));
+                    return stop_after_size(ledger, plan, now, n, planned, Some(left), rests);
+                }
             }
         }
         if step["retry_at"].as_i64().is_some_and(|at| now < at) {
@@ -4299,6 +4955,8 @@ fn advance_steps(
             params["client_id"] = step["cancel"].clone();
             // Asking twice to cancel does no harm, so a call that was not handed over is made
             // again; what became of the order is read from its record on the next look.
+            // Before the call: the result line may not be written (see [`CANCEL_HANDED`]).
+            lock(&CANCEL_HANDED).insert(cancel_key(&ledger.dir, &step["cancel"]));
             let reason = match handed(venue, "orders.cancel", &params) {
                 Called::Ok(answer) => match cancelled_by(&answer, &step["cancel"]) {
                     // The answer is the record of the order, cancelled: it is gone, without waiting for the list
@@ -4355,7 +5013,7 @@ fn advance_steps(
                 now,
                 json!({"state": "SENT", "sent_at": since, "reason": reason}),
             )?;
-            return advance(account, ledger, venue, plan, now, log);
+            return advance_plan(account, ledger, venue, plan, now, log);
         }
         let first = !sent_before(plan);
         changed["state"] = json!("SENT");
@@ -4376,8 +5034,14 @@ fn advance_steps(
         match handed(venue, "orders.place", &order) {
             Called::Ok(record) => {
                 let mut changed = of_record(&record);
-                if guard && changed["state"] == "REJECTED" {
-                    // A record of a refusal has no class of it: not sent again.
+                if guard
+                    && matches!(
+                        changed["state"].as_str(),
+                        Some("REJECTED" | "CANCELLED" | "EXPIRED")
+                    )
+                {
+                    // A record of a refusal has no class of it: not sent again. One that says the order was cancelled or expired
+                    // as it was placed is the same: the position has no stop.
                     set(ledger, plan, n, now, changed)?;
                     let said = not_attached(venue, account, plan, n, &step);
                     return stop(ledger, plan, now, "PROTECT_NOT_ATTACHED", said);
@@ -4453,6 +5117,391 @@ fn advance_steps(
         }
     }
     Ok(())
+}
+
+/// `at_send.why` of a plan made to put the stop (and take-profit) again that a close that was refused had taken off.
+const CLOSE_REFUSED: &str = "CLOSE_REFUSED";
+
+/// The plans of `plans` made to put again what `plan`'s refused close had taken off (at most one is ever made).
+fn put_back_of<'a>(plans: &'a [PlanState], plan: &PlanState) -> Vec<&'a PlanState> {
+    plans
+        .iter()
+        .filter(|p| {
+            p.plan["at_send"]["why"] == CLOSE_REFUSED
+                && p.plan["at_send"]["plan"] == plan.plan["plan_id"]
+        })
+        .collect()
+}
+
+/// A close that the broker answered as not done (refused, cancelled, expired: by its answer or its record, never a close
+/// whose result is not known) when the stop and take-profit of the position were taken off for it: they are put again,
+/// once, as a plan of their own (`at_send.why` = [`CLOSE_REFUSED`], `at_send.plan` = this plan), at the values the ledger has
+/// for the orders that were taken off, by the position's number (so nothing opens), on what is left of the position.
+///
+/// * A stop the rate has already passed is not put (the broker would take it at once, as the close that was refused),
+///   and a take-profit the rate has passed is left out of the order; the plan says so and the person is told.
+/// * The once is the ledger's: a plan that was made for this close is never made again, whatever restarted.
+/// * A position a stop or a take-profit already guards (put by hand, or put again while the close was not known) is left
+///   as it is. A plan with a stop put after its close (a part of the position) has its own.
+/// * A stop or take-profit whose values the ledger does not have is not put: the plan says it is not.
+fn put_back(
+    account: &BoundAccount,
+    ledger: &Ledger,
+    venue: &dyn Venue,
+    plan: &mut PlanState,
+    now: i64,
+    log: &dyn Fn(Value),
+) -> Result<(), Response> {
+    let Some(close) = plan
+        .steps
+        .iter()
+        .find(|s| {
+            s["kind"] == "MARKET"
+                && s["position_effect"] == "CLOSE"
+                && matches!(
+                    s["state"].as_str(),
+                    Some("REJECTED" | "CANCELLED" | "EXPIRED")
+                )
+        })
+        .cloned()
+    else {
+        return Ok(());
+    };
+    if plan
+        .steps
+        .iter()
+        .any(|s| s["when"] == "AFTER" && s["reason"] != "CLOSE_NOT_DONE")
+    {
+        return Ok(());
+    }
+    let Some(position) = close["position"].as_str().map(str::to_owned) else {
+        return Ok(());
+    };
+    // Past the two minutes nothing more is sent (a plan read from the ledger long after is not put back to).
+    if now - plan.plan["pressed_at"].as_i64().unwrap_or(now) > PLAN_MOST_MS {
+        return Ok(());
+    }
+    let taken: Vec<Value> = plan
+        .steps
+        .iter()
+        .filter(|s| s["kind"] == "CANCEL" && s["state"] == "CANCELLED" && s["position"] == position)
+        .map(|s| s["cancel"].clone())
+        .collect();
+    if taken.is_empty() {
+        return Ok(());
+    }
+    // The ledger says whether it was done before: a ledger that cannot be read says nothing, and nothing is put (the words of
+    // the plan say the stop was not put again).
+    let Ok(lines) = ledger.lines() else {
+        return Ok(());
+    };
+    let mut plans = fold(&lines).0;
+    plans.extend(auto::plans_beside(ledger).unwrap_or_default());
+    if !put_back_of(&plans, plan).is_empty() {
+        return Ok(());
+    }
+    let gone: Vec<Value> = plans
+        .iter()
+        .chain(std::iter::once(&*plan))
+        .flat_map(|p| &p.steps)
+        .filter(|s| s["kind"] == "CANCEL" && s["state"] == "CANCELLED")
+        .map(|s| s["cancel"].clone())
+        .collect();
+    let covered = plans.iter().flat_map(|p| &p.steps).any(|s| {
+        s["position"] == position
+            && s["position_effect"] != "OPEN"
+            && matches!(s["kind"].as_str(), Some("LIMIT" | "STOP" | "OCO"))
+            && matches!(
+                s["state"].as_str(),
+                Some("PENDING" | "PARTIALLY_FILLED" | "SENT" | "UNKNOWN")
+            )
+            && !gone.contains(&s["client_id"])
+    }) || guards(&plans, &position)
+        .iter()
+        .any(|g| !gone.contains(&g["client_id"]));
+    if covered {
+        return Ok(());
+    }
+    // The values the orders that were taken off had.
+    let (mut stop_at, mut take_at) = (None, None);
+    for id in &taken {
+        if let Some(step) = plans
+            .iter()
+            .flat_map(|p| &p.steps)
+            .find(|s| s["client_id"] == *id)
+        {
+            stop_at = stop_at.or(dec(&step["stop_price"]));
+            take_at = take_at.or(dec(&step["take_price"]));
+        }
+    }
+    if stop_at.is_none() && take_at.is_none() {
+        return Ok(());
+    }
+    let pair = plan.plan["pair"].as_str().unwrap_or_default().to_owned();
+    // Before anything is sent the broker is read: what it has decides whether the stop is put again, and for what quantity
+    // (never more than the order that was taken off had, and nothing when less of the position is left than that).
+    let quantity = match looked_at_broker(
+        account, ledger, venue, plan, &close, &position, &pair, &taken, &plans, now, log,
+    ) {
+        Ok(quantity) => quantity,
+        Err(stopped) => return stopped,
+    };
+    let long = close["side"] == "SELL";
+    let quote = venue.quote(&pair);
+    let past = |price: Decimal, is_stop: bool| {
+        quote.is_some_and(|q| match (long, is_stop) {
+            (true, true) => price >= q.bid,
+            (true, false) => price <= q.bid,
+            (false, true) => price <= q.ask,
+            (false, false) => price >= q.ask,
+        })
+    };
+    let not_put = |what: &str, price: Decimal| {
+        format!(
+            "決済が断られました。外した{what}の値 {} は、QuantsDig が最後に受け取ったレート（古いことがあります）が越えていたので、置くとすぐ約定することがあります。建玉を確かめて、決済し直すか、証券会社の画面で対処してください",
+            text(price)
+        )
+    };
+    if let Some(price) = stop_at
+        && past(price, true)
+    {
+        log(json!({"event": "fx_close_refused_stop_past", "pair": pair}));
+        return stop(
+            ledger,
+            plan,
+            now,
+            "CLOSE_REFUSED_STOP_PAST",
+            &not_put("損切り", price),
+        );
+    }
+    let take = take_at.filter(|price| !past(*price, false));
+    if stop_at.is_none()
+        && take.is_none()
+        && let Some(price) = take_at
+    {
+        return stop(
+            ledger,
+            plan,
+            now,
+            "CLOSE_REFUSED_TAKE_PAST",
+            &not_put("利確", price),
+        );
+    }
+    let plan_id = new_plan_id(now);
+    let mut step = guard_step(
+        1,
+        opposite(close["side"].as_str().unwrap_or_default()),
+        quantity,
+        stop_at.map(|p| json!({"price": text(p)})),
+        take.map(|p| json!({"price": text(p)})),
+    );
+    step["position"] = json!(position);
+    step["when"] = json!("NOW");
+    step["client_id"] = json!(client_id(ledger.head, &plan_id, 1, 0));
+    step["text"] = json!(guard_text(&step));
+    let mut at_send = json!({"why": CLOSE_REFUSED, "plan": plan.plan["plan_id"]});
+    if take_at.is_some() && take.is_none() {
+        at_send["take_dropped"] = json!(take_at.map(text));
+    }
+    let mut line = json!({
+        "kind": "plan", "plan_id": plan_id, "account": account.account_id,
+        "pair": pair, "action": "protect", "pressed_at": now, "confirmed_at": now,
+        "steps": [step],
+        "auto": Value::Null,
+        "at_send": at_send,
+    });
+    if plan.plan["auto"].is_object() {
+        let mut auto = plan.plan["auto"].clone();
+        auto["role"] = json!("protect");
+        line["auto"] = auto;
+    }
+    plan_line(ledger, now, &line)?;
+    log(
+        json!({"event": "fx_close_refused_stop_again", "pair": pair, "auto": plan.plan["auto"].is_object()}),
+    );
+    line["at"] = json!(now);
+    let mut again = PlanState {
+        steps: line["steps"].as_array().cloned().unwrap_or_default(),
+        plan: line,
+        stopped: None,
+    };
+    advance(account, ledger, venue, &mut again, now, log)
+}
+
+/// The quantity of the orders that a refused close took off (the ledger's, of the stop and the take-profit: the same for both),
+/// `None` when the ledger does not have one or they differ.
+fn taken_size(plans: &[PlanState], taken: &[Value]) -> Option<Decimal> {
+    let mut sizes = taken.iter().filter_map(|id| {
+        plans
+            .iter()
+            .flat_map(|p| &p.steps)
+            .find(|s| s["client_id"] == *id)
+            .map(|s| dec(&s["size"]))
+    });
+    let first = sizes.next()??;
+    (first > Decimal::ZERO && sizes.all(|size| size == Some(first))).then_some(first)
+}
+
+/// The words of a stop that is not put again because a part of the position was closed: `rests` when the stop taken off still rests at
+/// the broker (it is for more than what is left, so the position is not bare but a close by that stop would be too much).
+fn part_closed_words(left: Decimal, asked: Decimal, rests: bool) -> String {
+    let what = format!(
+        "取引先の建玉の数量（{}）が、外した損切り・利確の数量（{}）より少なく、一部だけ決済された見込みなので、付け直していません（注文の数量は変えません）。",
+        text(left),
+        text(asked)
+    );
+    if rests {
+        format!(
+            "{what}取引先に、前の損切り・利確が残っている見込みです（取り消したと答えたのに消えていないか、読めませんでした）。その数量は建玉の残りより大きいままなので、取引先の画面で建玉と注文を確かめ、残りの数量に合わせて付け直してください。"
+        )
+    } else {
+        format!(
+            "{what}この建玉に損切りは付いていない見込みです。取引先の画面で建玉を確かめ、損切りを付けるなら数量を決めて付けてください。"
+        )
+    }
+}
+
+/// What is read of the broker before the stop taken off for a refused close is put again, and what comes of it: `Ok(quantity)` to
+/// put it again (the quantity the orders taken off had: more is left of the position, it is not put for more; less is left, or
+/// a part of it was closed, nothing is put), or the plan stopped with what is known said (`Err`, the stop written).
+/// The broker's answer is not taken as all: the position must be there, on the side the close was for, the fills must not show a
+/// close of it, and no order that may be a stop of it may rest there that the ledger does not know.
+#[allow(clippy::too_many_arguments)]
+fn looked_at_broker(
+    account: &BoundAccount,
+    ledger: &Ledger,
+    venue: &dyn Venue,
+    plan: &mut PlanState,
+    close: &Value,
+    position: &str,
+    pair: &str,
+    taken: &[Value],
+    plans: &[PlanState],
+    now: i64,
+    log: &dyn Fn(Value),
+) -> Result<Decimal, Result<(), Response>> {
+    let pressed = plan.plan["pressed_at"].as_i64().unwrap_or(now);
+    let mut halt = |code: &'static str, message: String, values: Value| {
+        log(json!({"event": "fx_close_refused_not_put_again", "pair": pair, "code": code}));
+        Err(stop_as(
+            ledger,
+            plan,
+            now,
+            code,
+            &format!("決済が断られました。{message}"),
+            json!({"words_code": code, "words_values": values}),
+            false,
+        ))
+    };
+    let Some(asked) = taken_size(plans, taken) else {
+        return halt(
+            "CLOSE_REFUSED_SIZE_UNKNOWN",
+            "外した損切り・利確の数量が記録から分からないので、付け直していません。この建玉に損切りが付いているか分かりません。取引先の画面で確かめてください。".to_owned(),
+            json!({}),
+        );
+    };
+    let held = match positions(venue, account) {
+        Ok(held) => held,
+        Err(_) => {
+            return halt(
+                "CLOSE_REFUSED_POSITION_UNREAD",
+                "建玉を読めなかったので、外した損切り・利確は付け直していません。この建玉に損切りが付いているか分かりません。取引先の画面で確かめてください。".to_owned(),
+                json!({}),
+            );
+        }
+    };
+    let Some(here) = held.into_iter().find(|p| p.id == position) else {
+        return halt(
+            "CLOSE_REFUSED_POSITION_GONE",
+            "取引先にその建玉がありません。決済が済んでいる見込みなので、外した損切り・利確は付け直していません。取引先の画面で建玉と約定を確かめてください。".to_owned(),
+            json!({}),
+        );
+    };
+    if here.side != opposite(close["side"].as_str().unwrap_or_default()) || here.pair != pair {
+        return halt(
+            "CLOSE_REFUSED_POSITION_DIFFERS",
+            "取引先のその建玉は、決済しようとした建玉と向きか通貨ペアが合いません。付け直していません。この建玉に損切りが付いているか分かりません。取引先の画面で確かめてください。".to_owned(),
+            json!({}),
+        );
+    }
+    // What a close of it the broker has filled since the press (the list is the latest of the pair): the list of positions may be
+    // late, or the answer that the close was refused wrong.
+    let closed = match venue.call("fills.list", &params_of(account)) {
+        Called::Ok(answer) => answer["fills"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|f| {
+                f["position_id"] == position
+                    && f["position_effect"] == "CLOSE"
+                    && ms_of(&f["at"]).as_i64().is_none_or(|at| at >= pressed)
+            })
+            .filter_map(|f| dec(&f["quantity"]))
+            .sum::<Decimal>(),
+        _ => Decimal::ZERO,
+    };
+    // The stop that was taken off may still rest (its cancel was answered as done): then the position is not bare, and the words say
+    // that the order that rests is for more than what is left.
+    let old_rests = || {
+        guard_rests_at_broker(
+            venue,
+            account,
+            &json!({"position": position}),
+            &BTreeSet::new(),
+        ) == Some(true)
+    };
+    if closed > Decimal::ZERO || dec(&close["filled"]).is_some_and(|f| f > Decimal::ZERO) {
+        let (code, message) = if here.size >= asked {
+            (
+                "CLOSE_REFUSED_CLOSED_SEEN",
+                "取引先に、この建玉の決済の約定があります。建玉の読みと食い違うので、外した損切り・利確は付け直していません。決済が済んでいる見込みですが、建玉が残っているなら損切りは付いていません。取引先の画面で建玉と約定を確かめてください。".to_owned(),
+            )
+        } else {
+            (
+                "CLOSE_REFUSED_PART_CLOSED",
+                part_closed_words(here.size, asked, old_rests()),
+            )
+        };
+        return halt(
+            code,
+            message,
+            json!({"size": text(here.size), "asked": text(asked)}),
+        );
+    }
+    if here.size < asked {
+        return halt(
+            "CLOSE_REFUSED_PART_CLOSED",
+            part_closed_words(here.size, asked, old_rests()),
+            json!({"size": text(here.size), "asked": text(asked)}),
+        );
+    }
+    let mut known = ids_of(plans);
+    known.extend(
+        auto::plans_beside(ledger)
+            .map(|p| ids_of(&p))
+            .unwrap_or_default(),
+    );
+    match strangers_of(venue, account, &here, &known) {
+        None => {
+            return halt(
+                "CLOSE_REFUSED_ORDERS_UNREAD",
+                "取引先の注文を読めなかったので、外した損切り・利確は付け直していません。この建玉に損切りが付いているか分かりません。取引先の画面で確かめてください。".to_owned(),
+                json!({}),
+            );
+        }
+        Some(found) if found != Strangers::default() => {
+            let count = found.of_position + found.maybe;
+            return halt(
+                "CLOSE_REFUSED_GUARD_AT_BROKER",
+                format!(
+                    "取引先に、この建玉の損切り・利確かもしれない注文が{count}件あります（QuantsDig の記録にはありません）。付け直していません。損切りは付いているかもしれません。取引先の画面で確かめてください。"
+                ),
+                json!({"count": count}),
+            );
+        }
+        Some(_) => {}
+    }
+    Ok(asked)
 }
 
 /// Whether a new limit (IFD・IFDOCO) sent a moment ago is still to be looked at.
@@ -4566,10 +5615,6 @@ struct Opened {
     fills: Vec<Value>,
 }
 
-/// How long a new order's fills are waited for when they do not add up to what the order filled (the list of fills may be behind): the
-/// stop goes on what is read after that.
-const FILLS_WAIT_MS: i64 = 10_000;
-
 /// The positions that the fills of `step`'s order opened (each fill once, the fills of one position together, in the order the fills
 /// came), and whether they add up to what the order filled. They add up when the quantities are all known and their sum is what the
 /// order filled; with a quantity missing (or nothing said of what the order filled) they do when they are of one position.
@@ -4623,10 +5668,28 @@ fn opened_by(
     if !own.0.is_empty() && own.1 {
         return Some(own);
     }
-    let listed = match venue.call("fills.list", &params_of(account)) {
-        Called::Ok(answer) => Some(opened_in(&answer["fills"], step)),
-        _ => None,
-    };
+    // The provider's fills, a page at a time, and no more than it takes: the one that was just made is on the first page of a provider
+    // that lists the latest first, and a page after it is asked for only when what is read does not add up to what the order filled.
+    let mut all: Vec<Value> = Vec::new();
+    let mut cursor: Option<String> = None;
+    let mut listed = None;
+    for _ in 0..behind::FILLS_PAGES {
+        let mut params = params_of(account);
+        if let Some(next) = &cursor {
+            params["cursor"] = json!(next);
+        }
+        let Called::Ok(answer) = venue.call("fills.list", &params) else {
+            break;
+        };
+        all.extend(answer["fills"].as_array().cloned().unwrap_or_default());
+        let read = opened_in(&Value::Array(all.clone()), step);
+        let done = !read.0.is_empty() && read.1;
+        listed = Some(read);
+        match answer["next_cursor"].as_str() {
+            Some(next) if !done => cursor = Some(next.to_owned()),
+            _ => break,
+        }
+    }
     let shown =
         |found: &(Vec<Opened>, bool)| found.0.iter().filter_map(|o| o.size).sum::<Decimal>();
     match (own, listed) {
@@ -5009,6 +6072,65 @@ pub(crate) fn plan_line(ledger: &Ledger, now: i64, line: &Value) -> Result<(), R
     }
 }
 
+/// Whether `plan` (a hand-made one) is one of which nothing was ever sent as the ledger has it, whose line was not written by this
+/// process: a Service that started again found it so. A plan written by this process, or with a line of the ledger cut off
+/// (the `SENT` line may be what is gone: [`advance`] looks for the order then), or given up in memory, is not.
+fn unstarted_after_restart(ledger: &Ledger, plan: &PlanState) -> bool {
+    plan.plan["auto"].is_null() && found_unstarted(ledger, plan)
+}
+
+/// [`unstarted_after_restart`] for a plan of either kind: one that no line says was sent and this process did not write.
+fn found_unstarted(ledger: &Ledger, plan: &PlanState) -> bool {
+    plan.stopped.is_none()
+        && !plan.steps.is_empty()
+        && !sent_before(plan)
+        && plan
+            .steps
+            .iter()
+            .all(|s| s["state"].as_str().unwrap_or("PLANNED") == "PLANNED")
+        && !ledger.is_fresh(plan.id())
+        && !ledger.has_cut()
+        && !lock(&NOT_SENT).contains(&not_sent_key(ledger, plan))
+}
+
+/// The stop of [`unstarted_after_restart`]: nothing is sent, and what is not known is said (an order may have been handed over
+/// before the Service was stopped and not written; the look of the ledger found no line that says so).
+fn stop_after_restart(ledger: &Ledger, plan: &mut PlanState, now: i64) -> Result<(), Response> {
+    let unsent: Vec<u64> = plan
+        .steps
+        .iter()
+        .filter(|s| !settled(s))
+        .filter_map(|s| s["n"].as_u64())
+        .collect();
+    for n in unsent {
+        set(
+            ledger,
+            plan,
+            n,
+            now,
+            json!({"state": "SKIPPED", "reason": "NOT_SENT_RESTARTED"}),
+        )?;
+    }
+    let protect = plan.plan["action"] == "protect" || plan.plan["at_send"]["why"] == CLOSE_REFUSED;
+    let message = format!(
+        "押した後に QuantsDig が起動し直されたので、この注文はここから送りません。起動し直す前に取引先へ渡したかもしれないので、何も渡していないとは言い切れません。取引先の画面で注文と建玉を確かめてください。{}",
+        if protect {
+            "建玉に損切りが付いていないかもしれません。"
+        } else {
+            ""
+        }
+    );
+    stop_as(
+        ledger,
+        plan,
+        now,
+        "PLAN_RESTARTED",
+        &message,
+        json!({"words_code": "PLAN_RESTARTED", "words_values": {"protect": protect}}),
+        false,
+    )
+}
+
 /// Takes the next steps of every plan of the account that is not through, reads again the
 /// orders that rest, and notes the fills not noted yet. Whether a plan is still running.
 pub(crate) fn tick(
@@ -5023,7 +6145,14 @@ pub(crate) fn tick(
     let (mut plans, _) = fold(&ledger.lines()?);
     let mut running = false;
     for plan in plans.iter_mut().filter(|p| p.state() == "RUNNING") {
-        advance(account, &ledger, venue, plan, now, log)?;
+        // A plan of the person's own that no line of the ledger says was sent, found by a look of a Service that did not write it
+        // (started again since): not begun here. Its press was answered long ago, in the words of a Service that is gone, and
+        // the answer may have been "not sent" (R70 before this).
+        if unstarted_after_restart(&ledger, plan) {
+            stop_after_restart(&ledger, plan, now)?;
+        } else {
+            advance(account, &ledger, venue, plan, now, log)?;
+        }
         running |= plan.state() == "RUNNING";
         // Stopped here, with nobody pressing: the person may not be at the screen, and what
         // the plan left (a position without its stop) is theirs to see to ([`look`] tells them).
@@ -5104,21 +6233,77 @@ fn reread(
     Ok(())
 }
 
-/// Notes the provider's fills the ledger does not have (those made outside QRP too). One
-/// call of `fills.list`, which a provider may answer slowly (one request a pair), so only the
-/// list of orders asks for it. The caller holds the work.
-fn import_fills(
-    account: &BoundAccount,
-    ledger: &Ledger,
-    venue: &dyn Venue,
-    now: i64,
-) -> Result<(), Response> {
-    let Called::Ok(answer) = venue.call("fills.list", &params_of(account)) else {
-        return Ok(());
-    };
+/// What the provider's fills were read as: all of them, cut off (a page the provider marks as possibly cut off, more than it lists of
+/// a pair, or a cursor left after the most pages), or not read (a call that failed). A cut off or unread list is not "no fills".
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum FillsRead {
+    All,
+    CutOff,
+    NotRead,
+}
+
+impl FillsRead {
+    /// What the answer of [`orders`] says (`fills_unread`): nothing when all were read.
+    fn said(self) -> Value {
+        match self {
+            FillsRead::All => Value::Null,
+            FillsRead::CutOff => json!("CUT_OFF"),
+            FillsRead::NotRead => json!("NOT_READ"),
+        }
+    }
+}
+
+/// The provider's fills, all the pages it has (up to [`behind::FILLS_PAGES`]), and how far they were read. Called with no lock held:
+/// a provider may answer slowly (one request a pair), and a page read is not to keep the worker waiting.
+fn read_fills(account: &BoundAccount, venue: &dyn Venue) -> (Vec<Value>, FillsRead) {
+    let mut rows: Vec<Value> = Vec::new();
+    let mut cursor: Option<String> = None;
+    let mut cut = false;
+    for page in 1..=behind::FILLS_PAGES {
+        let mut params = params_of(account);
+        if let Some(next) = &cursor {
+            params["cursor"] = json!(next);
+        }
+        let Called::Ok(answer) = venue.call("fills.list", &params) else {
+            // What was read before the failure is kept, and said not to be all.
+            return (rows, FillsRead::NotRead);
+        };
+        rows.extend(answer["fills"].as_array().into_iter().flatten().cloned());
+        cut |= answer["x-possibly_truncated"] == true;
+        match answer["next_cursor"].as_str() {
+            Some(next) if page < behind::FILLS_PAGES => cursor = Some(next.to_owned()),
+            Some(_) => cut = true,
+            None => break,
+        }
+    }
+    let mut per_pair: BTreeMap<&str, usize> = BTreeMap::new();
+    for row in &rows {
+        cut |= row["x-possibly_truncated"] == true;
+        *per_pair
+            .entry(row["instrument"]["symbol"].as_str().unwrap_or_default())
+            .or_default() += 1;
+    }
+    cut |= per_pair.values().any(|n| *n >= behind::FILLS_PER_PAIR);
+    (
+        rows,
+        if cut {
+            FillsRead::CutOff
+        } else {
+            FillsRead::All
+        },
+    )
+}
+
+/// Notes the provider's fills the ledger does not have (those made outside QRP too), as read by [`read_fills`]: a fill is noted once
+/// though a reading has it twice. Only the list of orders asks for them. The caller holds the work.
+fn import_fills(ledger: &Ledger, rows: &[Value], now: i64) -> Result<(), Response> {
     let (plans, fills) = fold(&ledger.lines()?);
-    for fill in answer["fills"].as_array().into_iter().flatten() {
-        if fill["fill_id"].is_null() || fills.iter().any(|f| f["fill_id"] == fill["fill_id"]) {
+    let mut noted: BTreeSet<String> = BTreeSet::new();
+    for fill in rows {
+        if fill["fill_id"].is_null()
+            || fills.iter().any(|f| f["fill_id"] == fill["fill_id"])
+            || !noted.insert(fill["fill_id"].to_string())
+        {
             continue;
         }
         let ours = plans.iter().find(|p| {
@@ -5215,10 +6400,12 @@ pub(crate) fn orders(
     now: i64,
 ) -> Answer {
     let ledger = Ledger::new(data_root, &account.account_id);
+    // The fills are read before the work is taken (a read of pages may be slow, and what the worker does is not to wait for it).
+    let (read, fills_read) = read_fills(account, venue);
     {
         let _work = lock(&WORK);
         reread(account, &ledger, venue, now)?;
-        import_fills(account, &ledger, venue, now)?;
+        import_fills(&ledger, &read, now)?;
     }
     let in_days = |line: &Value| {
         line["at"].as_i64().is_some_and(|at| match day {
@@ -5240,33 +6427,56 @@ pub(crate) fn orders(
         .flat_map(|p| &p.steps)
         .map(|s| &s["client_id"])
         .collect();
-    let mut params = params_of(account);
-    params["day"] = json!(day.map_or_else(|| day_in_japan(now), str::to_owned));
-    let outside: Vec<Value> = match venue.call("orders.list", &params) {
-        Called::Ok(answer) => answer["orders"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|o| !ours.contains(&&o["client_id"]))
-            .map(|o| {
-                let strategy = by_signal(&o["client_id"]);
-                json!({
-                    "origin": if strategy.is_some() { "auto" } else { "outside" },
-                    "strategy": strategy,
-                    "client_id": o["client_id"], "broker_order_id": o["broker_order_id"],
-                    "pair": o["instrument"]["symbol"], "kind": o["order_type"]["kind"],
-                    "side": o["side"], "size": o["quantity"], "state": o["state"],
-                    "updated_at": o["updated_at"],
-                })
-            })
-            .collect(),
-        _ => Vec::new(),
+    // The provider's list of orders, of the days the answer covers: the day asked for, or (none asked) today and yesterday in Japan, so
+    // that an order of 23:50 is still listed after midnight (the plans and fills of the answer are of the last 24 hours). Whether it was
+    // read is said (`outside_unread`), for an empty list is not a list that was not read.
+    let days: Vec<String> = match day {
+        Some(day) => vec![day.to_owned()],
+        None => vec![day_in_japan(now), day_in_japan(now - LATELY_MS)],
     };
+    let mut outside_unread = Value::Null;
+    let mut rows: Vec<Value> = Vec::new();
+    for day in &days {
+        let mut params = params_of(account);
+        params["day"] = json!(day);
+        match venue.call("orders.list", &params) {
+            Called::Ok(answer) if answer["orders"].is_array() => {
+                for order in answer["orders"].as_array().into_iter().flatten() {
+                    // The same order in the lists of two days is one: by its `client_id`, and (an order made at the broker's own screen
+                    // has none) by its `broker_order_id`. One that has neither is never taken for another.
+                    let same = |seen: &Value| {
+                        let by = |key: &str| !order[key].is_null() && seen[key] == order[key];
+                        by("client_id") || (order["client_id"].is_null() && by("broker_order_id"))
+                    };
+                    if !rows.iter().any(same) {
+                        rows.push(order.clone());
+                    }
+                }
+            }
+            _ => outside_unread = json!("NOT_READ"),
+        }
+    }
+    let outside: Vec<Value> = rows
+        .iter()
+        .filter(|o| o["client_id"].is_null() || !ours.contains(&&o["client_id"]))
+        .map(|o| {
+            let strategy = by_signal(&o["client_id"]);
+            json!({
+                "origin": if strategy.is_some() { "auto" } else { "outside" },
+                "strategy": strategy,
+                "client_id": o["client_id"], "broker_order_id": o["broker_order_id"],
+                "pair": o["instrument"]["symbol"], "kind": o["order_type"]["kind"],
+                "side": o["side"], "size": o["quantity"], "state": o["state"],
+                "updated_at": o["updated_at"],
+            })
+        })
+        .collect();
     Ok(Response::json(
         200,
         &json!({
             "plans": plans_told(&ledger, &plans, day, now),
             "outside": outside,
+            "outside_unread": outside_unread,
             "fills": fills
                 .into_iter()
                 .filter(in_days)
@@ -5284,9 +6494,18 @@ pub(crate) fn orders(
                     fill
                 })
                 .collect::<Vec<_>>(),
+            "fills_unread": fills_read.said(),
             "as_of": now,
         }),
     ))
+}
+
+/// Whether a plan of the ledger took a stop or a take-profit off `position` (its cancel is done).
+fn taken_off(plans: &[PlanState], position: &str) -> bool {
+    plans
+        .iter()
+        .flat_map(|p| &p.steps)
+        .any(|s| s["kind"] == "CANCEL" && s["state"] == "CANCELLED" && s["position"] == position)
 }
 
 /// `GET /api/fx/positions?account=`: the positions the provider holds now, each with what
@@ -5315,6 +6534,22 @@ pub(crate) fn held(
         ids
     };
     let held_positions = positions(venue, account)?;
+    let written_not = {
+        let since = lock(&NOT_WRITTEN_SINCE);
+        since.contains_key(&ledger.dir)
+            || since.contains_key(&auto::ledger(data_root, &account.account_id).dir)
+    };
+    let auto_ledger = auto::ledger(data_root, &account.account_id);
+    let sets: [(&[PlanState], &Ledger); 2] = [(&plans, &ledger), (&for_signals, &auto_ledger)];
+    // A cancel that was about to be handed over and has a line in the ledger now is not kept in memory.
+    lock(&CANCEL_HANDED).retain(|key| {
+        !key.starts_with(&format!("{}|", ledger.dir.display()))
+            || plans.iter().flat_map(|p| &p.steps).any(|s| {
+                s["kind"] == "CANCEL"
+                    && s["state"].as_str().unwrap_or("PLANNED") == "PLANNED"
+                    && *key == cancel_key(&ledger.dir, &s["cancel"])
+            })
+    });
     let rows: Vec<Value> = held_positions
         .iter()
         .map(|p| {
@@ -5322,6 +6557,25 @@ pub(crate) fn held(
             let by_signal = auto::entry_of(&for_signals, &p.id);
             let mut resting = guards(&plans, &p.id);
             resting.extend(guards(&for_signals, &p.id));
+            // What a cancel may have taken off is not counted as resting, though its own line says so (the record of it could not be
+            // read and written): an order the broker answered as cancelled is gone; one whose cancel may have been taken is read
+            // (one call) and counts only when the broker's record says it waits. Then the row does not say "covered", and it says
+            // that whether there is a stop is not known (`stop_known: false`: the broker's open orders are then read).
+            let mut may_be_gone = false;
+            resting.retain(|s| match cancels_of(&sets, &s["client_id"]) {
+                Cancelled::No => true,
+                Cancelled::Gone => false,
+                Cancelled::Maybe => {
+                    let waits = looked_up(venue, account, &s["client_id"]).is_some_and(|record| {
+                        matches!(
+                            record["state"].as_str(),
+                            Some("PENDING" | "PARTIALLY_FILLED")
+                        )
+                    });
+                    may_be_gone |= !waits;
+                    waits
+                }
+            });
             let covered: Decimal = resting
                 .iter()
                 .filter(|s| s["stop_price"].is_string())
@@ -5333,14 +6587,22 @@ pub(crate) fn held(
                     .find_map(|s| s[key].as_str())
                     .map(str::to_owned)
             };
-            let protect = (!resting.is_empty()).then(|| {
-                json!({
+            let protect = if !resting.is_empty() {
+                Some(json!({
                     "stop_price": first("stop_price"), "take_price": first("take_price"),
                     "size": text(resting.iter().filter_map(|s| dec(&s["size"])).max().unwrap_or_default()),
                     "client_ids": resting.iter().map(|s| s["client_id"].clone()).collect::<Vec<_>>(),
                     "covered": covered >= p.size,
-                })
-            });
+                }))
+            } else if taken_off(&plans, &p.id) && !guard_expired(&plans, &p.id) {
+                // A stop the ledger took off and nothing rests on it now: it is said to be not covered (not "no word").
+                Some(json!({
+                    "stop_price": Value::Null, "take_price": Value::Null, "size": "0",
+                    "client_ids": Vec::<Value>::new(), "covered": false,
+                }))
+            } else {
+                None
+            };
             let pip = pip_of(&p.pair);
             // How far the rate is from the stop, on the side the stop is judged by, against
             // the spread of the widest hours.
@@ -5387,10 +6649,13 @@ pub(crate) fn held(
             // in it may have one at the broker (`stop_known: false`; it is not "no stop"). Then the broker's open orders are read
             // (once for all the positions, the counts kept for a few seconds) for the closing orders that may be this position's and that the
             // ledger does not know: how many, or null when they could not be read.
-            let stop_known = !(origin == "outside"
-                && !protect
-                    .as_ref()
-                    .is_some_and(|protect| protect["covered"] == true));
+            let covered_now = protect
+                .as_ref()
+                .is_some_and(|protect| protect["covered"] == true);
+            // Nor is the ledger's word the whole of it while it cannot be written: a stop that was put may be missing from it.
+            let stop_known = !(origin == "outside" && !covered_now)
+                && !(written_not && !covered_now)
+                && !(may_be_gone && !covered_now);
             let at_broker = (!stop_known)
                 .then(|| {
                     closing_orders_of(
@@ -5680,7 +6945,10 @@ fn ledger_states(data_root: &Path, account: &BoundAccount) -> Response {
                 lock(&UNREAD_LOOKS).get(&key).map(|time| time.began)
             })
             .flatten();
-        let mut answer = json!({"state": state, "since": since});
+        let mut answer = json!({
+            "state": state, "since": since,
+            "not_written_since": lock(&NOT_WRITTEN_SINCE).get(&ledger.dir),
+        });
         if state == "MISSING" {
             answer["missing_months"] = json!(missing_months);
         }

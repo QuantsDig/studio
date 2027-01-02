@@ -67,7 +67,7 @@ static UNREAD_AT: Mutex<BTreeMap<String, i64>> = Mutex::new(BTreeMap::new());
 
 const READ_AGAIN_MS: i64 = 30_000;
 /// The most pages of fills (by the provider's cursor) that are read for one account.
-const FILLS_PAGES: usize = 10;
+pub(super) const FILLS_PAGES: usize = 10;
 /// The provider lists the fills of the last day: what is known of a signal decided longer ago than this (less the time a look
 /// takes) is not in them.
 const FILLS_WINDOW_MS: i64 = 23 * 3_600_000;
@@ -92,7 +92,7 @@ pub(crate) fn latest_cut(at: i64) -> i64 {
 }
 
 /// The most fills of one pair a provider lists (the 101st is not seen).
-const FILLS_PER_PAIR: usize = 100;
+pub(super) const FILLS_PER_PAIR: usize = 100;
 
 #[derive(Clone, Debug)]
 struct Evidence {

@@ -28,19 +28,68 @@ fn key(ledger: &Ledger, plan: &PlanState) -> String {
     format!("{}|{}", ledger.dir.display(), plan.id())
 }
 
-/// Whether something of the ledger guards `position`: a stop or a take-profit that rests on it, or a market close that filled.
+/// What the ledger knows of the whole of `position`: what the new orders that opened it filled (by their fills, or their own
+/// position). `None` when no order of the ledger says (a position opened elsewhere).
+fn whole_of(plans: &[PlanState], position: &str) -> Option<Decimal> {
+    let mut total = Decimal::ZERO;
+    let mut known = false;
+    for s in plans
+        .iter()
+        .flat_map(|p| &p.steps)
+        .filter(|s| s["position_effect"] == "OPEN")
+    {
+        let fills = s["fills"].as_array().into_iter().flatten();
+        let of_fills: Vec<Decimal> = fills
+            .filter(|f| f["position_id"] == position)
+            .filter_map(|f| dec(&f["quantity"]))
+            .collect();
+        if !of_fills.is_empty() {
+            total += of_fills.iter().sum::<Decimal>();
+            known = true;
+        } else if s["position"] == position
+            && let Some(filled) = dec(&s["filled"])
+        {
+            total += filled;
+            known = true;
+        }
+    }
+    known.then_some(total)
+}
+
+/// Whether something of the ledger guards `position`: a stop (a step with a stop value: `STOP` or `OCO`) that rests on all of it, or
+/// a close (a market close, a stop or a take-profit that was reached) that filled all of it. A take-profit alone, a stop for part of
+/// it and a close of part of it guard nothing: the rest of the position has no stop. (When the ledger does not know how much the
+/// position is, what is asked for is a stop that rests or a close that filled.)
 fn guarded(plans: &[PlanState], position: &str) -> bool {
-    plans.iter().flat_map(|p| &p.steps).any(|g| {
-        g["position_effect"] == "CLOSE"
-            && g["position"] == position
-            && if g["kind"] == "MARKET" {
-                g["state"] == "FILLED"
-            } else {
-                matches!(
-                    g["state"].as_str(),
-                    Some("PENDING" | "PARTIALLY_FILLED" | "FILLED")
-                )
-            }
+    let whole = whole_of(plans, position);
+    let all = |size: Option<Decimal>| match (size, whole) {
+        (Some(size), Some(whole)) => size >= whole,
+        (Some(_), None) => true,
+        // A step with no size (an old line): it is taken as it was, for all of the position.
+        (None, _) => true,
+    };
+    plans.iter().any(|p| {
+        // A close of a part is followed by a stop for the rest in its own plan; it is that stop that guards.
+        let part = p.steps.iter().any(|s| s["when"] == "AFTER");
+        p.steps.iter().any(|g| {
+            g["position_effect"] == "CLOSE"
+                && g["position"] == position
+                && match g["kind"].as_str() {
+                    Some("MARKET") => {
+                        g["state"] == "FILLED"
+                            && !part
+                            && all(dec(&g["filled"]).or_else(|| dec(&g["size"])))
+                    }
+                    Some("STOP" | "OCO") => {
+                        matches!(
+                            g["state"].as_str(),
+                            Some("PENDING" | "PARTIALLY_FILLED" | "FILLED")
+                        ) && all(dec(&g["size"]))
+                    }
+                    Some("LIMIT") => g["state"] == "FILLED" && all(dec(&g["size"])),
+                    _ => false,
+                }
+        })
     })
 }
 
@@ -70,7 +119,7 @@ pub(crate) fn unprotected(plans: &[PlanState], plan: &PlanState) -> (Vec<String>
             .steps
             .iter()
             .any(|g| g["of"] == s["n"] && g["position_effect"] == "CLOSE");
-        if !asked || opened.len() <= 1 && whole {
+        if !asked || opened.len() <= 1 {
             continue;
         }
         positions.extend(opened.into_iter().filter(|p| !guarded(plans, p)));
@@ -82,10 +131,10 @@ pub(crate) fn unprotected(plans: &[PlanState], plan: &PlanState) -> (Vec<String>
     if plan.stopped.is_some() {
         for s in plan.steps.iter().filter(|s| {
             s["position_effect"] == "OPEN"
-                && matches!(
+                && (matches!(
                     s["state"].as_str(),
                     Some("FILLED" | "PARTIALLY_FILLED" | "PENDING")
-                )
+                ) || crate::fx_orders::part_filled_open(s))
         }) {
             let asked = plan
                 .steps

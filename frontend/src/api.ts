@@ -2126,15 +2126,19 @@ export type FxAuto = {
 /**
  * `exit_unsettled` of a row of `standing` (a Service that has it; absent from an older one; null when there is no such fact): a close of the automatic
  * entry whose result is not known (`CLOSE_UNKNOWN`: all of it, `PART_UNKNOWN`: a part), or one the Service did not send because the rule's size is larger than
- * the position (`OVER_SIZE`, with `wanted` and `held` as numbers in text). `since` is when the close was sent (UTC ms). `stop` is the state of the stop on the position.
+ * the position (`OVER_SIZE`, with `wanted` and `held` as numbers in text). `since` is when the close was sent (UTC ms). `stop` is the state of the stop on the position
+ * (`UNKNOWN`: whether one is there is not known). `stop_not_put`: why the stop taken off for a close that is not known was not put again (null: it was, or not looked at yet).
+ * `STOP_LEFT`: the position is gone (the row's `stands` is `OVER`) and the stop put while the close was not known may be left at the broker. `STOP_SHORT`: a part
+ * turned out not to be closed, and the stop put for what it should leave covers less than the position. Nothing is cancelled or put for either.
  */
 export type FxExitUnsettled = {
-  kind: "CLOSE_UNKNOWN" | "PART_UNKNOWN" | "OVER_SIZE"; since?: number;
-  stop: "RESTING" | "MISSING" | "NOT_PLACEABLE" | "NONE" | "UNVERIFIED"; wanted?: string; held?: string;
+  kind: "CLOSE_UNKNOWN" | "PART_UNKNOWN" | "OVER_SIZE" | "STOP_LEFT" | "STOP_SHORT"; since?: number;
+  stop: "RESTING" | "MISSING" | "NOT_PLACEABLE" | "NONE" | "UNVERIFIED" | "UNKNOWN"; wanted?: string; held?: string;
+  stop_not_put?: string | null; stop_size?: string | null; position_size?: string | null; position?: string | null;
 };
 export type FxStanding = {
   plan_id: string; pair: string; strategy: { id: string; version: number }; decided?: number;
-  stands: "ENTERING" | "HELD" | "UNSETTLED"; held_unlisted?: boolean | null; checked_at?: number | null; positions_unread?: boolean; unread_since?: number | null;
+  stands: "ENTERING" | "HELD" | "UNSETTLED" | "OVER"; held_unlisted?: boolean | null; checked_at?: number | null; positions_unread?: boolean; unread_since?: number | null;
   step?: { state?: string; sent_at?: number; side?: string } | null;
   exit_unsettled?: FxExitUnsettled | null;
 };
@@ -2255,6 +2259,8 @@ export type FxLedgerOf = {
   state: FxLedgerState; since?: number | null; /** The months of the ledger that are gone (MISSING), e.g. ["2026-12"]. */ missing_months?: string[];
   /** UNREADABLE because a line of a month's file is damaged (waiting does not mend it): the file (e.g. "2027-01.ndjson") and the line (1-based; null when it cannot be told). Absent for any other way of being unreadable. */
   damaged?: { month?: string; line?: number | null };
+  /** Since when (UTC ms) the Service could not write the ledger (the disk is full, say); absent or null: it can, as far as it knows. The ledger can be read all the same (`state` OK). */
+  not_written_since?: number | null;
 };
 export type FxLedgers = { account: string; ledgers: { manual?: FxLedgerOf; auto?: FxLedgerOf } };
 /** What the broker holds when a ledger is made again (a count: the answer's number, or the length of a list it gives). */
@@ -2413,6 +2419,10 @@ export type FxOrders = {
   plans: FxOrderRun[];
   outside: { client_id: string | null; broker_order_id: string; kind: string; side: "BUY" | "SELL"; size: string; state: string; updated_at: number; origin?: FxOrigin; strategy?: { id: string; version: number } | null }[];
   fills: FxFill[]; as_of: number;
+  /** What the broker's fills were read as: absent or null = all of them; NOT_READ = the call failed; CUT_OFF = the list may end before its end. `fills` then holds what the record has of them. */
+  fills_unread?: "NOT_READ" | "CUT_OFF" | null;
+  /** NOT_READ = the broker's list of orders could not be read, and `outside` is empty for that, not because there is none. Absent or null: read. */
+  outside_unread?: "NOT_READ" | null;
 };
 /** What `fxOrdersApi.plans` answers: nothing of the fills or of the orders made outside (they were not read). */
 export type FxPlansRead = { plans: FxOrderRun[]; ledger_only?: true; as_of: number };

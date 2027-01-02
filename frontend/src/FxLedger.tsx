@@ -10,7 +10,7 @@ import Modal from "./Modal";
  * sends no new order and does no check of closes and sent orders, so the screen says it over everything, as it says an unsettled entry.
  */
 export type LedgerKind = "manual" | "auto";
-export type LedgerFact = { account: string; name: string; kind: LedgerKind; state: "MISSING" | "UNREADABLE"; since: number | null; checkedAt: number; months: string[]; damaged?: DamagedLine };
+export type LedgerFact = { account: string; name: string; kind: LedgerKind; state: "MISSING" | "UNREADABLE" | /** It can be read, and the Service could not write to it. */ "NOT_WRITTEN"; since: number | null; checkedAt: number; months: string[]; damaged?: DamagedLine };
 /** A line of a ledger file that is damaged: the file's name and the line (null: the Service could not tell which). */
 export type DamagedLine = { month: string; line: number | null };
 /** The damaged line an answer names (`damaged` of an UNREADABLE ledger, or `words_values` of a refusal with `words_code` LEDGER_DAMAGED); undefined when it does not name a file. */
@@ -28,17 +28,18 @@ export type LedgerContextValue = { facts: LedgerFact[]; read: (account: string) 
 export const LedgerContext = createContext<LedgerContextValue>({ facts: [], read: () => true });
 /** Whether the automatic orders' ledger of these accounts cannot be found or read (`stopped`), was not read yet (`unknown`), or is fine (`ok`). */
 export function autoLedgerOf(ctx: LedgerContextValue, accounts: string[]): "ok" | "stopped" | "unknown" {
-  if (accounts.some(a => ctx.facts.some(f => f.account === a && f.kind === "auto"))) return "stopped";
+  if (accounts.some(a => ctx.facts.some(f => f.account === a && f.kind === "auto" && f.state !== "NOT_WRITTEN"))) return "stopped";
   return accounts.every(a => ctx.read(a)) ? "ok" : "unknown";
 }
 export const useAutoLedger = (accounts: string[]) => autoLedgerOf(useContext(LedgerContext), accounts);
 
-/** The facts of one answer: the ledgers that are MISSING or UNREADABLE (OK, NEW and states not known are not said). */
+/** The facts of one answer: the ledgers that are MISSING or UNREADABLE, and those that can be read and not written (OK, NEW and states not known are not said). */
 export function ledgerFactsOf(name: string, answer: FxLedgers, checkedAt: number): LedgerFact[] {
   const out: LedgerFact[] = [];
   for (const kind of ["manual", "auto"] as const) {
     const l = answer.ledgers?.[kind];
     if (l && (l.state === "MISSING" || l.state === "UNREADABLE")) out.push({ account: answer.account, name, kind, state: l.state, since: typeof l.since === "number" ? l.since : null, checkedAt, months: Array.isArray(l.missing_months) ? l.missing_months.filter(m => typeof m === "string") : [], ...(l.state === "UNREADABLE" && damagedOf(l.damaged) ? { damaged: damagedOf(l.damaged) } : {}) });
+    else if (l && typeof l.not_written_since === "number") out.push({ account: answer.account, name, kind, state: "NOT_WRITTEN", since: l.not_written_since, checkedAt, months: [] });
   }
   return out;
 }
@@ -262,10 +263,10 @@ export function LedgerBand({ facts, refresh, marked }: { facts: LedgerFact[]; re
     setBusy(false);
   };
   return <>
-    {facts.map(f => <div key={`${f.account}\n${f.kind}`} className="fx-unsettled-band" role={f.state === "MISSING" || f.damaged ? "alert" : "status"} data-ledger={f.state} data-kind={f.kind} data-damaged={f.damaged ? "true" : undefined}>
-      <p>{f.state === "MISSING" ? t("fxl.band.missing", { account: f.name, kind: kindText(f.kind) }) : f.damaged ? damagedText(f.damaged, { account: f.name, kind: kindText(f.kind), ledger: f.kind }) : t("fxl.band.unreadable", { account: f.name, kind: kindText(f.kind) })}</p>
+    {facts.map(f => <div key={`${f.account}\n${f.kind}`} className="fx-unsettled-band" role={f.state === "MISSING" || f.state === "NOT_WRITTEN" || f.damaged ? "alert" : "status"} data-ledger={f.state} data-kind={f.kind} data-damaged={f.damaged ? "true" : undefined}>
+      <p>{f.state === "MISSING" ? t("fxl.band.missing", { account: f.name, kind: kindText(f.kind) }) : f.state === "NOT_WRITTEN" ? t("fxl.band.notWritten", { account: f.name, kind: kindText(f.kind) }) : f.damaged ? damagedText(f.damaged, { account: f.name, kind: kindText(f.kind), ledger: f.kind }) : t("fxl.band.unreadable", { account: f.name, kind: kindText(f.kind) })}</p>
       {f.state === "MISSING" && f.months.length > 0 && <p>{t("fxl.months", { months: f.months.join(", ") })}</p>}
-      <p>{f.since !== null ? t("fxl.since", { time: jstText(f.since) }) : t("fxl.checked", { time: jstText(f.checkedAt) })}</p>
+      <p>{f.since !== null ? t(f.state === "NOT_WRITTEN" ? keyOf("fxl.since.notWritten") : keyOf("fxl.since"), { time: jstText(f.since) }) : t("fxl.checked", { time: jstText(f.checkedAt) })}</p>
       {f.state === "MISSING" && <button type="button" className="secondary" onClick={e => open(f, e.currentTarget)}>{t("fxl.restart")}</button>}
     </div>)}
     {note !== "" && <p className="fx-unsettled-band" role="status" data-ledger-note="true">{note}</p>}

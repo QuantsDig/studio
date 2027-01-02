@@ -116,28 +116,45 @@ const failedWords = (e: unknown): string => {
  * one it knows). `order`: the order itself (the new one, or the close): `sent` and not stopped, `unknown` (no known result), `refused` (or ended with
  * nothing filled), `part` (it went out and the plan stopped after it), `notSent`; `none`: the plan has no order (a cancel, a stop-loss put on).
  * `orderOut`: the order itself was given to the broker. `guards`: what became of the orders taken off first; `after`: of the stop-loss and take-profit that were to follow.
+ * (`oldRemains`: not sent for what a close left, as the broker seems to hold the one that was taken off; `remains`: not sent for another reason, its quantity, and that one seems to be there too; `notKnown`: the same, and whether the position has one could not be read.)
+ * `waiting`: the order filled (or a part of it), the plan goes on, and the stop-loss and take-profit after it are not sent yet (`confirming`: the Service reads again,
+ * for two minutes from the press, whether the position holds the quantity it is to, and sends nothing meanwhile).
  */
-export type PressOutcome = { order: "sent" | "unknown" | "refused" | "part" | "notSent" | "none"; filled: boolean; orderOut: boolean; anySent: boolean; guards: "" | "off" | "offSome" | "offUnknown"; after: "" | "unput" | "unputUnknown" };
+export type PressOutcome = { order: "sent" | "unknown" | "refused" | "part" | "notSent" | "none"; filled: boolean; orderOut: boolean; anySent: boolean; guards: "" | "off" | "offSome" | "offUnknown" | "remains"; after: "" | "unput" | "unputUnknown" | "oldRemains" | "remains" | "notKnown"; waiting: "" | "notYet" | "confirming" };
+/** The step of a stop-loss that waits for the quantity to be confirmed (the fills of a new order, or what a close of a part left). */
+const confirming = (s: FxOrderStep) => s.state === "PLANNED" && s.reason === "FILLS_UNCONFIRMED";
+/** The stops of an order that filled and left a position with no stop-loss (or whose new one was not sent) because of its quantity (a new one split, not confirmed, or filled in part; a close of a part that left another quantity than planned) or because the old one seems to remain: pressing again makes a second order. */
+const FILLED_UNGUARDED = ["PROTECT_PARTIAL", "PROTECT_PART_FILLED", "PROTECT_SIZE_CHANGED", "CLOSE_DONE_GUARD_REMAINS"];
+/** The stops of a close the broker answered as refused, when what the broker holds says it went through, or a part of it did (`looked_at_broker` of fx_orders.rs): neither closed nor not closed is said. */
+const MAYBE_CLOSED = ["CLOSE_REFUSED_POSITION_GONE", "CLOSE_REFUSED_CLOSED_SEEN", "CLOSE_REFUSED_PART_CLOSED"];
+/** What the Service says (in Japanese) in the words of a stop when the stop-loss or take-profit that was taken off, its cancel answered as done, seems to be still at the broker (`part_closed_words` and `stop_after_size` of fx_orders.rs; the code is the same as when it is not): that it was cancelled is then not said. */
+export const OLD_REMAINS_WORDS = "前の損切り・利確が残っている見込み";
+/** What the Service says (in Japanese) in the words of a stop when the position or its quantity could not be read, so that whether a stop-loss is on it is not known (`size_changed_words` of fx_orders.rs). */
+export const STOP_NOT_KNOWN_WORDS = "建玉に損切りが付いているかは分かりません";
 export function pressOutcome(p: FxOrderRun): PressOutcome {
   const steps = p.steps ?? [], stopped = p.state === "STOPPED";
+  // QuantsDig was started again after the press: its record has nothing sent (the steps are SKIPPED), and whether anything was given to the broker before is not known.
+  const restarted = stopped && p.stopped?.code === "PLAN_RESTARTED";
   const isOrder = (s: FxOrderStep) => s.kind !== "CANCEL" && (s.position_effect === "OPEN" || s.kind === "MARKET");
   const cancels = steps.filter(s => s.kind === "CANCEL"), order = steps.find(isOrder), rest = steps.filter(s => s.kind !== "CANCEL" && !isOrder(s));
   const out = (s: FxOrderStep) => s.state !== "PLANNED" && s.state !== "SKIPPED" && s.reason !== "ALREADY_GONE";
   const is = (...states: FxOrderStep["state"][]) => (s: FxOrderStep) => states.includes(s.state);
   // (A close of a part puts them on what is left, also when the close itself was refused.)
   const again = rest.some(is("PENDING", "PARTIALLY_FILLED", "FILLED")), off = cancels.filter(is("CANCELLED")).length;
+  const oldRests = stopped && !!p.stopped?.message?.includes(OLD_REMAINS_WORDS);
   return {
-    order: !order ? "none" : order.state === "UNKNOWN" || stopped && order.state === "SENT" ? "unknown"
+    order: !order ? "none" : restarted || stopped && MAYBE_CLOSED.includes(p.stopped?.code ?? "") || order.state === "UNKNOWN" || stopped && order.state === "SENT" ? "unknown"
       : is("REJECTED", "EXPIRED", "CANCELLED")(order) && !(Number(order.filled) > 0) ? "refused"
       : !stopped ? "sent" : out(order) ? "part" : "notSent",
     filled: order?.state === "FILLED", orderOut: !!order && out(order), anySent: steps.some(out),
     // Nothing to say when none was asked to be taken off.
-    guards: again || cancels.every(is("PLANNED", "SKIPPED")) ? "" : off === cancels.length ? "off" : off > 0 ? "offSome" : "offUnknown",
-    after: rest.some(is("PLANNED", "REJECTED", "SKIPPED", "EXPIRED", "CANCELLED")) ? "unput" : rest.some(is("SENT", "UNKNOWN")) ? "unputUnknown" : "",
+    guards: restarted ? cancels.length > 0 ? "offUnknown" : "" : oldRests ? "remains" : again || cancels.every(is("PLANNED", "SKIPPED")) ? "" : off === cancels.length ? "off" : off > 0 ? "offSome" : "offUnknown",
+    after: rest.some(s => s.state === "SKIPPED" && s.reason === "GUARD_REMAINS") ? "oldRemains" : oldRests ? "remains" : stopped && rest.some(s => s.state === "SKIPPED" && s.reason === "SIZE_CHANGED") && p.stopped?.message?.includes(STOP_NOT_KNOWN_WORDS) ? "notKnown" : rest.some(is("PLANNED", "REJECTED", "SKIPPED", "EXPIRED", "CANCELLED")) ? "unput" : rest.some(is("SENT", "UNKNOWN")) ? "unputUnknown" : "",
+    waiting: p.state !== "RUNNING" || !order || !is("FILLED", "PARTIALLY_FILLED")(order) ? "" : rest.some(confirming) ? "confirming" : rest.some(is("PLANNED")) ? "notYet" : "",
   };
 }
-const GUARD_KEYS = { "": undefined, off: keyOf("fxw.pressed.off"), offSome: keyOf("fxw.pressed.offSome"), offUnknown: keyOf("fxw.pressed.offUnknown") };
-const AFTER_KEYS = { "": undefined, unput: keyOf("fxw.pressed.unput"), unputUnknown: keyOf("fxw.pressed.unputUnknown") };
+const GUARD_KEYS = { "": undefined, off: keyOf("fxw.pressed.off"), offSome: keyOf("fxw.pressed.offSome"), offUnknown: keyOf("fxw.pressed.offUnknown"), remains: keyOf("fxw.pressed.remains") };
+const AFTER_KEYS = { "": undefined, unput: keyOf("fxw.pressed.unput"), unputUnknown: keyOf("fxw.pressed.unputUnknown"), oldRemains: keyOf("fxw.pressed.oldRemains"), remains: keyOf("fxw.pressed.remains"), notKnown: keyOf("fxw.pressed.stopNotKnown") };
 /**
  * What the place of the buttons says of a press. "Sent" is said only of a plan that is not stopped and whose order is not refused or of no known
  * result. A stop says whether the order itself went out, and, for a close, that the position is not closed and what became of the stop-loss and
@@ -152,8 +169,10 @@ export function pressedWords(p: FxOrderRun, side: OrderSide): { note: string } |
   const guards = g ? t(g) : "";
   if (x.order === "unknown") return { head: t(close ? keyOf("fxw.pressed.unknownClose") : keyOf("fxw.pressed.unknown")), words: t("fxw.pressed.check") + guards };
   if (x.order === "refused") return { head: close ? CLOSE_HEAD : t("fxw.pressed.refused"), words: guards + (stopped ? SEE : "") };
-  if (!stopped) return { note: t("fxw.sent", { side: sideText(side) }) };
-  if (x.order === "part") return { head: t(close ? keyOf("fxw.pressed.partClose") : keyOf("fxw.pressed.part")), words: (a ? t(a) : "") + SEE };
+  // (After a close of a part the one that was taken off may still be at the broker: the one for what is left is said as not sent, not that the position has none.)
+  if (x.waiting === "confirming") return { head: t(close ? keyOf("fxw.pressed.notYetLeft") : keyOf("fxw.pressed.notYet")), words: t(close ? keyOf("fxw.confirming.wordsLeft") : keyOf("fxw.confirming.words")) };
+  if (!stopped) return { note: t("fxw.sent", { side: sideText(side) }) + (!x.waiting ? "" : t(close ? keyOf("fxw.sent.notYetLeft") : keyOf("fxw.sent.notYet"))) };
+  if (x.order === "part") return { head: t(close ? keyOf("fxw.pressed.partClose") : keyOf("fxw.pressed.part")), words: (a ? t(a) : "") + (FILLED_UNGUARDED.includes(p.stopped?.code ?? "") ? t("fxw.pressed.check") : "") + SEE };
   if (close) return { head: t("fxw.pressed.notClosed"), words: (x.anySent ? guards : t("fxw.pressed.nothing")) + SEE };
   return { head: t(x.order === "notSent" ? keyOf("fxw.pressed.notSent") : keyOf("fxw.pressed.stopped")), words: SEE };
 }
@@ -174,7 +193,9 @@ export function stopsOf(positions: FxPosition[]): { none: boolean; unknown: bool
   return { none: bare.some(x => !stopUnknown(x)), unknown: bare.some(stopUnknown) };
 }
 /** Under "not known whether it has a stop-loss": what the broker's waiting orders say, as a count of orders that may be closing orders of it (other positions' orders can be among them), or nothing of them when they were not read. */
-function StopUnknownWhy({ n }: { n: number | null | undefined }) {
+function StopUnknownWhy({ n, recorded }: { n: number | null | undefined; recorded: boolean }) {
+  // In the record, and the Service cannot write to it (stop_known false of a position that is not "outside"): whether its stop-loss was put on is not in the record.
+  if (recorded) return <span className="muted">（{t("fxl.stop.notWritten")}）</span>;
   if (typeof n !== "number") return <span className="muted">（{t("fxl.stop.unknownWhy")}）</span>;
   return <span className="muted">（{t("fxl.stop.unknownBecause")}）{n >= 1 ? t("fxl.stop.closeSome", { n }) : t("fxl.stop.closeNone")}</span>;
 }
@@ -258,6 +279,10 @@ export function useFxTrading(madeUp = false, off = false) {
   const [positionsOf, setPositionsOf] = useState<string>();
   const [stale, setStale] = useState(false);
   const [orders, setOrders] = useState<FxOrders>();
+  // Whether the last read of the plans failed (any way: the Service's refusal, a ledger it cannot read, no answer): the plans `orders` holds are then what was read before, or nothing.
+  const [ordersUnread, setOrdersUnread] = useState(false);
+  // Whether the last read of the fills and of the orders made outside failed. They come with the whole list only, not with the read of the plans on the interval: one can fail while the other does not.
+  const [fillsUnread, setFillsUnread] = useState(false);
   const [unavailable, setUnavailable] = useState(false);
   const [refusal, setRefusal] = useState("");
   const [intent, setIntent] = useState<Intent>();
@@ -319,7 +344,7 @@ export function useFxTrading(madeUp = false, off = false) {
         const r = await fxOrdersApi.plans(id, ask.signal);
         if (ask.signal.aborted) return;
         // A Service from before this read (put back while the page stays open) answers with the whole list, for which it asked the broker: not on the interval.
-        if (Array.isArray(r?.plans) && !r.ledger_only) { older = true; due = false; ordersOf.current = id; setOrders(r as unknown as FxOrders); }
+        if (Array.isArray(r?.plans) && !r.ledger_only) { older = true; due = false; ordersOf.current = id; setOrders(r as unknown as FxOrders); setFillsUnread(false); }
         else if (Array.isArray(r?.plans)) {
           looks++;
           waits = r.plans.some(p => p.state === "RUNNING" && r.as_of - p.at < LIST_WAITS);
@@ -327,7 +352,8 @@ export function useFxTrading(madeUp = false, off = false) {
           ordersOf.current = id;
           setOrders(was => ({ outside: [], fills: [], ...(same ? was : undefined), plans: r.plans, as_of: r.as_of }));
         }
-      } catch { /* not read: what was read stays, and it is read again on the next round */ }
+        setOrdersUnread(!Array.isArray(r?.plans));
+      } catch { if (!ask.signal.aborted) setOrdersUnread(true); /* what was read stays, and it is read again on the next round */ }
       looking = false;
       if (due && !waits && !ask.signal.aborted) void list();
     }
@@ -340,21 +366,24 @@ export function useFxTrading(madeUp = false, off = false) {
       try {
         const r = await fxOrdersApi.list(id, ask.signal);
         if (ask.signal.aborted) return;
-        if (Array.isArray(r?.plans)) { ordersOf.current = id; setOrders(r); }
-      } catch { /* as above */ }
+        if (Array.isArray(r?.plans)) { ordersOf.current = id; setOrders(r); setOrdersUnread(false); setFillsUnread(false); } else unread();
+      } catch { if (!ask.signal.aborted) unread(); }
       asking = false;
       // The plans were read while the broker answered: which of the two is the later is not known, so they are read once more.
       if ((looks > before || due) && !ask.signal.aborted) void look();
     }
+    // (Of a Service from before the read of the plans alone, the whole list is the only read of them.) It is not asked for again on the interval: it asks the broker.
+    function unread() { setFillsUnread(true); if (older) setOrdersUnread(true); }
     function orders() { due = true; return look(); }
     void read(); void orders();
     const again = tick > 0 ? setTimeout(() => { void read(); void orders(); }, ORDERS_AGAIN) : undefined;
     const every = setInterval(() => { void read(); void look(); }, EVERY);
     return () => { ask.abort(); clearInterval(every); if (again) clearTimeout(again); };
   }, [account, unavailable, tick, off]);
-  useEffect(() => { held.current = undefined; }, [account]);
+  // What was read of another account's orders is not this account's: dropped with the account.
+  useEffect(() => { held.current = undefined; setOrders(undefined); setOrdersUnread(false); setFillsUnread(false); }, [account]);
   const refresh = useCallback(() => setTick(t => t + 1), []);
-  return { read, accounts, low, account, setAccount, positions, positionsOf, stale, orders, unavailable, refusal, intent, setIntent, refresh };
+  return { read, accounts, low, account, setAccount, positions, positionsOf, stale, orders, ordersUnread, fillsUnread, unavailable, refusal, intent, setIntent, refresh };
 }
 export type FxTrading = ReturnType<typeof useFxTrading>;
 
@@ -504,7 +533,9 @@ export default function FxOrderButtons({ trade, quote, pair, pip, bars, settings
   const [done, setDone] = useState("");
   // The last press: said by what its plan has come to, read again with the day's orders while it was not over (it may stop after the answer came).
   const [pressed, setPressed] = useState<{ run: FxOrderRun; side: OrderSide } | undefined>();
-  const told = pressed && pressedWords((pressed.run.state === "RUNNING" && trade.orders?.plans.find(p => p.plan_id === pressed.run.plan_id)) || pressed.run, pressed.side);
+  // So is a close that did not go through: what its words say of the stop-loss goes on after the answer (waited for, put again, or not put). Once they say nothing of it any more, only that the close did not go through is left.
+  const later = pressed && (pressed.run.state === "RUNNING" || pressed.run.notice) ? trade.orders?.plans.find(p => p.plan_id === pressed.run.plan_id) : undefined;
+  const told = pressed && (pressed.run.notice && later && !later.notice ? { head: t("fxw.notice.closeHead"), words: "" } : pressedWords(later ?? pressed.run, pressed.side));
   const [now, setNow] = useState(0);
   const seq = useRef(0);
   const closed = trade.positions?.limits.new_orders_open === false;
@@ -730,10 +761,14 @@ export function FxOrderDesk({ trade, pair, pip, quote }: { trade: FxTrading; pai
   const stopped = orders?.plans.filter(p => p.state === "STOPPED") ?? [];
   // A plan that is DONE can still carry words (a close refused after its stop was taken off): said as loudly as a stopped one, never as done only.
   const noticed = orders?.plans.filter(p => p.state !== "STOPPED" && (typeof p.notice === "string" && p.notice !== "" || p.holds_ai === true)) ?? [];
+  // An order that filled and whose stop-loss waits for the quantity to be confirmed (up to two minutes, nothing is sent meanwhile): said whoever pressed it.
+  const unconfirmed = orders?.plans.filter(p => pressOutcome(p).waiting === "confirming") ?? [];
   // A plan nobody has looked at holds an AI's new orders back, stopped or over (a close refused after its stop was taken off): its box has the button that says it was looked at.
   const held = (p: FxOrderRun) => p.holds_ai === true && trade.account && <HeldChecked account={trade.account} plan={p} head={`${pairText(p.pair)}${t("fxw.stopped.when", { at: jstText(p.at), action: actionText(p.action) }).replace(/: $/, "")}`} refresh={trade.refresh} />;
   const stale = positions && Date.now() - positions.as_of > 60_000;
   return <>
+    {/* The orders could not be read: said as a fact, with when what is shown was read (or that nothing was), so that an empty list or an old red box is not taken for "no orders". */}
+    {trade.ordersUnread && !trade.unavailable && <p role="status" className="fx-unsettled-band" data-orders-unread="true">{orders ? t("fxw.unread.orders", { at: jstText(orders.as_of) }) : t("fxw.unread.ordersNone")}</p>}
     {stopped.map(p => <div key={p.plan_id} role="alert" className="fx-order-stopped">
       <strong>{t("fxw.stopped.head", { pair: pairText(p.pair) })}</strong>{t("fxw.stopped.when", { at: jstText(p.at), action: actionText(p.action) })}{stoppedWords(p)}
       {/* The ledgers and the broker were not compared, and the broker holds what the ledgers do not explain: the person compares and says so (nothing is sent by the button). */}
@@ -743,6 +778,9 @@ export function FxOrderDesk({ trade, pair, pip, quote }: { trade: FxTrading; pai
     {noticed.map(p => <div key={`notice-${p.plan_id}`} role="alert" className="fx-order-stopped">
       <strong>{t(p.notice ? keyOf("fxw.notice.head") : heldHead(p), { pair: pairText(p.pair), action: actionText(p.action) })}</strong>{t("fxw.notice.when", { at: jstText(p.at) })}{p.notice ? wordsOf(p.notice, p.words_code) : heldWords(p)}
       {held(p)}
+    </div>)}
+    {unconfirmed.map(p => <div key={`confirming-${p.plan_id}`} role="alert" className="fx-order-stopped">
+      <strong>{t(p.action === "close" ? keyOf("fxw.confirming.headLeft") : keyOf("fxw.confirming.head"), { pair: pairText(p.pair), action: actionText(p.action) })}</strong>{t("fxw.notice.when", { at: jstText(p.at) })}{t(p.action === "close" ? keyOf("fxw.confirming.wordsLeft") : keyOf("fxw.confirming.words"))}
     </div>)}
     {/* Its line is there before the positions are read (about 3 s): coming in then, it pushed the Strategy box down. */}
     {!trade.unavailable && trade.account && !positions && !trade.refusal && <details className="fx-order-desk" aria-busy="true">
@@ -768,7 +806,7 @@ export function FxOrderDesk({ trade, pair, pip, quote }: { trade: FxTrading; pai
           return <tr key={x.position} className={covered ? undefined : "fx-order-uncovered"}>
             <td>{pairText(x.pair)}{originText(x)}</td><td>{sideText(x.side)}</td><td>{size.toLocaleString()}</td><td>{x.avg_price}</td>
             <td className={signed(x.unrealized_pnl)}>{Number(x.unrealized_pnl).toLocaleString()}円（{x.unrealized_pips} pips）</td>
-            <td>{covered ? `${x.protect?.stop_price ?? "—"} / ${x.protect?.take_price ?? "—"}` : stopUnknown(x) ? <><strong>{t("fxl.stop.unknownCell")}</strong><StopUnknownWhy n={x.closing_orders_at_broker} /></> : <strong>{t("fxl.stop.noneCell")}</strong>}
+            <td>{covered ? `${x.protect?.stop_price ?? "—"} / ${x.protect?.take_price ?? "—"}` : stopUnknown(x) ? <><strong>{t("fxl.stop.unknownCell")}</strong><StopUnknownWhy n={x.closing_orders_at_broker} recorded={x.origin !== "outside"} /></> : <strong>{t("fxl.stop.noneCell")}</strong>}
               {x.protect?.stop_distance_pips && <span className="muted">（損切りまで {x.protect.stop_distance_pips} pips）</span>}
               {x.warning && <p className="fx-down fx-order-row-warning">{x.warning}</p>}
               {auto && x.pair === pair && <p className="muted fx-order-row-warning">自動の建玉です。手で出せるのは全部決済だけです（決済すると、そのStrategyは次の合図で建玉が無いと知り、次の建ての合図からまた建てます）。</p>}</td>
@@ -790,16 +828,18 @@ export function FxOrderDesk({ trade, pair, pip, quote }: { trade: FxTrading; pai
 
 /** The orders of the last 24 hours and those not over, step by step (state, fill, the ms and the slip measured), the fills, and the orders made outside QRP. */
 function Orders({ orders, trade }: { orders: FxOrders; trade: FxTrading }) {
+  const fillsNote = trade.fillsUnread ? keyOf("fxw.unread.fills") : orders.fills_unread === "CUT_OFF" ? keyOf("fxw.unread.fillsCut") : orders.fills_unread ? keyOf("fxw.unread.fillsBroker") : undefined;
   return <>
     <h4>最近の注文（24時間）と、片付いていない注文</h4>
-    {orders.plans.length === 0 ? <p className="muted">{t("fxw.plan.none")}</p> : <ul className="fx-order-plans">
+    {orders.plans.length === 0 ? !trade.ordersUnread && <p className="muted">{t("fxw.plan.none")}</p> : <ul className="fx-order-plans">
       {orders.plans.map(p => <li key={p.plan_id}>
         <span>{t("fxw.plan.head", { at: jstText(p.at), pair: pairText(p.pair), action: actionText(p.action), by: p.by ? t("fxw.plan.by", { by: byText(p.by) }) : "", word: planWord(p) })}</span>
         <ol>{p.steps.map(s => <li key={s.n} className="num">
-          {s.text ?? `${s.kind} ${sideText(s.side)} ${s.size ?? ""}`} — {stepState(s.state)}
+          {s.text ?? `${s.kind} ${sideText(s.side)} ${s.size ?? ""}`} — {confirming(s) ? t(p.action === "close" ? keyOf("fxw.st.confirmingLeft") : keyOf("fxw.st.confirming")) : stepState(s.reason === "NOT_SENT_RESTARTED" ? "UNKNOWN" : s.state)}
           {s.avg_price ? t("fxw.step.avg", { price: s.avg_price }) : s.stop_price ? t("fxw.step.stop", { price: s.stop_price }) : ""}
           {s.ms?.press_to_fill !== undefined ? t("fxw.step.ms", { ms: s.ms.press_to_fill }) : ""}{s.slip_pips ? t("fxw.step.slip", { pips: s.slip_pips }) : ""}
-          {s.reason ? t("fxw.step.reason", { reason: s.reason }) : ""}
+          {/* The reason of the wait stays on the step in the record after the stop-loss is on: shown only of one that was not sent. */}
+          {s.reason && (s.reason !== "FILLS_UNCONFIRMED" || s.state === "SKIPPED") ? t("fxw.step.reason", { reason: s.reason }) : ""}
           {s.left_resting && s.client_id && (s.state === "PENDING" || s.state === "PARTIALLY_FILLED") && <>
             <span className="muted">{t("fxw.step.resting")}</span>
             <CancelResting trade={trade} pair={p.pair} clientId={s.client_id} />
@@ -807,6 +847,8 @@ function Orders({ orders, trade }: { orders: FxOrders; trade: FxTrading }) {
         </li>)}</ol>
       </li>)}
     </ul>}
+    {/* A list of fills not read, or cut off, is not "no fills": said before the fills that are known. */}
+    {fillsNote && <p role="status" className="muted" data-fills-unread="true">{t(fillsNote)}</p>}
     {orders.fills.length > 0 && <table className="fx-order-table num" aria-label="約定">
       <thead><tr><th>時刻</th><th>ペア</th><th>売買</th><th>数量</th><th>値</th><th>確定損益</th><th>手数料</th></tr></thead>
       <tbody>{orders.fills.map(f => <tr key={f.fill_id}>
@@ -815,6 +857,8 @@ function Orders({ orders, trade }: { orders: FxOrders; trade: FxTrading }) {
         <td className={f.realized_pnl ? signed(f.realized_pnl) : undefined}>{f.realized_pnl === null ? "—" : `${Number(f.realized_pnl).toLocaleString()}円`}</td><td>{f.fee}</td>
       </tr>)}</tbody>
     </table>}
+    {/* An empty list of the orders made outside that was not read is not "none". (When the whole list failed, the sentence above says both.) */}
+    {!trade.fillsUnread && orders.outside_unread && <p role="status" className="muted" data-outside-unread="true">{t("fxw.unread.outside")}</p>}
     {orders.outside.some(o => o.origin === "auto") && <p className="muted">自動の注文: {orders.outside.filter(o => o.origin === "auto").map(o => `${o.strategy ? `${o.strategy.id} ` : ""}${o.kind} ${sideText(o.side)} ${o.size}（${o.state}）`).join("・")}</p>}
     {orders.outside.some(o => o.origin !== "auto") && <p className="muted">{SHORT_NAME} の外で出た注文: {orders.outside.filter(o => o.origin !== "auto").map(o => `${o.kind} ${sideText(o.side)} ${o.size}（${o.state}）`).join("・")}</p>}
   </>;

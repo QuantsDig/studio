@@ -1787,22 +1787,22 @@ it("says an entry with no known result in the row only, for 'none found' and 'no
   expect(screen.queryByRole("alert")).toBeNull();
 });
 
-// A close whose result is not known, or that was stopped (`exit_unsettled`): in the binding's row, and over the screen when no stop is on the position.
+// A close whose result is not known, or that was stopped (`exit_unsettled`): in the binding's row, and over the screen with what is known of the stop.
 const heldRow = (exit: unknown) => ({ plan_id: "p9", pair: "USD_JPY", strategy: { id: "s50", version: 1 }, stands: "HELD", exit_unsettled: exit });
 
-it("says a close with no known result in the binding's row, and over the screen only when the stop is missing; a Service without the field says nothing", async () => {
+it("says a close with no known result in the binding's row, and over the screen with what is known of the stop; a Service without the field says nothing", async () => {
   autoStanding = [heldRow({ kind: "CLOSE_UNKNOWN", since: Date.now() - 4 * 60_000, stop: "RESTING" })];
   serve({ USD_JPY: markedS50 });
   const first = render(<FxView />);
-  await waitFor(() => expect(document.querySelector("tr.fx-unsettled-row")?.textContent).toBe("全自動の決済の結果が分かりません。新しい決済は送らず、待っています。送ってから4分。取引先の画面で、建玉と注文を確かめてください。"));
-  expect(screen.queryByRole("alert")).toBeNull();
+  await waitFor(() => expect(document.querySelector("tr.fx-unsettled-row")?.textContent).toBe("全自動の決済を送りましたが、結果を確かめられていません。決済が済んだとは限りません。新しい決済は送らず、確かめ続けます。送ってから4分。外した損切りは付け直しました。決済が済んでいた時は、その損切りの注文が取引先に残ることがあります。取引先の画面で、建玉と注文を確かめてください。"));
+  expect((await screen.findByRole("alert")).textContent).toContain("外した損切りは付け直しました。");
   first.unmount();
   autoStanding = [heldRow({ kind: "CLOSE_UNKNOWN", since: Date.now() - 4 * 60_000, stop: "MISSING" })];
   serve({ USD_JPY: markedS50 });
   const second = render(<FxView />);
   const band = await screen.findByRole("alert");
-  expect(band.textContent).toMatch(/^損切りが付いていない、一部にしか付いていない、または付いているか確かめられない建玉があります: USD\/JPY・.*s50 版1.*。取引先の画面で、建玉と注文を確かめてください。$/);
-  expect(document.querySelector("tr.fx-unsettled-row")?.textContent).toContain("損切りが付いていません（置き直せていません）。");
+  expect(band.textContent).toMatch(/^全自動の決済の結果を確かめられていません: USD\/JPY・.*s50 版1.*。外した損切りは付け直せていません。建玉が残っていれば、損切りの無い状態です。取引先の画面で、建玉と注文を確かめてください。$/);
+  expect(document.querySelector("tr.fx-unsettled-row")?.textContent).toContain("外した損切りは付け直せていません。");
   second.unmount();
   autoStanding = [heldRow(null)];
   serve({ USD_JPY: markedS50 });

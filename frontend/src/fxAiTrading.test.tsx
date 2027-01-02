@@ -3,6 +3,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { resetScreenBridge } from "./screenBridge";
 import { offerFxTrading } from "./fxAiSeat";
 import { WebMcpNotice } from "./WebMcpNotice";
+import { OLD_REMAINS_WORDS, STOP_NOT_KNOWN_WORDS } from "./FxOrderTicket";
 
 type Registered = { name: string; description?: string; execute: (i: Record<string, unknown>) => Promise<{ content: { text: string }[]; isError?: boolean }> };
 function fakeContext() {
@@ -112,6 +113,7 @@ const SHAPES: [string, "order" | "close" | "cancel", string, object[], RegExp, R
   ["nothing went out", "order", "STOPPED", [opened("SKIPPED"), guard("PLANNED")], /^送っていません\(止まりの文\)。/],
   ["refused by the company", "order", "DONE", [opened("REJECTED"), guard("SKIPPED")], /^通っていません\(/],
   ["closed, the stop-loss of what is left refused", "close", "STOPPED", [taken("CANCELLED"), closed("FILLED"), guard("REJECTED")], /^決済は約定しましたが、その後で止まりました.*損切り・利確は付いていません。同じ注文を送り直さないこと/, NOT_PLACED],
+  ["closed, the stop-loss taken off seems to remain", "close", "STOPPED", [taken("CANCELLED"), closed("FILLED"), { ...guard("SKIPPED"), reason: "GUARD_REMAINS" }], /^決済は約定しましたが、その後で止まりました.*前の損切り・利確が取引先に残っている見込みなので、残りの建玉の損切り・利確は送っていません。同じ注文を送り直さないこと/, /通っていません|損切り・利確は付いていません/],
   ["the stop-loss taken off, the close not sent", "close", "STOPPED", [taken("CANCELLED"), closed("PLANNED")], /^決済は送っていません\(止まりの文\)。損切り・利確の注文は取り消されていて、付け直していません。/],
   ["one of two taken off, the close not sent", "close", "STOPPED", [taken("CANCELLED"), taken("REJECTED", { n: 4 }), closed("PLANNED")], /^決済は送っていません.*損切り・利確の注文の一部は取り消されていて、付け直していません。/],
   ["not known whether the stop-loss is off, the close not sent", "close", "STOPPED", [taken("UNKNOWN"), closed("PLANNED")], /^決済は送っていません.*損切り・利確の注文が残っているかは分かりません。/],
@@ -133,6 +135,32 @@ it.each(SHAPES)("tells an AI of a plan: %s", async (_name, tool, state, steps, w
   if (not) expect(said).not.toMatch(not);
   // Sent once by the tool itself.
   expect(calls.filter(c => c.method === "POST" && !c.body?.dry_run)).toHaveLength(1);
+});
+
+it.each([[OLD_REMAINS_WORDS, "前の損切り・利確が取引先に残っている見込みです。"], [STOP_NOT_KNOWN_WORDS, "建玉に損切りが付いているかは分かりません。"]])("does not tell an AI that a position has no stop-loss when a close of a part left another quantity and the Service says %s", async (words, told) => {
+  render(<WebMcpNotice />);
+  act(() => offerFxTrading({ accounts: [{ id: "a1", name: "GMO" }], refresh: () => {} }));
+  const answer = { plan_id: "p1", at: 1, pair: "USD_JPY", action: "close", state: "STOPPED", stopped: { code: "PROTECT_SIZE_CHANGED", message: `損切り・利確は付けていません。${words}。` },
+    steps: [taken("CANCELLED"), { ...closed("CANCELLED"), filled: "1" }, { ...guard("SKIPPED"), reason: "SIZE_CHANGED" }] };
+  service((method, _path, body) => method === "GET" ? json(positions([{ position: "x1", pair: "USD_JPY", side: "BUY", size: "3", origin: "qrp" }])) : body?.dry_run ? json(plan()) : json(answer));
+  const said = (await ctx.tools.get("quantsdig_fx_close")!.execute({ position: "x1", agent: "claude" })).content[0].text.split("{")[0];
+  expect(said).toContain(`${told}同じ注文を送り直さないこと`);
+  expect(said).not.toContain("損切り・利確は付いていません。");
+});
+
+it.each([["FILLS_UNCONFIRMED", "約定した数量を確かめています"], [undefined, "損切り・利確はまだ付いていません。"]])("tells an AI, and the person, that a filled order has no stop-loss yet (%s)", async (reason, word) => {
+  const view = render(<WebMcpNotice />);
+  act(() => offerFxTrading({ accounts: [{ id: "a1", name: "GMO" }], refresh: () => {} }));
+  const run = (step: object) => ({ plan_id: "p1", at: 1, pair: "USD_JPY", action: "open", state: "RUNNING", stopped: null, steps: [opened("FILLED"), step] });
+  const press = async (r: object) => { service((method, _path, body) => method === "GET" ? json(positions()) : body?.dry_run ? json(plan()) : json(r)); return ctx.tools.get("quantsdig_fx_order")!.execute({ pair: "USD_JPY", side: "BUY", size: 1, agent: "claude" }); };
+  const done = await press(run({ ...guard("PLANNED"), reason })), told = JSON.parse(done.content[0].text);
+  expect(done.isError).toBeFalsy();
+  expect(told.sent).toBe(true);
+  expect(told.note).toContain("損切り・利確はまだ付いていません。");
+  expect(told.note).toContain(word);
+  expect(told.note).toContain(AGAIN);
+  await vi.waitFor(() => expect(view.container.textContent).toContain("を送りました。損切り・利確はまだ付いていません。"));
+  expect(JSON.parse((await press({ ...run(guard("PENDING")), state: "DONE" })).content[0].text).note).toBeUndefined();
 });
 
 it("never tells an AI that an order that went out or may have is not placed, whichever the states are", async () => {
