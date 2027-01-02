@@ -1249,6 +1249,12 @@ impl App {
                 crate::notify::route(&self.notifier, &self.data_root, method, rest, &body)
                     .unwrap_or_else(|| Err(Response::error(404, "NOT_FOUND", "no such API")))
             }
+            // Why the data may be in a new place (the desktop app could not choose between homes of earlier names); what the app told.
+            (_, ["earlier-homes", rest @ ..]) => crate::earlier_homes::route(
+                method,
+                rest,
+                std::env::var(crate::earlier_homes::ENV).ok().as_deref(),
+            ),
             (_, ["updates", rest @ ..]) => {
                 crate::updates::route(&self.data_root, method, rest, &body)
                     .unwrap_or_else(|| Err(Response::error(404, "NOT_FOUND", "no such API")))

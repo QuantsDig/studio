@@ -15,6 +15,9 @@ pub struct Qrp {
     /// The app's version (`2026.12.10+2`), told to the Service so that it can say whether
     /// the version announced is newer (runtime.md §1.9).
     pub version: String,
+    /// The names of the folders of earlier names the app could not choose a home between (`home::told_to_service`), empty when it could:
+    /// told to the Service (`QUANTSDIG_HOMES_UNDECIDED`) so that the screen can say why the data are in a new place.
+    pub undecided: String,
 }
 
 impl Qrp {
@@ -32,6 +35,9 @@ impl Qrp {
             .env("QUANTSDIG_VERSION", &self.version);
         if let Some(port) = port {
             command.env("QUANTSDIG_PORT", port.to_string());
+        }
+        if !self.undecided.is_empty() {
+            command.env("QUANTSDIG_HOMES_UNDECIDED", &self.undecided);
         }
         #[cfg(windows)]
         {

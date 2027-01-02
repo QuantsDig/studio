@@ -1,5 +1,6 @@
 import { enFx } from "./en.fx";
 import { enOrder } from "./en.order";
+import { enEarlierHomes } from "./en.earlierHomes";
 import { enOrderWords } from "./en.orderWords";
 import { enLedger } from "./en.ledger";
 import { enSkips } from "./en.skips";
@@ -3203,6 +3204,7 @@ export const en: Partial<Record<MessageKey, string>> = {
   "curve.lost": "loss",
   ...enFx,
   ...enOrder,
+  ...enEarlierHomes,
   ...enOrderWords,
   ...enLedger,
   ...enSkips,

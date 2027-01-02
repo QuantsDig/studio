@@ -39,6 +39,7 @@ mod delisting;
 mod demo;
 mod demo_synth;
 mod derived;
+mod earlier_homes;
 mod earnings_calendar;
 mod error;
 mod exact_json;
