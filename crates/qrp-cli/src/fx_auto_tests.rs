@@ -4884,6 +4884,38 @@ mod damaged {
         );
     }
 
+    /// A plan line whose steps are gone (the key of them changed, a bracket): the looks took its first step, and there was none,
+    /// so that every look of the auto orders panicked at it, at every look after it. It is a line that cannot be read now.
+    #[test]
+    fn a_plan_with_no_steps_is_a_damaged_line_and_no_look_panics_at_it() {
+        let _one = super::super::super::auto::one_worker();
+        let m = Marked::new();
+        m.call(&mark(), &signal(true, T0));
+        let dir = ledger(m.desk.dir.path(), "a9").dir.clone();
+        let month = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.extension().is_some_and(|e| e == "ndjson"))
+            .unwrap();
+        let text = std::fs::read_to_string(&month).unwrap();
+        for changed in [
+            text.replacen("\"steps\"", "\"Xteps\"", 1),
+            text.replacen("\"steps\":[", "\"steps\":{", 1)
+                .replacen("}]", "}}", 1),
+        ] {
+            assert_ne!(changed, text);
+            std::fs::write(&month, changed).unwrap();
+            crate::fx_orders::forgotten(&dir);
+            m.record.set(Some((true, T0)));
+            for _ in 0..2 {
+                m.desk.later(1_000);
+                assert!(m.look_fails(), "the look says the ledger cannot be read");
+            }
+            assert_eq!(unread(again(&m, &signal(true, T0))), "FX_LEDGER_UNREADABLE");
+            assert_eq!(entries(&m), 1);
+        }
+    }
+
     /// The signal line, the skip line and the step lines too: any damaged line stops it, not only the plan's.
     #[test]
     fn a_damaged_signal_step_or_skip_line_stops_the_ledger_as_well() {

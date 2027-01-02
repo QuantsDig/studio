@@ -2216,71 +2216,13 @@ fn look_at(
         let qrp_strategy::live::Account::Bound(account) = account else {
             continue;
         };
-        // A ledger that was made and is gone is looked at too (its mark is there): the look says it cannot be read. So is the
-        // account of a call that was handed over when nothing of its ledger is there (the folder and the mark gone together, the
-        // Service started again): the first order of it is compared with the broker ([`super::behind`]), not left to be dropped.
-        let dir = ledger(data_root, &account.account_id).dir.clone();
-        let called_for = lock(&SIGNALS.0)
-            .iter()
-            .any(|(root, auto, _)| root == data_root && auto.account == account.account_id);
-        let venue = HubVenue {
-            hub,
-            live,
-            provider: &account.provider,
-            data_root,
-        };
-        // The fills of the last day are read now, for every account of a provider with currency pairs (with or without a ledger:
-        // the first order is not to wait for them).
-        super::behind::read_ahead(
-            &ledger(data_root, &account.account_id),
-            &account,
-            &venue,
-            crate::clock::now_millis() as i64,
+        // A look that panics at one account does not keep the looks at the others from being made.
+        still |= super::guarded_look(
+            &format!("auto/{}/{}", data_root.display(), account.account_id),
+            tell,
             &|line| crate::fx_view::fx_log(data_root, line),
+            || look_account(data_root, hub, live, tell, &account),
         );
-        if !dir.is_dir() && !super::made(&dir).unwrap_or(true) && !called_for {
-            continue;
-        }
-        // What is to be told after the look: the first of each look (a stopped plan before the others).
-        let told: std::cell::Cell<Option<(&str, &str)>> = std::cell::Cell::new(None);
-        let log = |line: Value| {
-            if let Some(one) = told_of(&line)
-                && told
-                    .get()
-                    .is_none_or(|first| first.0 != STOPPED_AUTO_SUBJECT)
-            {
-                told.set(Some(one));
-            }
-            crate::fx_view::fx_log(data_root, line);
-        };
-        let record = |pair: &str, id: &str| crate::fx_watch::last_call(data_root, pair, id);
-        // The calls of marked bindings written down since the last look, first.
-        let mine: Vec<(Auto, Signal)> = {
-            let mut waiting = lock(&SIGNALS.0);
-            let (mine, others) =
-                std::mem::take(&mut *waiting)
-                    .into_iter()
-                    .partition(|(root, auto, _)| {
-                        root == data_root && auto.account == account.account_id
-                    });
-            *waiting = others;
-            mine.into_iter()
-                .map(|(_, auto, signal)| (auto, signal))
-                .collect()
-        };
-        for (auto, signal) in &mine {
-            if let Err(error) = called(data_root, &account, &venue, auto, signal, &record, &log) {
-                log(json!({"event": "fx_auto_error", "pair": signal.pair,
-                    "strategy": signal.strategy.0, "code": code_of(&error)}));
-            }
-        }
-        // A look that failed (the ledger not written or not read, the broker not reached) is made again.
-        let now = crate::clock::now_millis() as i64;
-        still |= tick_and_say(data_root, &account, &venue, &record, &log, now);
-        // No pair, price or size goes out with it.
-        if let Some((subject, text)) = told.get() {
-            tell(subject, text);
-        }
     }
     // A call for an account that is not there (unbound since the mark): nothing is sent.
     let orphans: Vec<Handed> = {
@@ -2297,6 +2239,79 @@ fn look_at(
             json!({"event": "fx_auto_error", "pair": signal.pair,
                 "strategy": signal.strategy.0, "code": "ACCOUNT_NOT_FOUND"}),
         );
+    }
+    still
+}
+
+/// The look at one account of a data root; whether it is to be looked at again.
+fn look_account(
+    data_root: &Path,
+    hub: &crate::provider_hub::Hub,
+    live: &crate::fx_live::FxLive,
+    tell: &dyn Fn(&str, &str),
+    account: &BoundAccount,
+) -> bool {
+    // A ledger that was made and is gone is looked at too (its mark is there): the look says it cannot be read. So is the
+    // account of a call that was handed over when nothing of its ledger is there (the folder and the mark gone together, the
+    // Service started again): the first order of it is compared with the broker ([`super::behind`]), not left to be dropped.
+    let dir = ledger(data_root, &account.account_id).dir.clone();
+    let called_for = lock(&SIGNALS.0)
+        .iter()
+        .any(|(root, auto, _)| root == data_root && auto.account == account.account_id);
+    let venue = HubVenue {
+        hub,
+        live,
+        provider: &account.provider,
+        data_root,
+    };
+    // The fills of the last day are read now, for every account of a provider with currency pairs (with or without a ledger:
+    // the first order is not to wait for them).
+    super::behind::read_ahead(
+        &ledger(data_root, &account.account_id),
+        account,
+        &venue,
+        crate::clock::now_millis() as i64,
+        &|line| crate::fx_view::fx_log(data_root, line),
+    );
+    if !dir.is_dir() && !super::made(&dir).unwrap_or(true) && !called_for {
+        return false;
+    }
+    // What is to be told after the look: the first of each look (a stopped plan before the others).
+    let told: std::cell::Cell<Option<(&str, &str)>> = std::cell::Cell::new(None);
+    let log = |line: Value| {
+        if let Some(one) = told_of(&line)
+            && told
+                .get()
+                .is_none_or(|first| first.0 != STOPPED_AUTO_SUBJECT)
+        {
+            told.set(Some(one));
+        }
+        crate::fx_view::fx_log(data_root, line);
+    };
+    let record = |pair: &str, id: &str| crate::fx_watch::last_call(data_root, pair, id);
+    // The calls of marked bindings written down since the last look, first.
+    let mine: Vec<(Auto, Signal)> = {
+        let mut waiting = lock(&SIGNALS.0);
+        let (mine, others) = std::mem::take(&mut *waiting)
+            .into_iter()
+            .partition(|(root, auto, _)| root == data_root && auto.account == account.account_id);
+        *waiting = others;
+        mine.into_iter()
+            .map(|(_, auto, signal)| (auto, signal))
+            .collect()
+    };
+    for (auto, signal) in &mine {
+        if let Err(error) = called(data_root, account, &venue, auto, signal, &record, &log) {
+            log(json!({"event": "fx_auto_error", "pair": signal.pair,
+                "strategy": signal.strategy.0, "code": code_of(&error)}));
+        }
+    }
+    // A look that failed (the ledger not written or not read, the broker not reached) is made again.
+    let now = crate::clock::now_millis() as i64;
+    let still = tick_and_say(data_root, account, &venue, &record, &log, now);
+    // No pair, price or size goes out with it.
+    if let Some((subject, text)) = told.get() {
+        tell(subject, text);
     }
     still
 }

@@ -2353,7 +2353,11 @@ fn the_lines_kept_have_a_most() {
 fn a_line_cut_off_leaves_out_only_itself() {
     let dir = tempfile::tempdir().unwrap();
     let ledger = Ledger::new(dir.path(), "a9");
-    assert!(ledger.append(T0, json!({"kind": "plan", "n": 1})).is_ok());
+    assert!(
+        ledger
+            .append(T0, json!({"kind": "plan", "n": 1, "steps": [{"n": 1}]}))
+            .is_ok()
+    );
     assert_eq!(ledger.lines().ok().unwrap().len(), 1);
     let month = dir
         .path()
@@ -4219,6 +4223,84 @@ mod unread {
         assert_eq!(
             answer["error"]["words_values"]["month"],
             first.file_name().unwrap().to_str().unwrap()
+        );
+    }
+
+    /// A plan with no steps is not a plan that is done: the results of orders that were sent would be gone with it, and what guards
+    /// against a second order with them. It is a damaged line.
+    #[test]
+    fn a_manual_plan_with_no_steps_is_a_damaged_line_not_a_plan_that_is_done() {
+        let desk = Desk::new();
+        let (_, plan) = desk.arm(buy(Some("20")));
+        desk.press(&plan);
+        let ledger = Ledger::new(desk.dir.path(), &desk.account.account_id);
+        let month = ledger.months().unwrap().pop().unwrap();
+        let sure = std::fs::read_to_string(&month).unwrap();
+        std::fs::write(&month, sure.replacen("\"steps\"", "\"Xteps\"", 1)).unwrap();
+        forgotten(&ledger.dir);
+        assert!(desk.tick_fails());
+        let (status, answer) = body(Err(ledger.lines().expect_err("a plan with no steps")));
+        assert_eq!(status, 503);
+        assert_eq!(answer["error"]["words_code"], "LEDGER_DAMAGED");
+        let sent = desk.fake.placed().len();
+        let (_, second) = desk.arm(buy(None));
+        assert!(second["plan_id"].is_null(), "{second}");
+        assert_eq!(desk.fake.placed().len(), sent);
+    }
+
+    /// A look that panics at one account is made again at the next look, and does not keep the looks at the others from being made;
+    /// the person is told once, when every look of that account has panicked for two minutes.
+    #[test]
+    fn a_look_that_panics_at_one_account_does_not_stop_the_others_and_is_told() {
+        let told = std::cell::RefCell::new(Vec::<String>::new());
+        let tell = |subject: &str, _: &str| told.borrow_mut().push(subject.to_owned());
+        let lines = std::cell::RefCell::new(Vec::<Value>::new());
+        let write = |line: Value| lines.borrow_mut().push(line);
+        let looks = std::cell::Cell::new(0);
+        let every = |panics: bool| {
+            let mut again = Vec::new();
+            for key in ["test-panic/a", "test-panic/b", "test-panic/c"] {
+                again.push(guarded_look(key, &tell, &write, || {
+                    assert!(!(panics && key == "test-panic/b"), "the look panics");
+                    looks.set(looks.get() + 1);
+                    false
+                }));
+            }
+            again
+        };
+        assert_eq!(
+            every(true),
+            [false, true, false],
+            "the others are looked at, and b is looked at again"
+        );
+        assert_eq!(looks.get(), 2);
+        assert!(told.borrow().is_empty(), "not told at the first look");
+        // Every look of it has panicked for two minutes.
+        lock(&LOOK_PANICS).get_mut("test-panic/b").unwrap().0 -= LOOK_PANIC_TELLS_MS + 1;
+        every(true);
+        every(true);
+        assert_eq!(told.borrow().len(), 1, "told once");
+        let events: Vec<String> = lines
+            .borrow()
+            .iter()
+            .filter_map(|l| l["event"].as_str().map(str::to_owned))
+            .collect();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| *e == "fx_look_panicked_long")
+                .count(),
+            1,
+            "{events:?}"
+        );
+        // It looks fine again: it ends.
+        every(false);
+        assert!(lock(&LOOK_PANICS).get("test-panic/b").is_none());
+        assert!(
+            lines
+                .borrow()
+                .iter()
+                .any(|l| l["event"] == "fx_look_panicked" && l["state"] == "end")
         );
     }
 
