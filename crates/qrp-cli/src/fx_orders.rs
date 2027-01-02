@@ -1031,6 +1031,47 @@ fn cut_off(raw: &[u8]) -> bool {
     serde_json::from_str::<Value>(text).is_err_and(|error| error.is_eof())
 }
 
+/// One line as JSON, and whether it is a plan with no steps (`kind` is `plan` and `steps` is not an array with a step in it). The
+/// two words are looked at as the object is made, so that no line is looked into again for them (which each line of a ledger read
+/// whole would be).
+fn read_line(raw: &[u8]) -> Result<(Value, bool), serde_json::Error> {
+    use serde::Deserializer as _;
+    use serde::de::{MapAccess, Visitor};
+
+    struct Line;
+
+    impl<'de> Visitor<'de> for Line {
+        type Value = (Value, bool);
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a JSON object")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(Value, bool), A::Error> {
+            let mut object = serde_json::Map::new();
+            let (mut plan, mut steps) = (false, false);
+            while let Some(key) = map.next_key::<String>()? {
+                let value: Value = map.next_value()?;
+                // As the last of a key written twice is the one kept.
+                match key.as_str() {
+                    "kind" => plan = value == "plan",
+                    "steps" => steps = value.as_array().is_some_and(|steps| !steps.is_empty()),
+                    _ => {}
+                }
+                object.insert(key, value);
+            }
+            Ok((Value::Object(object), plan && !steps))
+        }
+    }
+
+    let mut reader = serde_json::Deserializer::from_slice(raw);
+    match (&mut reader).deserialize_map(Line) {
+        Ok(read) => reader.end().map(|()| read),
+        // Not an object (or not JSON): read as any value is, which says what is wrong with it.
+        Err(_) => serde_json::from_slice::<Value>(raw).map(|value| (value, false)),
+    }
+}
+
 /// The lines that are JSON values, each line by itself. A line that is empty or was cut off by a stop while it was written (the
 /// start of a JSON text, ended early: the last line of a file a stop came in, or one a later line closed) is left out. Any other
 /// line that is not JSON is [`Damaged`], so that the ledger cannot be read. `from_start`: the bytes are the file from its first
@@ -1047,10 +1088,10 @@ fn parsed(bytes: &[u8], month: &Path, from_start: bool) -> std::io::Result<(Vec<
     };
     for (at, raw) in bytes.split(|&b| b == b'\n').enumerate() {
         // The lines are nearly all JSON: what is not is looked at after it failed to be read.
-        if let Ok(line) = serde_json::from_slice::<Value>(raw) {
+        if let Ok((line, plan_without_steps)) = read_line(raw) {
             // A plan is written with its steps (at least the one). One with none is a line whose words were changed (the key of
             // its steps, a bracket): the looks take its first step, and one that is not there stopped them at every look.
-            if line["kind"] == "plan" && line["steps"].as_array().is_none_or(Vec::is_empty) {
+            if plan_without_steps {
                 return Err(damaged(at));
             }
             lines.push(line);
