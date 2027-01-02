@@ -1,4 +1,4 @@
-<!-- i18n: source=README.md sha256=b02c2a7d7d32 -->
+<!-- i18n: source=README.md sha256=ab31d4e435ae -->
 English edition of [README.md](README.md) (the Japanese text is the original; `node scripts/i18n-sync.mjs check` reports when it changed after this text was written). The checking tools print Japanese by default; add `--lang en` to get English lines (the order of the lines and the exit code are the same). Some files this text points to are in Japanese: `provider.py` (comments), `story.json`, and the documents of the main source tree (`docs/spec/data.md`, `qql.md`, `dsl.md`, `runtime.md`), which are not translated yet.
 
 # A sample of a provider that hands over a series (read-only)
@@ -56,7 +56,13 @@ This sample itself has one key, so C3 is unchecked, and it ends with **exit code
 
 For your own provider, add `--provider "start command"`. If there is an entrance that decides the source's "now" with an environment variable (the section above), add `--now-env NAME` and two or more `--now` (UTC, RFC 3339) in time order, and C1 to C5 are all checked. If there is no such entrance, only C1, C2, C3 and part of C5 are checked with the real clock, and C4 is checked only when you add `--live-wait seconds` (two reads with time between them).
 
-For a path with spaces, make the whole command one string and put quotation marks around the paths inside. An example for PowerShell:
+For a path with spaces, Japanese letters or quotation marks, make the whole command one string and put quotation marks around the paths inside (the same goes for the path of `python3` / `python` when this kit itself is placed where the path has spaces). An example for macOS and Linux (the path with spaces is put in `'…'`):
+
+```
+python3 examples/provider-series/pit_check.py --provider "python3 '/home/me/my provider/provider.py'"
+```
+
+An example for PowerShell:
 
 ```
 python .\pit_check.py --provider '"C:\Program Files\My Provider\provider.exe" --readonly' --now-env MY_SOURCE_NOW --now 2026-03-02T00:00:00Z --now 2026-03-05T00:00:00Z --provider-json "C:\Program Files\My Provider\provider.json"
